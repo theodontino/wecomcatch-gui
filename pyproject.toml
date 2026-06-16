@@ -1,0 +1,9 @@
+[project]
+name = "wecomcatch"
+version = "0.1.0"
+description = "Local-first macOS WeCom text archiver"
+requires-python = ">=3.9"
+
+[tool.ruff]
+line-length = 100
+

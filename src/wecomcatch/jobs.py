@@ -1,0 +1,244 @@
+import json
+import os
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import load_config
+from .database import status as database_status
+from .paths import JOBS_DIR, PROJECT_ROOT, RUNS_DIR, ensure_layout
+
+
+ACTIVE_JOB_PATH = JOBS_DIR / "active-archive-job.json"
+
+
+def start_archive_pending_job(limit: int) -> dict:
+    if limit < 0:
+        raise RuntimeError("limit must be zero or positive")
+    ensure_layout()
+    active = _read_json(ACTIVE_JOB_PATH)
+    if active and _pid_running(active.get("pid")):
+        current = archive_job_status(active)
+        current["already_running"] = True
+        return current
+
+    job_id = f"archive-pending-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    log_path = JOBS_DIR / f"{job_id}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        str(PROJECT_ROOT / "bin" / "wecomcatch"),
+        "archive-pending",
+        "--limit",
+        str(limit),
+    ]
+    with log_path.open("ab") as log_handle:
+        process = subprocess.Popen(
+            command,
+            cwd=str(PROJECT_ROOT),
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    meta = {
+        "job_id": job_id,
+        "mode": "archive_pending",
+        "limit": limit,
+        "pid": process.pid,
+        "command": command,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "log_path": str(log_path),
+        "safety_mode": "no_outbound_communication",
+    }
+    _write_json(ACTIVE_JOB_PATH, meta)
+    _write_json(JOBS_DIR / f"{job_id}.json", meta)
+    result = archive_job_status(meta)
+    result["started"] = True
+    return result
+
+
+def archive_job_status(meta: dict = None) -> dict:
+    ensure_layout()
+    meta = meta or _read_json(ACTIVE_JOB_PATH)
+    db = database_status()
+    if not meta:
+        return {
+            "job_status": "idle",
+            "decision": "start_when_user_requests_archive",
+            "database": db,
+        }
+
+    running = _pid_running(meta.get("pid"))
+    report = _latest_batch_report(meta)
+    summary = _summarize_report(report)
+    monitor = load_config().get("job_monitor", {})
+    poll_seconds = int(monitor.get("poll_seconds", 600))
+    default_seconds = int(monitor.get("default_seconds_per_conversation", 240))
+    estimate = _estimate(meta, summary, db, default_seconds, running)
+    decision = _decision(running, summary, db)
+    result = {
+        "job_id": meta.get("job_id"),
+        "job_status": "running" if running else "exited",
+        "pid": meta.get("pid"),
+        "started_at": meta.get("started_at"),
+        "log_path": meta.get("log_path"),
+        "report_path": str(report["path"]) if report else None,
+        "batch": summary,
+        "database": db,
+        "estimate": estimate,
+        "poll_after_seconds": poll_seconds,
+        "decision": decision,
+        "safety_mode": "no_outbound_communication",
+    }
+    if report and meta.get("report_path") != str(report["path"]):
+        meta = {**meta, "report_path": str(report["path"])}
+        _write_json(ACTIVE_JOB_PATH, meta)
+        _write_json(JOBS_DIR / f"{meta['job_id']}.json", meta)
+    return result
+
+
+def _summarize_report(report: dict) -> dict:
+    if not report:
+        return {
+            "status": None,
+            "task_count": 0,
+            "completed": 0,
+            "failed": 0,
+            "partial": 0,
+            "running": 0,
+            "remaining": None,
+        }
+    payload = report["payload"]
+    tasks = payload.get("tasks") or []
+    completed = sum(item.get("status") in {"complete", "client_limit"} for item in tasks)
+    failed = sum(item.get("status") == "failed" for item in tasks)
+    partial = sum(item.get("status") == "partial" for item in tasks)
+    running = sum(item.get("status") == "running" for item in tasks)
+    running_tasks = [
+        {
+            "conversation_id": item.get("conversation_id"),
+            "row_index": item.get("row_index"),
+            "report": item.get("report"),
+        }
+        for item in tasks
+        if item.get("status") == "running"
+    ]
+    task_count = int(payload.get("task_count") or len(tasks))
+    remaining = max(0, task_count - completed - failed - partial)
+    return {
+        "status": payload.get("status"),
+        "task_count": task_count,
+        "completed": completed,
+        "failed": failed,
+        "partial": partial,
+        "running": running,
+        "running_tasks": running_tasks,
+        "remaining": remaining,
+        "ignored": len(payload.get("ignored") or []),
+    }
+
+
+def _estimate(meta: dict, summary: dict, db: dict, default_seconds: int, running: bool) -> dict:
+    started_at = _parse_time(meta.get("started_at"))
+    elapsed = max(0, (datetime.now(timezone.utc) - started_at).total_seconds()) if started_at else 0
+    pending_count = int((db.get("conversations") or {}).get("pending", 0))
+    task_count = summary.get("task_count") or pending_count
+    completed = int(summary.get("completed") or 0)
+    failed = int(summary.get("failed") or 0)
+    partial = int(summary.get("partial") or 0)
+    done = completed + failed + partial
+    remaining = summary.get("remaining")
+    if remaining is None:
+        remaining = max(0, task_count - done)
+    if not running and summary.get("status") == "complete" and pending_count > 0:
+        remaining = pending_count
+    if done > 0:
+        seconds_per_task = elapsed / done
+        source = "observed_current_job"
+    else:
+        seconds_per_task = default_seconds
+        source = "configured_default"
+    remaining_seconds = int(seconds_per_task * remaining)
+    return {
+        "source": source,
+        "elapsed_seconds": int(elapsed),
+        "seconds_per_conversation": int(seconds_per_task),
+        "remaining_conversations": int(remaining),
+        "remaining_seconds": remaining_seconds,
+        "remaining_minutes": round(remaining_seconds / 60, 1),
+    }
+
+
+def _decision(running: bool, summary: dict, db: dict) -> str:
+    if running:
+        return "continue_waiting_and_poll"
+    if summary.get("status") == "running" or summary.get("running"):
+        return "review_incomplete_batch_before_restart"
+    if summary.get("status") == "complete":
+        pending = int((db.get("conversations") or {}).get("pending", 0))
+        if pending > 0:
+            return "start_next_archive_pending"
+        return "run_export_next"
+    if summary.get("failed") or summary.get("partial") or summary.get("status") == "partial":
+        return "review_failures_before_restart"
+    if summary.get("status") is None:
+        return "process_exited_without_batch_report"
+    return "inspect_status_before_next_step"
+
+
+def _latest_batch_report(meta: dict) -> dict:
+    explicit = meta.get("report_path")
+    if explicit:
+        path = Path(explicit)
+        if path.exists():
+            return {"path": path, "payload": _read_json(path)}
+    started_at = _parse_time(meta.get("started_at"))
+    candidates = []
+    for path in RUNS_DIR.glob("batch-*.json"):
+        if started_at:
+            modified = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            if modified < started_at:
+                continue
+        payload = _read_json(path)
+        if payload:
+            candidates.append((path.stat().st_mtime, path, payload))
+    if not candidates:
+        return None
+    _, path, payload = max(candidates, key=lambda item: item[0])
+    return {"path": path, "payload": payload}
+
+
+def _pid_running(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _parse_time(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
