@@ -61,6 +61,10 @@ runtime/
   exports/              导出的 JSONL、Markdown、OpenClaw 输出
 ```
 
+数据库主逻辑已经迁到 `conversation_registry`、`conversation_observations`
+和 `conversation_archive_log`。旧 `conversations` 表只保留为迁移/备份层；
+新的扫描、归档状态、行号修正和消息归属不再写入旧表。
+
 编译出来的原生辅助程序和缓存保存在 `build/`。
 
 ## 常用命令

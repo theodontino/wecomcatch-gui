@@ -30,6 +30,9 @@ The database uses three layers:
 archive status. The pending queue is derived from the archive log, not from scan
 results. Archive operations append state transitions — they never overwrite.
 
+The legacy `conversations` table is read-only backup/migration data. Do not write
+new runtime state to it or treat it as the source of truth.
+
 ## Commands
 
 ```bash

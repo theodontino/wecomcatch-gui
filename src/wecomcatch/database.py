@@ -40,7 +40,7 @@ ON conversations(title);
 
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
-    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    conversation_id TEXT NOT NULL REFERENCES conversation_registry(registry_id),
     sent_at TEXT,
     time_context TEXT,
     sender TEXT,
@@ -59,7 +59,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_time
 ON messages(conversation_id, sent_at);
 
 CREATE TABLE IF NOT EXISTS checkpoints (
-    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),
+    conversation_id TEXT PRIMARY KEY REFERENCES conversation_registry(registry_id),
     phase TEXT NOT NULL,
     cursor_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -171,6 +171,7 @@ def migrate_schema() -> None:
             "SELECT COUNT(*) FROM conversation_registry"
         ).fetchone()[0]
         if has_new_data > 0:
+            _migrate_foreign_keys_to_registry(connection)
             return  # 已迁移过
 
         old_rows = connection.execute(
@@ -229,7 +230,102 @@ def migrate_schema() -> None:
         if migrated > 0:
             import sys as _sys
             _sys.stderr.write(f"wecomcatch: migrated {migrated} conversations to new tables\n")
+        _migrate_foreign_keys_to_registry(connection)
         return migrated
+
+
+def _migrate_foreign_keys_to_registry(connection) -> None:
+    """Keep legacy conversations as a backup table; runtime FKs point at registry."""
+    _ensure_registry_rows_for_existing_messages(connection)
+    if _table_references(connection, "messages", "conversations"):
+        connection.execute("DROP TABLE IF EXISTS messages_new")
+        connection.execute(
+            """
+            CREATE TABLE messages_new (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversation_registry(registry_id),
+                sent_at TEXT,
+                time_context TEXT,
+                sender TEXT,
+                direction TEXT,
+                message_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source_image TEXT,
+                source_region_json TEXT,
+                confidence REAL,
+                sequence_order REAL,
+                source_row INTEGER,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO messages_new (
+                id, conversation_id, sent_at, time_context, sender, direction, message_type,
+                content, source_image, source_region_json, confidence, sequence_order,
+                source_row, created_at
+            )
+            SELECT
+                id, conversation_id, sent_at, time_context, sender, direction, message_type,
+                content, source_image, source_region_json, confidence, sequence_order,
+                source_row, created_at
+            FROM messages
+            """
+        )
+        connection.execute("DROP TABLE messages")
+        connection.execute("ALTER TABLE messages_new RENAME TO messages")
+        connection.execute(
+            """CREATE INDEX IF NOT EXISTS idx_messages_conversation_time
+               ON messages(conversation_id, sent_at)"""
+        )
+    if _table_references(connection, "checkpoints", "conversations"):
+        connection.execute("DROP TABLE IF EXISTS checkpoints_new")
+        connection.execute(
+            """
+            CREATE TABLE checkpoints_new (
+                conversation_id TEXT PRIMARY KEY REFERENCES conversation_registry(registry_id),
+                phase TEXT NOT NULL,
+                cursor_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO checkpoints_new (conversation_id, phase, cursor_json, updated_at)
+            SELECT conversation_id, phase, cursor_json, updated_at FROM checkpoints
+            """
+        )
+        connection.execute("DROP TABLE checkpoints")
+        connection.execute("ALTER TABLE checkpoints_new RENAME TO checkpoints")
+
+
+def _ensure_registry_rows_for_existing_messages(connection) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO conversation_registry (registry_id, identity_hint, first_seen_at)
+        SELECT conversation_id, conversation_id, COALESCE(MIN(created_at), ?)
+        FROM messages
+        GROUP BY conversation_id
+        """,
+        (now,),
+    )
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO conversation_registry (registry_id, identity_hint, first_seen_at)
+        SELECT conversation_id, conversation_id, COALESCE(MIN(updated_at), ?)
+        FROM checkpoints
+        GROUP BY conversation_id
+        """,
+        (now,),
+    )
+
+
+def _table_references(connection, table_name: str, referenced_table: str) -> bool:
+    rows = connection.execute(f"PRAGMA foreign_key_list({table_name})").fetchall()
+    return any(row["table"] == referenced_table for row in rows)
 
 
 def record_scan(candidates: list, scan_id: str = None) -> dict:
@@ -319,50 +415,24 @@ def scan_coverage(scan_id: str) -> dict:
 
 
 def replace_discovered_conversations(candidates: list) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    record_scan(
+        candidates,
+        scan_id=f"legacy-replace-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
+    )
     with connect() as connection:
         for candidate in candidates:
-            filter_result = candidate.get("archive_filter") or {}
-            discovered_status = "ignored" if filter_result.get("excluded") else "pending"
-            if discovered_status == "pending":
-                has_messages = connection.execute(
-                    "SELECT 1 FROM messages WHERE conversation_id=? LIMIT 1",
-                    (candidate["id"],),
-                ).fetchone()
-                if has_messages:
-                    discovered_status = "complete"
-            connection.execute(
-                """
-                INSERT INTO conversations (
-                    id, title, subtitle, identity_hint, source_role,
-                    first_seen_at, last_seen_at, archive_status, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    title=excluded.title,
-                    subtitle=CASE
-                        WHEN json_extract(excluded.metadata_json, '$.identity_ambiguous') = 1
-                        THEN conversations.subtitle
-                        ELSE excluded.subtitle
-                    END,
-                    source_role=excluded.source_role,
-                    last_seen_at=excluded.last_seen_at,
-                    archive_status=CASE
-                        WHEN conversations.archive_status IN ('pending', 'ignored')
-                        THEN excluded.archive_status
-                        ELSE conversations.archive_status
-                    END,
-                    metadata_json=CASE
-                        WHEN json_extract(excluded.metadata_json, '$.identity_ambiguous') = 1
-                        THEN conversations.metadata_json
-                        ELSE excluded.metadata_json
-                    END
-                """,
-                (
-                    candidate["id"], candidate["title"], candidate.get("subtitle"),
-                    candidate["identity_hint"], candidate.get("source_role"),
-                    now, now, discovered_status, json.dumps(candidate, ensure_ascii=False),
-                ),
-            )
+            has_messages = connection.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id=?",
+                (candidate["id"],),
+            ).fetchone()[0]
+            if has_messages:
+                _append_archive_status(
+                    connection,
+                    candidate["id"],
+                    "complete",
+                    datetime.now(timezone.utc).isoformat(),
+                    has_messages,
+                )
 
 
 def status() -> dict:
@@ -400,6 +470,7 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
         raise ValueError("all messages in a snapshot must belong to one conversation")
     inserted = updated = matched = skipped = 0
     with connect() as connection:
+        _ensure_registry_row(connection, conversation_id)
         existing = connection.execute(
             """
             SELECT id, content, message_type, direction, confidence, sequence_order, source_row, time_context
@@ -531,32 +602,49 @@ def unknown_text_count(conversation_id: str) -> int:
     return direction_coverage(conversation_id)["text_unknown"]
 
 
+def _ensure_registry_row(connection, conversation_id: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    connection.execute(
+        """INSERT OR IGNORE INTO conversation_registry
+           (registry_id, identity_hint, first_seen_at)
+           VALUES (?, ?, ?)""",
+        (conversation_id, conversation_id, now),
+    )
+
+
+def _append_archive_status(
+    connection,
+    conversation_id: str,
+    archive_status: str,
+    transitioned_at: str,
+    message_count: int,
+) -> None:
+    _ensure_registry_row(connection, conversation_id)
+    last_archived_at = transitioned_at if archive_status in {"complete", "client_limit"} else None
+    connection.execute(
+        """INSERT INTO conversation_archive_log
+           (registry_id, archive_status, last_archived_at, message_count, transitioned_at)
+           VALUES (?, ?, ?, ?, ?)""",
+        (conversation_id, archive_status, last_archived_at, message_count, transitioned_at),
+    )
+
+
 def set_conversation_status(conversation_id: str, archive_status: str) -> None:
     now = datetime.now(timezone.utc).isoformat()
     with connect() as connection:
-        # Lookup message count for this conversation
+        _ensure_registry_row(connection, conversation_id)
         msg_count = connection.execute(
             "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
             (conversation_id,),
         ).fetchone()[0]
-        # 新表：追加不可变的归档日志
-        connection.execute(
-            """INSERT INTO conversation_archive_log
-               (registry_id, archive_status, last_archived_at, message_count, transitioned_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (conversation_id, archive_status, now, msg_count, now),
-        )
-        # 旧表：兼容性回写（等验证通过后移除）
-        connection.execute(
-            "UPDATE conversations SET archive_status=?, last_seen_at=? WHERE id=?",
-            (archive_status, now, conversation_id),
-        )
+        _append_archive_status(connection, conversation_id, archive_status, now, msg_count)
 
 
 def update_conversation_row_index(conversation_id: str, row_index: int) -> None:
     now = datetime.now(timezone.utc).isoformat()
     scan_id = f"row-index-update-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     with connect() as connection:
+        _ensure_registry_row(connection, conversation_id)
         current = connection.execute(
             """
             SELECT id, title, subtitle, visible_time, unread_count_hint
@@ -583,10 +671,6 @@ def update_conversation_row_index(conversation_id: str, row_index: int) -> None:
                     now,
                 ),
             )
-        connection.execute(
-            "UPDATE conversations SET metadata_json = json_set(metadata_json, '$.row_index', json(?)) WHERE id = ?",
-            (str(row_index), conversation_id),
-        )
 
 
 def pending_conversations(limit: int = 0) -> list:
