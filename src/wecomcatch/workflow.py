@@ -1,0 +1,195 @@
+import json
+import time
+from datetime import datetime, timezone
+
+from .accessibility import (
+    conversation_candidates_from_rows,
+    inspect_conversations,
+    resolve_conversation_candidate,
+)
+from .config import load_config
+from .database import initialize, set_conversation_status
+from .directions import classify_current_directions
+from .history import load_current_to_top
+from .navigation import scroll_conversation_list, select_existing_conversation
+from .paths import RUNS_DIR
+
+
+def archive_conversation_row(
+    row: int,
+    config: dict = None,
+    expected_conversation: dict = None,
+    candidate_snapshot: list = None,
+    restore_original: bool = True,
+) -> dict:
+    config = config or load_config()
+    initialize()
+    original_conversation = None
+    if restore_original:
+        candidates = candidate_snapshot
+        if candidates is None:
+            _, conversation_payload = inspect_conversations(config["application_names"])
+            candidates = conversation_candidates_from_rows(conversation_payload)
+        original_conversation = next(
+            (candidate for candidate in candidates if candidate.get("selected")), None
+        )
+    original_row = original_conversation.get("row_index") if original_conversation else None
+    report = {
+        "run_id": f"row-{row}-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
+        "mode": "archive_existing_conversation_row",
+        "target_row": row,
+        "original_row": original_row,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "status": "running",
+        "safety_mode": "no_outbound_communication",
+    }
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    report_path = RUNS_DIR / f"{report['run_id']}.json"
+    report["report_path"] = str(report_path)
+    _persist(report)
+    try:
+        selection = _select_target_conversation(
+            row,
+            config,
+            expected_conversation,
+            candidate_snapshot,
+        )
+        report["selection"] = selection
+        time.sleep(1.0)
+        history = load_current_to_top(config, expected_conversation)
+        report["history_report"] = history["report_path"]
+        report["conversation_id"] = history.get("conversation_id")
+        report["history_status"] = history["status"]
+        _persist(report)
+        try:
+            directions = classify_current_directions(config, expected_conversation)
+            if directions["conversation_id"] != report["conversation_id"]:
+                raise RuntimeError("conversation changed between history and direction scans")
+            report["direction_status"] = directions["status"]
+            report["direction_report"] = directions["report_path"]
+            report["direction_counts"] = directions.get("direction_counts")
+            report["direction_coverage_before"] = directions.get("coverage_before")
+            report["direction_coverage_after"] = directions.get("coverage_after")
+        except Exception as direction_error:
+            report["direction_status"] = "partial"
+            report["direction_error"] = str(direction_error)
+        final_status = "complete" if history["status"] == "complete" else "client_limit"
+        set_conversation_status(report["conversation_id"], final_status)
+        report["status"] = final_status
+    except KeyboardInterrupt:
+        report["status"] = "partial"
+        report["error"] = "interrupted"
+        if report.get("conversation_id"):
+            set_conversation_status(report["conversation_id"], "partial")
+        raise
+    except Exception as error:
+        report["status"] = "partial"
+        report["error"] = str(error)
+        if report.get("conversation_id"):
+            set_conversation_status(report["conversation_id"], "partial")
+        raise
+    finally:
+        if restore_original and original_conversation is not None:
+            try:
+                _, restore_payload = inspect_conversations(config["application_names"])
+                restore_candidate = resolve_conversation_candidate(
+                    conversation_candidates_from_rows(restore_payload), original_conversation
+                )
+                _select_target_conversation(
+                    restore_candidate["row_index"],
+                    config,
+                    restore_candidate,
+                    conversation_candidates_from_rows(restore_payload),
+                )
+                report["restored_row"] = restore_candidate["row_index"]
+            except Exception as restore_error:
+                report["restore_error"] = str(restore_error)
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        _persist(report)
+    return report
+
+
+def _select_target_conversation(row: int, config: dict, expected: dict = None, candidates: list = None) -> dict:
+    try:
+        result = select_existing_conversation(
+            row,
+            config["application_names"],
+            expected_title=expected.get("title") if expected else None,
+            expected_subtitle=_expected_subtitle(expected),
+        )
+        return {**result, "selection_strategy": "direct"}
+    except RuntimeError as error:
+        if not _should_retry_with_sidebar_scroll(error):
+            raise
+        return _select_after_sidebar_scroll(row, config, expected, candidates, error)
+
+
+def _select_after_sidebar_scroll(
+    row: int,
+    config: dict,
+    expected: dict,
+    candidates: list,
+    original_error: Exception,
+) -> dict:
+    if not expected:
+        raise original_error
+    settings = config.get("conversation_navigation", {})
+    settle_seconds = float(settings.get("sidebar_settle_seconds", 0.25))
+    offsets = settings.get("scroll_probe_offsets") or [0, -0.03, 0.03, -0.08, 0.08]
+    max_row = max(
+        [row] + [
+            int(candidate.get("row_index", 0))
+            for candidate in (candidates or [])
+            if candidate.get("row_index") is not None
+        ]
+    )
+    base_position = row / max(1, max_row)
+    errors = [str(original_error)]
+    for offset in offsets:
+        position = min(1.0, max(0.0, base_position + float(offset)))
+        try:
+            scroll_conversation_list(position, config["application_names"])
+            time.sleep(settle_seconds)
+            _, payload = inspect_conversations(config["application_names"])
+            visible_candidates = conversation_candidates_from_rows(payload)
+            resolved = resolve_conversation_candidate(visible_candidates, expected)
+            result = select_existing_conversation(
+                resolved["row_index"],
+                config["application_names"],
+                expected_title=resolved["title"],
+                expected_subtitle=_expected_subtitle(resolved),
+            )
+            return {
+                **result,
+                "selection_strategy": "sidebar_scroll",
+                "requested_row": row,
+                "resolved_row": resolved["row_index"],
+                "scroll_position": position,
+            }
+        except Exception as error:
+            errors.append(str(error))
+    raise RuntimeError(
+        "unable to locate conversation after sidebar scroll: " + " | ".join(errors[-4:])
+    )
+
+
+def _expected_subtitle(candidate: dict = None):
+    if candidate and candidate.get("identity_ambiguous"):
+        return candidate.get("subtitle")
+    return None
+
+
+def _should_retry_with_sidebar_scroll(error: Exception) -> bool:
+    text = str(error)
+    return (
+        "Conversation row is outside the guarded table" in text
+        or "Conversation row changed before selection" in text
+        or "Conversation preview changed before selection" in text
+    )
+
+
+def _persist(report):
+    from pathlib import Path
+    Path(report["report_path"]).write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )

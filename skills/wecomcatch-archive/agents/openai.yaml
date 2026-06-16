@@ -1,0 +1,4 @@
+interface:
+  display_name: "WeComCatch Archive"
+  short_description: "Archive and inspect local WeCom text safely"
+  default_prompt: "Use WeComCatch to inspect status, archive configured conversations, export transcripts, or summarize an archive without sending any WeCom messages."

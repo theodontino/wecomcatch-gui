@@ -1,0 +1,45 @@
+{
+  "application_names": ["企业微信", "WeCom", "WXWork"],
+  "safety_mode": "no_outbound_communication",
+  "lookback_days": 2,
+  "accessibility_max_depth": 14,
+  "accessibility_max_children": 5000,
+  "history_scan": {
+    "positions": [1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0],
+    "settle_seconds": 1.0,
+    "top_load_seconds": 2.0,
+    "max_top_rounds": 5,
+    "stable_top_rounds": 2,
+    "fast_top_max_rounds": 100,
+    "fast_top_stable_rounds": 2,
+    "fast_top_epsilon": 0.0001
+  },
+  "direction_scan": {
+    "page_overlap": 0.8,
+    "settle_seconds": 0.12,
+    "max_pages": 200
+  },
+  "conversation_navigation": {
+    "sidebar_settle_seconds": 0.25,
+    "scroll_probe_offsets": [0, -0.03, 0.03, -0.08, 0.08, -0.15, 0.15]
+  },
+  "batch": {
+    "max_consecutive_navigation_failures": 5
+  },
+  "job_monitor": {
+    "poll_seconds": 600,
+    "default_seconds_per_conversation": 240
+  },
+  "conversation_filter": {
+    "enabled": false,
+    "include_title_patterns": [],
+    "exclude_title_patterns": [],
+    "exclude_subtitle_patterns": []
+  },
+  "screenshot_retention_days": 90,
+  "openclaw": {
+    "enabled": false,
+    "command": ["openclaw"],
+    "output_format": "markdown"
+  }
+}

@@ -1,0 +1,102 @@
+import hashlib
+import json
+from datetime import datetime, timezone
+
+from .accessibility import _find_conversation_table, _row_text_fields, _walk, conversation_candidates
+from .layout import _find_message_table
+
+
+def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
+    tree = payload.get("tree")
+    conversation_table = _find_conversation_table(tree)
+    tables = [node for node, _ in _walk(tree, []) if node.get("role") == "AXTable"]
+    message_table = _find_message_table(tables, conversation_table)
+    if not conversation_table or not message_table:
+        raise RuntimeError("conversation or message table not found")
+
+    selected_index = next(
+        (
+            index
+            for index, row in enumerate(conversation_table.get("children", []))
+            if row.get("role") == "AXRow" and row.get("selected") is True
+        ),
+        None,
+    )
+    candidates = conversation_candidates(payload)
+    conversation = next(
+        (candidate for candidate in candidates if candidate.get("row_index") == selected_index),
+        None,
+    )
+    if conversation is None:
+        raise RuntimeError("selected conversation could not be resolved")
+
+    table_position = message_table.get("position") or {}
+    table_size = message_table.get("size") or {}
+    center_x = table_position.get("x", 0) + table_size.get("width", 0) / 2
+    time_context = None
+    messages = []
+    occurrence = {}
+    for fallback_index, row in enumerate(message_table.get("children", [])):
+        if row.get("role") != "AXRow":
+            continue
+        row_index = row.get("source_index", fallback_index)
+        fields = _row_text_fields(row)
+        separators = [field["text"] for field in fields if field["role"] == "AXStaticText"]
+        if separators:
+            time_context = separators[0]
+        content_fields = [field for field in fields if field["role"] == "AXTextArea"]
+        image_count = sum(1 for node, _ in _walk(row, []) if node.get("role") == "AXImage")
+        if content_fields:
+            for field in content_fields:
+                content = field["text"]
+                direction = _direction(field, center_x)
+                key = (content, time_context, direction)
+                occurrence[key] = occurrence.get(key, 0) + 1
+                messages.append(
+                    _message(
+                        conversation["id"], row_index, content, "text", direction,
+                        time_context, occurrence[key], source_snapshot,
+                    )
+                )
+        elif image_count:
+            content = "[attachment:image]"
+            key = (content, time_context, "unknown")
+            occurrence[key] = occurrence.get(key, 0) + 1
+            messages.append(
+                _message(
+                    conversation["id"], row_index, content, "attachment", "unknown",
+                    time_context, occurrence[key], source_snapshot,
+                )
+            )
+    return {"conversation": conversation, "messages": messages}
+
+
+def _direction(field, center_x):
+    x = field.get("x", 0)
+    width = field.get("width", 0)
+    if width <= 0:
+        return "unknown"
+    return "incoming" if x + width / 2 < center_x else "outgoing"
+
+
+def _message(conversation_id, row_index, content, message_type, direction, time_context, occurrence, source_snapshot):
+    identity = json.dumps(
+        [conversation_id, content, message_type, direction, time_context, occurrence],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return {
+        "id": f"sha256:{digest}",
+        "conversation_id": conversation_id,
+        "sent_at": None,
+        "time_context": time_context,
+        "sender": None,
+        "direction": direction,
+        "message_type": message_type,
+        "content": content,
+        "source_snapshot": source_snapshot,
+        "source_row": row_index,
+        "confidence": 0.85 if direction != "unknown" else 0.65,
+        "extracted_at": datetime.now(timezone.utc).isoformat(),
+    }

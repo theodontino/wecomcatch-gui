@@ -1,0 +1,157 @@
+import json
+import subprocess
+from pathlib import Path
+
+from .paths import BUILD_DIR, PROJECT_ROOT, ensure_layout
+
+
+SOURCE = PROJECT_ROOT / "native" / "AXNavigate.m"
+BINARY = BUILD_DIR / "axnavigate"
+SCROLL_SOURCE = PROJECT_ROOT / "native" / "AXScrollMessages.m"
+SCROLL_BINARY = BUILD_DIR / "axscrollmessages"
+VISIBLE_SOURCE = PROJECT_ROOT / "native" / "AXVisibleMessages.m"
+VISIBLE_BINARY = BUILD_DIR / "axvisiblemessages"
+
+
+def build_navigation_tool() -> Path:
+    ensure_layout()
+    needs_build = not BINARY.exists() or SOURCE.stat().st_mtime > BINARY.stat().st_mtime
+    if needs_build:
+        result = subprocess.run(
+            [
+                "clang", "-fobjc-arc", "-fmodules", "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
+                "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
+                str(SOURCE), "-o", str(BINARY),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to build guarded navigation helper:\n{result.stderr.strip()}")
+    return BINARY
+
+
+def select_existing_conversation(
+    row_index: int,
+    application_names: list,
+    expected_title: str = None,
+    expected_subtitle: str = None,
+) -> dict:
+    if row_index < 0:
+        raise RuntimeError("conversation row must be non-negative")
+    binary = build_navigation_tool()
+    arguments = [str(binary), "--conversation-row", str(row_index)]
+    if expected_title:
+        arguments.extend(["--expected-title", expected_title])
+    if expected_subtitle:
+        arguments.extend(["--expected-subtitle", expected_subtitle])
+    arguments.extend(application_names)
+    result = subprocess.run(
+        arguments,
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or result.stderr.strip() or "navigation failed")
+    return payload
+
+
+def scroll_conversation_list(value: float, application_names: list) -> dict:
+    if not 0 <= value <= 1:
+        raise RuntimeError("conversation scroll value must be within 0..1")
+    binary = build_navigation_tool()
+    result = subprocess.run(
+        [str(binary), "--scroll-conversations", str(value), *application_names],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "conversation scrolling failed"
+        )
+    return payload
+
+
+def get_conversation_scroll(application_names: list) -> float:
+    binary = build_navigation_tool()
+    result = subprocess.run(
+        [str(binary), "--get-conversation-scroll", *application_names],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "reading conversation scroll failed"
+        )
+    return float(payload["value"])
+
+
+def read_conversation_rows(application_names: list) -> dict:
+    binary = build_navigation_tool()
+    result = subprocess.run(
+        [str(binary), "--list-conversations", *application_names],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "conversation list read failed"
+        )
+    return payload
+
+
+def scroll_message_history(value: float, application_names: list) -> dict:
+    if not 0 <= value <= 1:
+        raise RuntimeError("scroll value must be within 0..1")
+    binary = _build_native(SCROLL_SOURCE, SCROLL_BINARY, "message scroll")
+    result = subprocess.run(
+        [str(binary), "--value", str(value), *application_names],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or result.stderr.strip() or "message scrolling failed")
+    return payload
+
+
+def get_message_scroll(application_names: list) -> float:
+    binary = _build_native(SCROLL_SOURCE, SCROLL_BINARY, "message scroll")
+    result = subprocess.run(
+        [str(binary), "--get", *application_names], text=True, capture_output=True
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or result.stderr.strip() or "reading scroll failed")
+    return float(payload["value"])
+
+
+def read_visible_messages(application_names: list) -> dict:
+    binary = _build_native(VISIBLE_SOURCE, VISIBLE_BINARY, "visible message")
+    result = subprocess.run([str(binary), *application_names], text=True, capture_output=True)
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or result.stderr.strip() or "visible message read failed")
+    return payload
+
+
+def _build_native(source: Path, binary: Path, label: str) -> Path:
+    ensure_layout()
+    needs_build = not binary.exists() or source.stat().st_mtime > binary.stat().st_mtime
+    if needs_build:
+        result = subprocess.run(
+            [
+                "clang", "-fobjc-arc", "-fmodules", "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
+                "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
+                str(source), "-o", str(binary),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to build guarded {label} helper:\n{result.stderr.strip()}")
+    return binary
