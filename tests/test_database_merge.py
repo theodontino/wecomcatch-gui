@@ -83,7 +83,8 @@ class DatabaseMergeTest(unittest.TestCase):
 
             with database.connect() as connection:
                 status = connection.execute(
-                    "SELECT archive_status FROM conversations WHERE id=?", ("conversation",)
+                    "SELECT archive_status FROM conversation_current_state WHERE id=?",
+                    ("conversation",),
                 ).fetchone()["archive_status"]
             self.assertEqual("complete", status)
 
@@ -108,10 +109,32 @@ class DatabaseMergeTest(unittest.TestCase):
 
             with database.connect() as connection:
                 count = connection.execute(
-                    "SELECT COUNT(*) count FROM conversations WHERE archive_status='pending'"
+                    "SELECT COUNT(*) count FROM conversation_current_state WHERE archive_status='pending'"
                 ).fetchone()["count"]
 
             self.assertEqual(3, count)
+
+    def test_legacy_conversations_table_is_not_written_by_discovery(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.replace_discovered_conversations([{
+                "id": "ax-legacy",
+                "title": "Legacy Backup",
+                "subtitle": "preview",
+                "identity_hint": "legacy\\0one",
+                "source_role": "AXRow",
+                "row_index": 1,
+            }])
+
+            with database.connect() as connection:
+                old_count = connection.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+                new_count = connection.execute(
+                    "SELECT COUNT(*) FROM conversation_registry WHERE registry_id='ax-legacy'"
+                ).fetchone()[0]
+            self.assertEqual(0, old_count)
+            self.assertEqual(1, new_count)
 
     def test_direction_coverage_counts_text_only_as_actionable_unknown(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -301,6 +324,59 @@ class NewModelTest(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(9, pending[0]["row_index"])
             self.assertEqual(9, latest["observed_row_index"])
+
+    def test_status_changes_do_not_write_legacy_conversations(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            with database.connect() as conn:
+                conn.execute(
+                    """INSERT INTO conversations
+                       (id, title, identity_hint, first_seen_at, last_seen_at, archive_status)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        "ax-backup", "Backup", "backup\\0one",
+                        "2026-01-01T00:00:00+00:00",
+                        "2026-01-01T00:00:00+00:00",
+                        "pending",
+                    ),
+                )
+            database.record_scan([
+                {"id": "ax-backup", "title": "Backup", "identity_hint": "backup\\0one",
+                 "row_index": 1, "archive_filter": {"excluded": False}},
+            ], "scan-1")
+
+            database.set_conversation_status("ax-backup", "complete")
+            database.update_conversation_row_index("ax-backup", 7)
+
+            with database.connect() as conn:
+                legacy = conn.execute(
+                    "SELECT archive_status, metadata_json FROM conversations WHERE id='ax-backup'"
+                ).fetchone()
+                current = conn.execute(
+                    "SELECT archive_status, row_index FROM conversation_current_state WHERE id='ax-backup'"
+                ).fetchone()
+            self.assertEqual("pending", legacy["archive_status"])
+            self.assertEqual("{}", legacy["metadata_json"])
+            self.assertEqual("complete", current["archive_status"])
+            self.assertEqual(7, current["row_index"])
+
+    def test_new_schema_foreign_keys_point_to_registry(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+
+            with database.connect() as conn:
+                message_targets = {
+                    row["table"] for row in conn.execute("PRAGMA foreign_key_list(messages)")
+                }
+                checkpoint_targets = {
+                    row["table"] for row in conn.execute("PRAGMA foreign_key_list(checkpoints)")
+                }
+            self.assertEqual({"conversation_registry"}, message_targets)
+            self.assertEqual({"conversation_registry"}, checkpoint_targets)
 
 
 if __name__ == "__main__":

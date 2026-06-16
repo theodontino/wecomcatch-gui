@@ -10,6 +10,16 @@ combines Accessibility role, title, visual position, avatar fingerprint when
 available, and later a sample of message history. Ambiguous identities are
 never silently merged.
 
+Runtime conversation state is stored in three append-friendly layers:
+
+- `conversation_registry`: stable local conversation identities.
+- `conversation_observations`: one immutable observation per scan per visible conversation.
+- `conversation_archive_log`: one immutable archive-state transition per status change.
+
+The legacy `conversations` table is kept only as a migration/backup layer. New
+scan, archive, row-index, and status updates must not write to it. Message and
+checkpoint ownership points at `conversation_registry`, not the legacy table.
+
 ## Normalized message
 
 ```json
@@ -29,4 +39,3 @@ never silently merged.
 
 Non-text messages use the same schema with textual content markers. Unknown
 times remain null rather than being invented.
-
