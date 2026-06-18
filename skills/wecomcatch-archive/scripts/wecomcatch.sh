@@ -23,6 +23,12 @@ case "${1:-}" in
   scan-full-sidebar)
     exec "$CLI" scan-full-sidebar
     ;;
+  incremental-check)
+    exec "$CLI" check-incremental
+    ;;
+  incremental-auto)
+    exec "$CLI" check-incremental --auto
+    ;;
   archive-one)
     exec "$CLI" archive-pending --limit 1
     ;;
@@ -44,6 +50,9 @@ case "${1:-}" in
   refresh-time)
     exec "$CLI" refresh-time-context
     ;;
+  repair-time)
+    exec "$CLI" repair-time-context
+    ;;
   summarize)
     if [ "$#" -ne 2 ]; then
       echo "usage: wecomcatch.sh summarize <conversation-id>" >&2
@@ -56,7 +65,7 @@ case "${1:-}" in
     exec "$CLI" summarize "$2"
     ;;
   *)
-    echo "allowed commands: status plan scan scan-coverage scan-full-sidebar archive-one archive-all archive-one-start archive-all-start archive-status export refresh-time summarize" >&2
+    echo "allowed commands: status plan scan scan-coverage scan-full-sidebar incremental-check incremental-auto archive-one archive-all archive-one-start archive-all-start archive-status export refresh-time repair-time summarize" >&2
     exit 2
     ;;
 esac

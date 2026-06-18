@@ -20,9 +20,12 @@ def _scan_candidates(config: dict) -> tuple:
     return path, annotate_candidates(candidates, config)
 
 
-def archive_pending(limit: int = 1, config: dict = None) -> dict:
+def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) -> dict:
     config = config or load_config()
     pending = pending_conversations(0)
+    target_ids = set(conversation_ids or [])
+    if target_ids:
+        pending = [task for task in pending if task["id"] in target_ids]
     ignored = []
     tasks = []
     for task in pending:
@@ -39,6 +42,7 @@ def archive_pending(limit: int = 1, config: dict = None) -> dict:
         "mode": "bootstrap_pending_conversations",
         "started_at": datetime.now(timezone.utc).isoformat(),
         "requested_limit": limit,
+        "requested_conversation_ids": sorted(target_ids),
         "task_count": len(tasks),
         "ignored": ignored,
         "tasks": [],

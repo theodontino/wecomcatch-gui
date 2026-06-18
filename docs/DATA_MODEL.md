@@ -16,9 +16,9 @@ Runtime conversation state is stored in three append-friendly layers:
 - `conversation_observations`: one immutable observation per scan per visible conversation.
 - `conversation_archive_log`: one immutable archive-state transition per status change.
 
-The legacy `conversations` table is kept only as a migration/backup layer. New
-scan, archive, row-index, and status updates must not write to it. Message and
-checkpoint ownership points at `conversation_registry`, not the legacy table.
+Fresh databases do not create the legacy `conversations` table. A compatibility
+reader can import an old database when that table is present, but all live state,
+message ownership, and checkpoints use `conversation_registry`.
 
 ## Normalized message
 
@@ -39,3 +39,16 @@ checkpoint ownership points at `conversation_registry`, not the legacy table.
 
 Non-text messages use the same schema with textual content markers. Unknown
 times remain null rather than being invented.
+
+WeCom UI labels are interpreted in `Asia/Shanghai`. `sent_at` is stored as an
+ISO 8601 timestamp with an explicit `+08:00` offset. Relative labels are resolved
+against the capture time before they are persisted.
+
+## Incremental baseline
+
+After a successful archive, `last_archived_at` divides observations into two
+groups. Incremental detection compares the newest observation after that time
+with the newest observation at or before it. Preview text, unread hints, and
+normalized visible-time markers may mark a conversation pending. Natural label
+aging such as `下午 2:00` becoming `昨天` does not count as a change when both
+labels resolve to the same calendar date.

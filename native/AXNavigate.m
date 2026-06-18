@@ -218,9 +218,12 @@ static AXUIElementRef RowForGlobalIndex(AXUIElementRef table, NSArray *tableChil
     if (requestedRow >= 0 && requestedRow < (NSInteger)tableChildren.count) {
         AXUIElementRef child = (__bridge AXUIElementRef)tableChildren[requestedRow];
         CGSize size = AXSize(child);
-        BOOL validRow = [AXRole(child) isEqualToString:(__bridge NSString *)kAXRowRole]
+        // 第 3 次 fallback：放宽高度校验，允许 offscreen 行 (height=0) 通过。
+        // 选择后企微会自动滚动到该行。
+        NSString *role = AXRole(child);
+        BOOL validRow = [role isEqualToString:(__bridge NSString *)kAXRowRole]
             && size.width >= 180 && size.width <= 400
-            && size.height >= 50 && size.height <= 90;
+            && size.height <= 90;  // 不再要求 height >= 50（允许 0）
         if (validRow) return child;
     }
     return NULL;
@@ -428,7 +431,7 @@ int main(int argc, const char *argv[]) {
         CGSize rowSize = AXSize(row);
         BOOL validRow = [AXRole(row) isEqualToString:(__bridge NSString *)kAXRowRole]
             && rowSize.width >= 180 && rowSize.width <= 400
-            && rowSize.height >= 50 && rowSize.height <= 90;
+            && ((rowSize.height >= 50 && rowSize.height <= 90) || rowSize.height == 0);
         if (!validRow) {
             CFRelease(appElement);
             return Emit(@{ @"ok": @NO, @"error": @"Requested row is not a conversation item" }, 2);

@@ -2,14 +2,26 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
+from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
+
 
 def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
     center_x = payload.get("table_x", 0) + payload["table_width"] / 2
     messages = []
+    now = datetime.now(WECOM_TIMEZONE)
     for row in payload.get("rows", []):
         source_row = row.get("source_index")
         nodes = row.get("nodes", [])
-        separators = [_text(node) for node in nodes if node.get("role") == "AXStaticText" and _text(node)]
+        raw_separators = [_text(node) for node in nodes if node.get("role") == "AXStaticText" and _text(node)]
+        time_context = None
+        sent_at = None
+        for sep in raw_separators:
+            if is_time_label(sep):
+                resolved = resolve_time_context(sep, now)
+                if resolved is not None:
+                    time_context = resolved.strftime("%Y-%m-%d %H:%M")
+                    sent_at = resolved.isoformat()
+                break
         content_nodes = [node for node in nodes if node.get("role") == "AXTextArea" and _text(node)]
         for node in content_nodes:
             content = _text(node)
@@ -21,8 +33,8 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
             messages.append({
                 "id": "sha256:" + hashlib.sha256(identity.encode()).hexdigest(),
                 "conversation_id": conversation_id,
-                "sent_at": None,
-                "time_context": separators[0] if separators else None,
+                "sent_at": sent_at,
+                "time_context": time_context,
                 "sender": None,
                 "direction": direction,
                 "message_type": "text",
@@ -38,8 +50,8 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
             messages.append({
                 "id": "sha256:" + hashlib.sha256(identity.encode()).hexdigest(),
                 "conversation_id": conversation_id,
-                "sent_at": None,
-                "time_context": separators[0] if separators else None,
+                "sent_at": sent_at,
+                "time_context": time_context,
                 "sender": None,
                 "direction": "unknown",
                 "message_type": "attachment",

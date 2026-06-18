@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from .accessibility import _find_conversation_table, _row_text_fields, _walk, conversation_candidates
 from .layout import _find_message_table
+from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
 
 
 def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
@@ -34,16 +35,24 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
     table_size = message_table.get("size") or {}
     center_x = table_position.get("x", 0) + table_size.get("width", 0) / 2
     time_context = None
+    sent_at = None
     messages = []
     occurrence = {}
+    now = datetime.now(WECOM_TIMEZONE)
     for fallback_index, row in enumerate(message_table.get("children", [])):
         if row.get("role") != "AXRow":
             continue
         row_index = row.get("source_index", fallback_index)
         fields = _row_text_fields(row)
         separators = [field["text"] for field in fields if field["role"] == "AXStaticText"]
-        if separators:
-            time_context = separators[0]
+        for candidate in separators:
+            if not is_time_label(candidate):
+                continue
+            resolved = resolve_time_context(candidate, now)
+            if resolved is not None:
+                time_context = resolved.strftime("%Y-%m-%d %H:%M")
+                sent_at = resolved.isoformat()
+            break
         content_fields = [field for field in fields if field["role"] == "AXTextArea"]
         image_count = sum(1 for node, _ in _walk(row, []) if node.get("role") == "AXImage")
         if content_fields:
@@ -55,7 +64,7 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
                 messages.append(
                     _message(
                         conversation["id"], row_index, content, "text", direction,
-                        time_context, occurrence[key], source_snapshot,
+                        time_context, occurrence[key], source_snapshot, sent_at,
                     )
                 )
         elif image_count:
@@ -65,7 +74,7 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
             messages.append(
                 _message(
                     conversation["id"], row_index, content, "attachment", "unknown",
-                    time_context, occurrence[key], source_snapshot,
+                    time_context, occurrence[key], source_snapshot, sent_at,
                 )
             )
     return {"conversation": conversation, "messages": messages}
@@ -79,7 +88,7 @@ def _direction(field, center_x):
     return "incoming" if x + width / 2 < center_x else "outgoing"
 
 
-def _message(conversation_id, row_index, content, message_type, direction, time_context, occurrence, source_snapshot):
+def _message(conversation_id, row_index, content, message_type, direction, time_context, occurrence, source_snapshot, sent_at=None):
     identity = json.dumps(
         [conversation_id, content, message_type, direction, time_context, occurrence],
         ensure_ascii=False,
@@ -89,7 +98,7 @@ def _message(conversation_id, row_index, content, message_type, direction, time_
     return {
         "id": f"sha256:{digest}",
         "conversation_id": conversation_id,
-        "sent_at": None,
+        "sent_at": sent_at,
         "time_context": time_context,
         "sender": None,
         "direction": direction,

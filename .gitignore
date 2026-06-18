@@ -1,7 +1,8 @@
 runtime/
 build/
+local-backups/
+docs/FLOWCHART.html
 config.local.json
 *.pyc
 __pycache__/
 .DS_Store
-
