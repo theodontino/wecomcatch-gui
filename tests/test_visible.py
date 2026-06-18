@@ -22,6 +22,28 @@ class VisibleMessagesTest(unittest.TestCase):
         messages = normalize_visible_messages(payload, "conversation")
         self.assertEqual(["incoming", "outgoing"], [item["direction"] for item in messages])
 
+    def test_resolves_visible_message_timestamp_in_wecom_timezone(self):
+        payload = {
+            "table_x": 100,
+            "table_width": 600,
+            "rows": [{
+                "source_index": 1,
+                "nodes": [
+                    {"role": "AXStaticText", "value": "2026年6月18日 下午 3:00"},
+                    {
+                        "role": "AXTextArea",
+                        "value": "hello",
+                        "position": {"x": 120, "y": 0},
+                        "size": {"width": 100, "height": 20},
+                    },
+                ],
+            }],
+        }
+
+        messages = normalize_visible_messages(payload, "conversation")
+
+        self.assertEqual("2026-06-18T15:00:00+08:00", messages[0]["sent_at"])
+
 
 if __name__ == "__main__":
     unittest.main()

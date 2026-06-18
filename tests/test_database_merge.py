@@ -6,11 +6,20 @@ from unittest.mock import patch
 from wecomcatch import database
 
 
-def message(identifier, content, direction="unknown", confidence=0.65, source_row=0):
+def message(
+    identifier,
+    content,
+    direction="unknown",
+    confidence=0.65,
+    source_row=0,
+    sent_at=None,
+    time_context=None,
+):
     return {
         "id": identifier,
         "conversation_id": "conversation",
-        "sent_at": None,
+        "sent_at": sent_at,
+        "time_context": time_context,
         "sender": None,
         "direction": direction,
         "message_type": "text",
@@ -62,6 +71,28 @@ class DatabaseMergeTest(unittest.TestCase):
             self.assertEqual(2, result["matched"])
             self.assertEqual(["incoming", "incoming"], [row["direction"] for row in rows])
 
+    def test_matching_message_backfills_absolute_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.merge_messages([message("a", "one")])
+            database.merge_messages([
+                message(
+                    "b",
+                    "one",
+                    sent_at="2026-06-18T10:30:00+08:00",
+                    time_context="2026-06-18 10:30",
+                )
+            ])
+            with database.connect() as connection:
+                row = connection.execute(
+                    "SELECT sent_at, time_context FROM messages"
+                ).fetchone()
+
+            self.assertEqual("2026-06-18T10:30:00+08:00", row["sent_at"])
+            self.assertEqual("2026-06-18 10:30", row["time_context"])
+
     def test_rediscovered_conversation_with_messages_is_not_requeued(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
@@ -77,8 +108,6 @@ class DatabaseMergeTest(unittest.TestCase):
             }
             database.replace_discovered_conversations([candidate])
             database.merge_messages([message("a", "one")])
-            with database.connect() as connection:
-                connection.execute("DELETE FROM conversations WHERE id=?", ("conversation",))
             database.replace_discovered_conversations([candidate])
 
             with database.connect() as connection:
@@ -114,7 +143,7 @@ class DatabaseMergeTest(unittest.TestCase):
 
             self.assertEqual(3, count)
 
-    def test_legacy_conversations_table_is_not_written_by_discovery(self):
+    def test_clean_database_does_not_create_legacy_conversations_table(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
         ):
@@ -129,11 +158,13 @@ class DatabaseMergeTest(unittest.TestCase):
             }])
 
             with database.connect() as connection:
-                old_count = connection.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+                legacy_table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations'"
+                ).fetchone()
                 new_count = connection.execute(
                     "SELECT COUNT(*) FROM conversation_registry WHERE registry_id='ax-legacy'"
                 ).fetchone()[0]
-            self.assertEqual(0, old_count)
+            self.assertIsNone(legacy_table)
             self.assertEqual(1, new_count)
 
     def test_direction_coverage_counts_text_only_as_actionable_unknown(self):
@@ -325,23 +356,11 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(9, pending[0]["row_index"])
             self.assertEqual(9, latest["observed_row_index"])
 
-    def test_status_changes_do_not_write_legacy_conversations(self):
+    def test_status_changes_use_only_registry_model(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
         ):
             database.initialize()
-            with database.connect() as conn:
-                conn.execute(
-                    """INSERT INTO conversations
-                       (id, title, identity_hint, first_seen_at, last_seen_at, archive_status)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (
-                        "ax-backup", "Backup", "backup\\0one",
-                        "2026-01-01T00:00:00+00:00",
-                        "2026-01-01T00:00:00+00:00",
-                        "pending",
-                    ),
-                )
             database.record_scan([
                 {"id": "ax-backup", "title": "Backup", "identity_hint": "backup\\0one",
                  "row_index": 1, "archive_filter": {"excluded": False}},
@@ -352,15 +371,118 @@ class NewModelTest(unittest.TestCase):
 
             with database.connect() as conn:
                 legacy = conn.execute(
-                    "SELECT archive_status, metadata_json FROM conversations WHERE id='ax-backup'"
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations'"
                 ).fetchone()
                 current = conn.execute(
                     "SELECT archive_status, row_index FROM conversation_current_state WHERE id='ax-backup'"
                 ).fetchone()
-            self.assertEqual("pending", legacy["archive_status"])
-            self.assertEqual("{}", legacy["metadata_json"])
+            self.assertIsNone(legacy)
             self.assertEqual("complete", current["archive_status"])
             self.assertEqual(7, current["row_index"])
+
+    def test_incremental_detection_compares_with_archive_baseline(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            candidate = {
+                "id": "ax-stale",
+                "title": "Family",
+                "subtitle": "old",
+                "identity_hint": "family\\0one",
+                "row_index": 1,
+                "visible_time": "下午 2:00",
+                "unread_count_hint": 0,
+                "archive_filter": {"excluded": False},
+            }
+            database.record_scan([candidate], "scan-baseline")
+            database.set_conversation_status("ax-stale", "complete")
+            database.record_scan([{**candidate, "subtitle": "new"}], "scan-change")
+            database.record_scan([{**candidate, "subtitle": "new"}], "scan-repeat")
+            with database.connect() as conn:
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-baseline'",
+                    ("2026-06-18T01:00:00+00:00",),
+                )
+                conn.execute(
+                    "UPDATE conversation_archive_log SET last_archived_at=?, transitioned_at=? "
+                    "WHERE registry_id='ax-stale' AND archive_status='complete'",
+                    ("2026-06-18T02:00:00+00:00", "2026-06-18T02:00:00+00:00"),
+                )
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-change'",
+                    ("2026-06-18T03:00:00+00:00",),
+                )
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-repeat'",
+                    ("2026-06-18T04:00:00+00:00",),
+                )
+
+            report = database.detect_and_mark_stale()
+
+            self.assertEqual(1, report["marked_count"])
+            self.assertIn("preview_changed", report["stale_conversations"][0]["reasons"])
+
+    def test_incremental_detection_ignores_natural_time_label_aging(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            candidate = {
+                "id": "ax-aging",
+                "title": "Family",
+                "subtitle": "same",
+                "identity_hint": "family\\0aging",
+                "row_index": 1,
+                "visible_time": "下午 2:00",
+                "unread_count_hint": 0,
+                "archive_filter": {"excluded": False},
+            }
+            database.record_scan([candidate], "scan-baseline")
+            database.set_conversation_status("ax-aging", "complete")
+            database.record_scan([{**candidate, "visible_time": "昨天"}], "scan-current")
+            with database.connect() as conn:
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-baseline'",
+                    ("2026-06-17T06:00:00+00:00",),
+                )
+                conn.execute(
+                    "UPDATE conversation_archive_log SET last_archived_at=?, transitioned_at=? "
+                    "WHERE registry_id='ax-aging' AND archive_status='complete'",
+                    ("2026-06-17T07:00:00+00:00", "2026-06-17T07:00:00+00:00"),
+                )
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-current'",
+                    ("2026-06-18T06:00:00+00:00",),
+                )
+
+            report = database.detect_and_mark_stale()
+
+            self.assertEqual(0, report["marked_count"])
+
+    def test_repair_time_context_visits_every_batch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.merge_messages([
+                message(
+                    str(index),
+                    f"message-{index}",
+                    time_context="2026年6月18日 上午 1:00",
+                )
+                for index in range(6)
+            ])
+
+            report = database.repair_time_context(batch_size=2)
+            with database.connect() as conn:
+                remaining = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE sent_at IS NULL"
+                ).fetchone()[0]
+
+            self.assertEqual(6, report["total_checked"])
+            self.assertEqual(6, report["updated"])
+            self.assertEqual(0, remaining)
 
     def test_new_schema_foreign_keys_point_to_registry(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(

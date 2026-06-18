@@ -15,7 +15,7 @@ from .accessibility import (
 )
 from .batch import archive_pending
 from .config import load_config
-from .database import initialize, merge_messages, rebuild_messages_from_snapshots, record_scan, replace_discovered_conversations, scan_coverage, status as database_status
+from .database import detect_and_mark_stale, initialize, merge_messages, rebuild_messages_from_snapshots, record_scan, repair_time_context, replace_discovered_conversations, scan_coverage, status as database_status
 from .directions import classify_current_directions
 from .extraction import extract_current_conversation
 from .exporting import export_completed, refresh_time_context_from_captures
@@ -63,6 +63,9 @@ def main(argv=None) -> int:
     scan_coverage_parser = subparsers.add_parser("scan-coverage", help="show scan coverage report")
     scan_coverage_parser.add_argument("--scan-id", default=None, help="scan id to report on (default: latest)")
     subparsers.add_parser("scan-full-sidebar", help="full sidebar scan: refresh registry without archiving")
+    incremental_parser = subparsers.add_parser("check-incremental", help="detect conversations with new messages and mark them pending")
+    incremental_parser.add_argument("--auto", action="store_true", help="automatically run scan-sessions and archive-pending after marking")
+    subparsers.add_parser("repair-time-context", help="resolve relative time_context to absolute sent_at for all existing messages")
     subparsers.add_parser("status", help="show archive state")
     args = parser.parse_args(argv)
 
@@ -90,6 +93,8 @@ def main(argv=None) -> int:
             "scan-coverage": lambda: command_scan_coverage(args.scan_id),
             "scan-full-sidebar": command_scan_full_sidebar,
             "summarize": lambda: command_summarize(args.conversation_id),
+            "check-incremental": lambda: command_check_incremental(args.auto),
+            "repair-time-context": command_repair_time_context,
             "status": command_status,
         }[args.command]()
     except (RuntimeError, OSError, json.JSONDecodeError) as error:
@@ -156,8 +161,14 @@ def command_inspect() -> int:
 
 
 def command_scan_sessions() -> int:
+    result = _run_session_scan()
+    _print_session_scan(result)
+    return 0 if result["candidates"] else 2
+
+
+def _run_session_scan(config: dict = None) -> dict:
     initialize()
-    config = load_config()
+    config = config or load_config()
     snapshot_path, payload = inspect_conversations(config["application_names"])
     candidates = annotate_candidates(conversation_candidates_from_rows(payload), config)
     scan_result = record_scan(candidates)
@@ -172,13 +183,19 @@ def command_scan_sessions() -> int:
         "candidates": candidates,
     }
     result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    result["result_path"] = str(result_path)
+    return result
+
+
+def _print_session_scan(result: dict) -> None:
+    scan_result = result["scan"]
+    coverage = result["coverage"]
     print(f"Scan: {scan_result['scan_id']}")
     print(f"  Observed:                {coverage['observed_this_scan']}")
     print(f"  Registry total:          {coverage['registry_total']}")
     print(f"  Missing from registry:   {coverage['missing_from_registry']}")
     print(f"  New registrations:       {scan_result['new_registrations']}")
     print(f"  Filtered:                {coverage['filtered_count']}")
-    return 0 if candidates else 2
 
 
 def command_scan_coverage(scan_id: str = None) -> int:
@@ -472,6 +489,41 @@ def command_summarize(conversation_id: str) -> int:
         str(archive_path), str(output_path), config["openclaw"]
     )
     print(json.dumps({"conversation_id": conversation_id, "summary": result["output"]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def command_check_incremental(auto_mode: bool = False) -> int:
+    target_ids = []
+    if auto_mode:
+        print("--- Step 1: scan-sessions ---")
+        config = load_config()
+        scan_result = _run_session_scan(config)
+        _print_session_scan(scan_result)
+        if not scan_result["candidates"]:
+            return 2
+        target_ids.extend(scan_result["scan"].get("new_registration_ids", []))
+    print("--- Checking stale conversations ---")
+    report = detect_and_mark_stale()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    target_ids.extend(item["id"] for item in report["stale_conversations"])
+    target_ids = list(dict.fromkeys(target_ids))
+    if auto_mode and target_ids:
+        print("--- Step 3: archive-pending ---")
+        result = archive_pending(0, config, conversation_ids=target_ids)
+        print(json.dumps({
+            "archive_status": result["status"],
+            "task_count": result["task_count"],
+            "target_conversation_ids": target_ids,
+            "completed": sum(item.get("status") in {"complete", "client_limit"} for item in result["tasks"]),
+            "failed": sum(item.get("status") == "failed" for item in result["tasks"]),
+        }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def command_repair_time_context() -> int:
+    print("Repairing time_context for all existing messages...")
+    report = repair_time_context()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 

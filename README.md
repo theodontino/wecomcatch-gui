@@ -27,7 +27,7 @@ WeComCatch 是一个本地优先的 macOS 企业微信文本归档工具。它�
 4. 附件不下载，只在文本中保留占位标记，例如 `[image]`、`[file: visible-name.pdf]`。
 5. 将标准化后的 JSONL 交给 OpenClaw，生成 Markdown 文档或摘要。
 
-当前实现已经支持全量扫描、待处理队列、单会话归档、批量归档、方向识别、附件占位、JSONL/Markdown 导出和 OpenClaw 适配。真正的“两日增量归档”还在后续里程碑中：目前已经有活动字段和全量基线设计，但变更调度与重叠消息锚点采集尚未完成。
+当前实现已经支持全量扫描、待处理队列、单会话归档、批量归档、方向识别、附件占位、绝对时间戳、增量变化检测、JSONL/Markdown 导出和 OpenClaw 适配。增量检测以最后一次成功归档前的侧栏观测为基线，综合比较预览文本、未读提示和归一化后的可见时间。
 
 ## 快速开始
 
@@ -61,9 +61,12 @@ runtime/
   exports/              导出的 JSONL、Markdown、OpenClaw 输出
 ```
 
-数据库主逻辑已经迁到 `conversation_registry`、`conversation_observations`
-和 `conversation_archive_log`。旧 `conversations` 表只保留为迁移/备份层；
-新的扫描、归档状态、行号修正和消息归属不再写入旧表。
+数据库只使用 `conversation_registry`、`conversation_observations` 和
+`conversation_archive_log` 三层会话模型。全新初始化不会再创建旧
+`conversations` 表；消息和检查点直接归属于 `conversation_registry`。
+
+消息时间统一按企业微信界面的 `Asia/Shanghai` 时区解析，`sent_at` 保存为带
+`+08:00` 偏移的 ISO 8601 绝对时间。无法可靠识别的时间保持为空，不会猜测。
 
 编译出来的原生辅助程序和缓存保存在 `build/`。
 
@@ -73,6 +76,10 @@ runtime/
 - `doctor`：检查 macOS 环境、依赖工具、Accessibility 权限和企业微信进程。
 - `inspect`：导出完整 Accessibility 树，主要用于诊断。
 - `scan-sessions`：用轻量只读侧栏索引扫描会话，写入数据库任务队列；被过滤的会话会标记为 `ignored`。
+- `scan-full-sidebar`：从顶部到底部扫描当前客户端已加载的全部侧栏会话，首次初始化时使用。
+- `check-incremental`：比较最新侧栏观测与最后归档基线，把变化会话标为 `pending`。
+- `check-incremental --auto`：先扫描，再只归档本轮新增或变化的会话。
+- `repair-time-context`：分批回修缺失的绝对时间戳；新数据库通常不需要执行。
 - `archive-row N`：归档当前侧栏第 `N` 行会话，并在结束后尝试恢复原选中会话。
 - `archive-pending --limit N`：归档待处理会话；`--limit 0` 表示处理全部待处理项。
 - `archive-pending-bg --limit N`：后台启动待处理归档；已有任务运行时不会重复启动。
@@ -93,15 +100,23 @@ make export
 ./bin/wecomcatch status
 ```
 
-确认结果符合预期后，再执行全量初始化归档：
+确认结果符合预期后，首次初始化先完整扫描侧栏，再执行全量归档：
 
 ```bash
+./bin/wecomcatch scan-full-sidebar
 ./bin/wecomcatch archive-pending-bg --limit 0
 ./bin/wecomcatch archive-job-status
 make export
 ```
 
 当前数据库中如果存在大量 `pending`，说明还没有完成全量基线。只有全量基线完成后，后续增量模式才有明确的“已归档锚点”可依赖。
+
+全量基线完成后，日常增量检查使用：
+
+```bash
+./bin/wecomcatch check-incremental --auto
+./bin/wecomcatch export-completed
+```
 
 OpenClaw 调用时应优先使用后台命令：先启动 `archive-pending-bg --limit 0`，之后每隔 `job_monitor.poll_seconds` 查询一次 `archive-job-status`。如果状态建议是 `continue_waiting_and_poll`，继续等待；如果是 `start_next_archive_pending`，说明上一批完成但仍有待处理会话，可以继续启动下一批；如果是 `run_export_next`，进入导出；如果是 `review_failures_before_restart` 或 `review_incomplete_batch_before_restart`，先人工检查失败项或未收尾任务，不要直接重启。
 

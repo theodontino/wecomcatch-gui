@@ -168,6 +168,19 @@ def _select_after_sidebar_scroll(
             }
         except Exception as error:
             errors.append(str(error))
+    # 所有滚动方式都失败后，尝试直接选中目标行。
+    # 原生 RowForGlobalIndex 会尝试 tableChildren[row] 直接取值，
+    # 即使行不可见也可能通过 offscreen 索引选中，让企微自动滚过去。
+    try:
+        result = select_existing_conversation(
+            row,
+            config["application_names"],
+            expected_title=expected.get("title"),
+            expected_subtitle=_expected_subtitle(expected),
+        )
+        return {**result, "selection_strategy": "direct_fallback", "requested_row": row}
+    except Exception as error:
+        errors.append(str(error))
     raise RuntimeError(
         "unable to locate conversation after sidebar scroll: " + " | ".join(errors[-4:])
     )

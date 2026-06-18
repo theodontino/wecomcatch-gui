@@ -26,12 +26,12 @@ The database uses three layers:
 2. **`conversation_observations`** — immutable log of what each scan saw. One row per scan per conversation.
 3. **`conversation_archive_log`** — immutable log of archive state transitions (`pending` → `partial` → `complete`). One row per state change.
 
-`scan-sessions` only writes to registry + observations. It no longer modifies
-archive status. The pending queue is derived from the archive log, not from scan
-results. Archive operations append state transitions — they never overwrite.
+`scan-sessions` writes registry + observations. Existing archive state is not
+overwritten; a newly discovered conversation receives its initial `pending`
+transition. Archive operations append state transitions instead of overwriting.
 
-The legacy `conversations` table is read-only backup/migration data. Do not write
-new runtime state to it or treat it as the source of truth.
+Fresh databases do not contain a legacy `conversations` table. Treat the registry
+model as the only source of truth.
 
 ## Commands
 
@@ -41,6 +41,8 @@ scripts/wecomcatch.sh plan
 scripts/wecomcatch.sh scan
 scripts/wecomcatch.sh scan-coverage [--scan-id <id>]
 scripts/wecomcatch.sh scan-full-sidebar
+scripts/wecomcatch.sh incremental-check
+scripts/wecomcatch.sh incremental-auto
 scripts/wecomcatch.sh archive-one
 scripts/wecomcatch.sh archive-all
 scripts/wecomcatch.sh archive-one-start
@@ -48,6 +50,7 @@ scripts/wecomcatch.sh archive-all-start
 scripts/wecomcatch.sh archive-status
 scripts/wecomcatch.sh export
 scripts/wecomcatch.sh refresh-time
+scripts/wecomcatch.sh repair-time
 scripts/wecomcatch.sh summarize <conversation-id>
 ```
 
@@ -80,6 +83,17 @@ bottom, records all visible conversations, and restores the original scroll posi
 It never archives.
 
 Use `scan-coverage` to check the gap between registry and the last scan.
+
+## Incremental collection
+
+Use `incremental-check` to compare the latest sidebar observations with the last
+successful archive baseline. This command only marks changed conversations
+`pending`; it does not switch conversations.
+
+Use `incremental-auto` only when the user explicitly requests collection. It scans
+first, then archives only conversations newly discovered or changed in that scan.
+It must not start unrelated pre-existing pending work. Timestamps are resolved in
+`Asia/Shanghai` and stored with an explicit `+08:00` offset.
 
 ## Archiving
 
