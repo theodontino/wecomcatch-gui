@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from .paths import JOBS_DIR, PROJECT_ROOT, RUNS_DIR, ensure_layout
 ACTIVE_JOB_PATH = JOBS_DIR / "active-archive-job.json"
 
 
-def start_archive_pending_job(limit: int) -> dict:
+def start_archive_pending_job(limit: int = 0, conversation_ids=None, mode: str = "sync") -> dict:
     if limit < 0:
         raise RuntimeError("limit must be zero or positive")
     ensure_layout()
@@ -26,11 +27,18 @@ def start_archive_pending_job(limit: int) -> dict:
     log_path = JOBS_DIR / f"{job_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
-        str(PROJECT_ROOT / "bin" / "wecomcatch"),
-        "archive-pending",
+        sys.executable,
+        "-m",
+        "wecomcatch.worker",
         "--limit",
         str(limit),
     ]
+    target_ids = list(dict.fromkeys(conversation_ids or []))
+    target_path = None
+    if target_ids:
+        target_path = JOBS_DIR / f"{job_id}-targets.json"
+        _write_json(target_path, {"conversation_ids": target_ids})
+        command.extend(["--target-file", str(target_path)])
     with log_path.open("ab") as log_handle:
         process = subprocess.Popen(
             command,
@@ -41,8 +49,10 @@ def start_archive_pending_job(limit: int) -> dict:
         )
     meta = {
         "job_id": job_id,
-        "mode": "archive_pending",
+        "mode": mode,
         "limit": limit,
+        "target_count": len(target_ids),
+        "target_file": str(target_path) if target_path else None,
         "pid": process.pid,
         "command": command,
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -74,7 +84,7 @@ def archive_job_status(meta: dict = None) -> dict:
     poll_seconds = int(monitor.get("poll_seconds", 600))
     default_seconds = int(monitor.get("default_seconds_per_conversation", 240))
     estimate = _estimate(meta, summary, db, default_seconds, running)
-    decision = _decision(running, summary, db)
+    decision = _decision(running, summary, db, meta)
     result = {
         "job_id": meta.get("job_id"),
         "job_status": "running" if running else "exited",
@@ -86,6 +96,8 @@ def archive_job_status(meta: dict = None) -> dict:
         "database": db,
         "estimate": estimate,
         "poll_after_seconds": poll_seconds,
+        "target_count": int(meta.get("target_count") or 0),
+        "target_file": meta.get("target_file"),
         "decision": decision,
         "safety_mode": "no_outbound_communication",
     }
@@ -94,6 +106,24 @@ def archive_job_status(meta: dict = None) -> dict:
         _write_json(ACTIVE_JOB_PATH, meta)
         _write_json(JOBS_DIR / f"{meta['job_id']}.json", meta)
     return result
+
+
+def unfinished_target_ids(meta: dict = None) -> list:
+    """Return unfinished ids from the most recent targeted sync job."""
+    meta = meta or _read_json(ACTIVE_JOB_PATH)
+    if not meta or meta.get("mode") != "sync" or not meta.get("target_file"):
+        return []
+    target_payload = _read_json(Path(meta["target_file"])) or {}
+    target_ids = target_payload.get("conversation_ids") or []
+    report = _latest_batch_report(meta)
+    if not report:
+        return list(dict.fromkeys(target_ids))
+    completed = {
+        task.get("conversation_id")
+        for task in report["payload"].get("tasks") or []
+        if task.get("status") in {"complete", "client_limit"}
+    }
+    return [conversation_id for conversation_id in target_ids if conversation_id not in completed]
 
 
 def _summarize_report(report: dict) -> dict:
@@ -141,7 +171,7 @@ def _estimate(meta: dict, summary: dict, db: dict, default_seconds: int, running
     started_at = _parse_time(meta.get("started_at"))
     elapsed = max(0, (datetime.now(timezone.utc) - started_at).total_seconds()) if started_at else 0
     pending_count = int((db.get("conversations") or {}).get("pending", 0))
-    task_count = summary.get("task_count") or pending_count
+    task_count = summary.get("task_count") or int(meta.get("target_count") or 0) or pending_count
     completed = int(summary.get("completed") or 0)
     failed = int(summary.get("failed") or 0)
     partial = int(summary.get("partial") or 0)
@@ -168,12 +198,14 @@ def _estimate(meta: dict, summary: dict, db: dict, default_seconds: int, running
     }
 
 
-def _decision(running: bool, summary: dict, db: dict) -> str:
+def _decision(running: bool, summary: dict, db: dict, meta: dict = None) -> str:
     if running:
         return "continue_waiting_and_poll"
     if summary.get("status") == "running" or summary.get("running"):
         return "review_incomplete_batch_before_restart"
     if summary.get("status") == "complete":
+        if (meta or {}).get("mode") == "sync":
+            return "run_export_next"
         pending = int((db.get("conversations") or {}).get("pending", 0))
         if pending > 0:
             return "start_next_archive_pending"

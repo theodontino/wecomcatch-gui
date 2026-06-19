@@ -216,6 +216,8 @@ class NewModelTest(unittest.TestCase):
                 self.assertEqual("hello", obs["observed_subtitle"])
                 self.assertEqual(5, obs["observed_row_index"])
                 self.assertEqual(2, obs["observed_unread_count_hint"])
+                self.assertIsNotNone(obs["observed_message_at"])
+                self.assertEqual("day", obs["observed_time_precision"])
 
                 log = conn.execute(
                     "SELECT archive_status FROM conversation_archive_log WHERE registry_id='ax-test01' ORDER BY id DESC LIMIT 1"
@@ -244,19 +246,24 @@ class NewModelTest(unittest.TestCase):
         ):
             database.initialize()
             candidate = {"id": "ax-test03", "title": "Chat", "identity_hint": "chat\\0one",
-                         "row_index": 1, "archive_filter": {"excluded": False}}
+                         "row_index": 1, "visible_time": "下午 2:00",
+                         "archive_filter": {"excluded": False}}
             database.record_scan([candidate], "scan-1")
             database.set_conversation_status("ax-test03", "complete")
 
             with database.connect() as conn:
                 log = conn.execute(
-                    "SELECT archive_status, last_archived_at FROM conversation_archive_log WHERE registry_id='ax-test03' ORDER BY id DESC LIMIT 1"
+                    "SELECT archive_status, last_archived_at, last_observed_message_at, "
+                    "last_observed_time_precision FROM conversation_archive_log "
+                    "WHERE registry_id='ax-test03' ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 self.assertEqual("complete", log["archive_status"])
                 self.assertIsNotNone(log["last_archived_at"])
 
                 # Verify last_archived_at is populated
                 self.assertTrue(log["last_archived_at"])
+                self.assertTrue(log["last_observed_message_at"].endswith("+08:00"))
+                self.assertEqual("minute", log["last_observed_time_precision"])
 
     def test_pending_excludes_complete_conversations(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -275,6 +282,96 @@ class NewModelTest(unittest.TestCase):
             pending_ids = {p["id"] for p in pending}
             self.assertIn("ax-p1", pending_ids)
             self.assertNotIn("ax-p2", pending_ids)
+
+    def test_partial_conversation_with_messages_remains_retryable(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.record_scan([{
+                "id": "conversation",
+                "title": "Retry",
+                "identity_hint": "retry\\0one",
+                "row_index": 1,
+                "archive_filter": {"excluded": False},
+            }], "scan-1")
+            database.merge_messages([message("a", "partial content")])
+            database.set_conversation_status("conversation", "partial")
+
+            pending_ids = {item["id"] for item in database.pending_conversations()}
+
+            self.assertIn("conversation", pending_ids)
+
+    def test_initialize_backfills_absolute_archive_baseline(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.record_scan([{
+                "id": "ax-backfill",
+                "title": "Backfill",
+                "subtitle": "preview",
+                "identity_hint": "backfill\\0one",
+                "row_index": 1,
+                "visible_time": "下午 2:00",
+                "archive_filter": {"excluded": False},
+            }], "scan-1")
+            database.set_conversation_status("ax-backfill", "complete")
+            with database.connect() as conn:
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_message_at=NULL, "
+                    "observed_time_precision=NULL WHERE registry_id='ax-backfill'"
+                )
+                conn.execute(
+                    "UPDATE conversation_archive_log SET last_observed_message_at=NULL, "
+                    "last_observed_time_precision=NULL, last_observed_subtitle=NULL "
+                    "WHERE registry_id='ax-backfill'"
+                )
+
+            database.initialize()
+            with database.connect() as conn:
+                baseline = conn.execute(
+                    "SELECT last_observed_message_at, last_observed_time_precision, "
+                    "last_observed_subtitle FROM conversation_archive_state "
+                    "WHERE registry_id='ax-backfill'"
+                ).fetchone()
+
+            self.assertTrue(baseline["last_observed_message_at"].endswith("+08:00"))
+            self.assertEqual("minute", baseline["last_observed_time_precision"])
+            self.assertEqual("preview", baseline["last_observed_subtitle"])
+
+    def test_initialize_uses_latest_message_when_old_observation_has_no_time(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.record_scan([{
+                "id": "conversation",
+                "title": "No sidebar time",
+                "subtitle": "preview",
+                "identity_hint": "no-time\\0one",
+                "row_index": 1,
+                "archive_filter": {"excluded": False},
+            }], "scan-1")
+            database.merge_messages([
+                message(
+                    "latest",
+                    "latest message",
+                    sent_at="2026-06-18T15:30:00+08:00",
+                    time_context="2026-06-18 15:30",
+                )
+            ])
+            database.set_conversation_status("conversation", "complete")
+
+            database.initialize()
+            with database.connect() as conn:
+                baseline = conn.execute(
+                    "SELECT last_observed_message_at, last_observed_time_precision "
+                    "FROM conversation_archive_state WHERE registry_id='conversation'"
+                ).fetchone()
+
+            self.assertEqual("2026-06-18T15:30:00+08:00", baseline["last_observed_message_at"])
+            self.assertEqual("minute", baseline["last_observed_time_precision"])
 
     def test_is_filtered_can_be_unset(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -447,16 +544,114 @@ class NewModelTest(unittest.TestCase):
                     ("2026-06-17T06:00:00+00:00",),
                 )
                 conn.execute(
-                    "UPDATE conversation_archive_log SET last_archived_at=?, transitioned_at=? "
+                    "UPDATE conversation_archive_log SET last_archived_at=?, transitioned_at=?, "
+                    "last_observed_message_at=?, last_observed_time_precision=? "
                     "WHERE registry_id='ax-aging' AND archive_status='complete'",
-                    ("2026-06-17T07:00:00+00:00", "2026-06-17T07:00:00+00:00"),
+                    (
+                        "2026-06-17T07:00:00+00:00",
+                        "2026-06-17T07:00:00+00:00",
+                        "2026-06-17T14:00:00+08:00",
+                        "minute",
+                    ),
                 )
                 conn.execute(
-                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-current'",
-                    ("2026-06-18T06:00:00+00:00",),
+                    "UPDATE conversation_observations SET observed_at=?, observed_message_at=?, "
+                    "observed_time_precision=? WHERE scan_id='scan-current'",
+                    (
+                        "2026-06-18T06:00:00+00:00",
+                        "2026-06-17T00:00:00+08:00",
+                        "day",
+                    ),
                 )
 
             report = database.detect_and_mark_stale()
+
+            self.assertEqual(0, report["marked_count"])
+
+    def test_incremental_detection_uses_persisted_absolute_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            candidate = {
+                "id": "ax-time",
+                "title": "Family",
+                "subtitle": "same preview",
+                "identity_hint": "family\\0time",
+                "row_index": 1,
+                "visible_time": "下午 2:00",
+                "unread_count_hint": 0,
+                "archive_filter": {"excluded": False},
+            }
+            database.record_scan([candidate], "scan-baseline")
+            database.set_conversation_status("ax-time", "complete")
+            database.record_scan([{**candidate, "visible_time": "下午 3:00"}], "scan-current")
+            with database.connect() as conn:
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-baseline'",
+                    ("2026-06-18T06:00:00+00:00",),
+                )
+                conn.execute(
+                    "UPDATE conversation_archive_log SET last_archived_at=?, "
+                    "last_observed_message_at=?, last_observed_time_precision=? "
+                    "WHERE registry_id='ax-time' AND archive_status='complete'",
+                    (
+                        "2026-06-18T06:30:00+00:00",
+                        "2026-06-18T14:00:00+08:00",
+                        "minute",
+                    ),
+                )
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=?, observed_message_at=?, "
+                    "observed_time_precision=? WHERE scan_id='scan-current'",
+                    (
+                        "2026-06-18T07:00:00+00:00",
+                        "2026-06-18T15:00:00+08:00",
+                        "minute",
+                    ),
+                )
+
+            report = database.detect_and_mark_stale("scan-current")
+
+            self.assertEqual(1, report["marked_count"])
+            self.assertEqual(
+                ["latest_message_at_advanced"],
+                report["stale_conversations"][0]["reasons"],
+            )
+
+    def test_incremental_detection_only_uses_requested_full_scan(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            candidate = {
+                "id": "ax-scan-scope",
+                "title": "Family",
+                "subtitle": "old",
+                "identity_hint": "family\\0scope",
+                "row_index": 1,
+                "visible_time": "下午 2:00",
+                "archive_filter": {"excluded": False},
+            }
+            database.record_scan([candidate], "scan-baseline")
+            database.set_conversation_status("ax-scan-scope", "complete")
+            database.record_scan([{**candidate, "subtitle": "changed"}], "newer-scan")
+            with database.connect() as conn:
+                conn.execute(
+                    "UPDATE conversation_archive_log SET last_archived_at=? "
+                    "WHERE registry_id='ax-scan-scope' AND archive_status='complete'",
+                    ("2026-06-18T01:00:00+00:00",),
+                )
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='scan-baseline'",
+                    ("2026-06-18T00:00:00+00:00",),
+                )
+                conn.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id='newer-scan'",
+                    ("2026-06-18T02:00:00+00:00",),
+                )
+
+            report = database.detect_and_mark_stale("different-scan")
 
             self.assertEqual(0, report["marked_count"])
 

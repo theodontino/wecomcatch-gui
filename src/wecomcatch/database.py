@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS conversation_observations (
     observed_title TEXT NOT NULL,
     observed_subtitle TEXT,
     observed_visible_time TEXT,
+    observed_message_at TEXT,
+    observed_time_precision TEXT,
     observed_row_index INTEGER,
     observed_unread_count_hint INTEGER DEFAULT 0,
     observed_at TEXT NOT NULL
@@ -75,6 +77,9 @@ CREATE TABLE IF NOT EXISTS conversation_archive_log (
     archive_status TEXT NOT NULL,
     last_archived_at TEXT,
     last_message_anchor TEXT,
+    last_observed_message_at TEXT,
+    last_observed_time_precision TEXT,
+    last_observed_subtitle TEXT,
     message_count INTEGER DEFAULT 0,
     last_error TEXT,
     transitioned_at TEXT NOT NULL
@@ -87,6 +92,9 @@ SELECT
     a.archive_status,
     a.last_archived_at,
     a.last_message_anchor,
+    a.last_observed_message_at,
+    a.last_observed_time_precision,
+    a.last_observed_subtitle,
     a.message_count,
     a.last_error,
     a.transitioned_at
@@ -105,12 +113,18 @@ SELECT
     o.observed_title AS title,
     o.observed_subtitle AS subtitle,
     o.observed_visible_time AS visible_time,
+    o.observed_message_at AS observed_message_at,
+    o.observed_time_precision AS observed_time_precision,
     o.observed_row_index AS row_index,
     o.observed_unread_count_hint AS unread_count_hint,
     o.observed_at AS last_seen_at,
+    o.scan_id AS latest_scan_id,
     s.archive_status,
     s.last_archived_at,
     s.last_message_anchor,
+    s.last_observed_message_at,
+    s.last_observed_time_precision,
+    s.last_observed_subtitle,
     s.message_count
 FROM conversation_registry r
 LEFT JOIN conversation_observations o ON o.id = (
@@ -144,7 +158,146 @@ def initialize() -> None:
             connection.execute("ALTER TABLE messages ADD COLUMN source_row INTEGER")
         if "time_context" not in columns:
             connection.execute("ALTER TABLE messages ADD COLUMN time_context TEXT")
+        observation_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(conversation_observations)")
+        }
+        if "observed_message_at" not in observation_columns:
+            connection.execute(
+                "ALTER TABLE conversation_observations ADD COLUMN observed_message_at TEXT"
+            )
+        if "observed_time_precision" not in observation_columns:
+            connection.execute(
+                "ALTER TABLE conversation_observations ADD COLUMN observed_time_precision TEXT"
+            )
+        archive_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(conversation_archive_log)")
+        }
+        if "last_observed_message_at" not in archive_columns:
+            connection.execute(
+                "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_message_at TEXT"
+            )
+        if "last_observed_time_precision" not in archive_columns:
+            connection.execute(
+                "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_time_precision TEXT"
+            )
+        if "last_observed_subtitle" not in archive_columns:
+            connection.execute(
+                "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_subtitle TEXT"
+            )
+        _recreate_views(connection)
+        _backfill_archive_observation_baselines(connection)
     migrate_schema()
+
+
+def _recreate_views(connection) -> None:
+    connection.executescript(
+        """
+        DROP VIEW IF EXISTS conversation_current_state;
+        DROP VIEW IF EXISTS conversation_archive_state;
+
+        CREATE VIEW conversation_archive_state AS
+        SELECT
+            a.registry_id,
+            a.archive_status,
+            a.last_archived_at,
+            a.last_message_anchor,
+            a.last_observed_message_at,
+            a.last_observed_time_precision,
+            a.last_observed_subtitle,
+            a.message_count,
+            a.last_error,
+            a.transitioned_at
+        FROM conversation_archive_log a
+        WHERE a.id IN (
+            SELECT MAX(a2.id) FROM conversation_archive_log a2
+            GROUP BY a2.registry_id
+        );
+
+        CREATE VIEW conversation_current_state AS
+        SELECT
+            r.registry_id AS id,
+            r.identity_hint,
+            r.first_seen_at,
+            r.is_filtered,
+            o.observed_title AS title,
+            o.observed_subtitle AS subtitle,
+            o.observed_visible_time AS visible_time,
+            o.observed_message_at,
+            o.observed_time_precision,
+            o.observed_row_index AS row_index,
+            o.observed_unread_count_hint AS unread_count_hint,
+            o.observed_at AS last_seen_at,
+            o.scan_id AS latest_scan_id,
+            s.archive_status,
+            s.last_archived_at,
+            s.last_message_anchor,
+            s.last_observed_message_at,
+            s.last_observed_time_precision,
+            s.last_observed_subtitle,
+            s.message_count
+        FROM conversation_registry r
+        LEFT JOIN conversation_observations o ON o.id = (
+            SELECT o2.id FROM conversation_observations o2
+            WHERE o2.registry_id = r.registry_id
+            ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1
+        )
+        LEFT JOIN conversation_archive_state s ON r.registry_id = s.registry_id;
+        """
+    )
+
+
+def _backfill_archive_observation_baselines(connection) -> None:
+    """Populate absolute baselines for archives created before these columns existed."""
+    rows = connection.execute(
+        """
+        SELECT id, registry_id, last_archived_at
+        FROM conversation_archive_log
+        WHERE archive_status IN ('complete', 'client_limit')
+          AND last_archived_at IS NOT NULL
+          AND last_observed_message_at IS NULL
+        """
+    ).fetchall()
+    for row in rows:
+        observation = connection.execute(
+            """
+            SELECT observed_subtitle, observed_visible_time, observed_message_at,
+                   observed_time_precision, observed_at
+            FROM conversation_observations
+            WHERE registry_id = ? AND observed_at <= ?
+            ORDER BY observed_at DESC, id DESC
+            LIMIT 1
+            """,
+            (row["registry_id"], row["last_archived_at"]),
+        ).fetchone()
+        if observation is None:
+            continue
+        message_at = observation["observed_message_at"]
+        precision = observation["observed_time_precision"]
+        if message_at is None and observation["observed_visible_time"]:
+            message_at, precision = _resolve_observed_message_time(
+                observation["observed_visible_time"], observation["observed_at"]
+            )
+        if message_at is None:
+            message_row = connection.execute(
+                """
+                SELECT MAX(sent_at) AS latest_message_at
+                FROM messages
+                WHERE conversation_id=? AND sent_at IS NOT NULL
+                """,
+                (row["registry_id"],),
+            ).fetchone()
+            if message_row and message_row["latest_message_at"]:
+                message_at = message_row["latest_message_at"]
+                precision = "minute"
+        connection.execute(
+            """
+            UPDATE conversation_archive_log
+            SET last_observed_message_at=?, last_observed_time_precision=?,
+                last_observed_subtitle=?
+            WHERE id=?
+            """,
+            (message_at, precision, observation["observed_subtitle"], row["id"]),
+        )
 
 
 def migrate_schema() -> None:
@@ -214,6 +367,7 @@ def migrate_schema() -> None:
         if migrated > 0:
             import sys as _sys
             _sys.stderr.write(f"wecomcatch: migrated {migrated} conversations to new tables\n")
+        _backfill_archive_observation_baselines(connection)
         _migrate_foreign_keys_to_registry(connection)
         return migrated
 
@@ -330,6 +484,9 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
     with connect() as connection:
         for candidate in candidates:
             rid = candidate["id"]
+            observed_message_at, observed_time_precision = _resolve_observed_message_time(
+                candidate.get("visible_time"), now
+            )
             seen_count += 1
             existing = connection.execute(
                 "SELECT 1 FROM conversation_registry WHERE registry_id = ?",
@@ -339,11 +496,13 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
                 connection.execute(
                     """INSERT INTO conversation_observations
                        (scan_id, registry_id, observed_title, observed_subtitle,
-                        observed_visible_time, observed_row_index,
+                        observed_visible_time, observed_message_at,
+                        observed_time_precision, observed_row_index,
                         observed_unread_count_hint, observed_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (scan_id, rid, candidate["title"], candidate.get("subtitle"),
-                     candidate.get("visible_time"), candidate.get("row_index"),
+                     candidate.get("visible_time"), observed_message_at,
+                     observed_time_precision, candidate.get("row_index"),
                      candidate.get("unread_count_hint", 0), now),
                 )
             else:
@@ -357,11 +516,13 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
                 connection.execute(
                     """INSERT INTO conversation_observations
                        (scan_id, registry_id, observed_title, observed_subtitle,
-                        observed_visible_time, observed_row_index,
+                        observed_visible_time, observed_message_at,
+                        observed_time_precision, observed_row_index,
                         observed_unread_count_hint, observed_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (scan_id, rid, candidate["title"], candidate.get("subtitle"),
-                     candidate.get("visible_time"), candidate.get("row_index"),
+                     candidate.get("visible_time"), observed_message_at,
+                     observed_time_precision, candidate.get("row_index"),
                      candidate.get("unread_count_hint", 0), now),
                 )
                 connection.execute(
@@ -380,6 +541,20 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
         "new_registrations": new_count,
         "new_registration_ids": new_registration_ids,
     }
+
+
+def _resolve_observed_message_time(label, observed_at):
+    if not label:
+        return None, None
+    from .time_resolver import resolve_time_context, time_label_precision
+
+    try:
+        reference = datetime.fromisoformat(observed_at)
+        resolved = resolve_time_context(label, reference)
+        precision = time_label_precision(label, reference)
+    except (TypeError, ValueError):
+        return None, None
+    return (resolved.isoformat(), precision) if resolved else (None, None)
 
 
 def scan_coverage(scan_id: str) -> dict:
@@ -619,14 +794,28 @@ def _append_archive_status(
     archive_status: str,
     transitioned_at: str,
     message_count: int,
+    observed_message_at=None,
+    observed_time_precision=None,
+    observed_subtitle=None,
 ) -> None:
     _ensure_registry_row(connection, conversation_id)
     last_archived_at = transitioned_at if archive_status in {"complete", "client_limit"} else None
     connection.execute(
         """INSERT INTO conversation_archive_log
-           (registry_id, archive_status, last_archived_at, message_count, transitioned_at)
-           VALUES (?, ?, ?, ?, ?)""",
-        (conversation_id, archive_status, last_archived_at, message_count, transitioned_at),
+           (registry_id, archive_status, last_archived_at,
+            last_observed_message_at, last_observed_time_precision,
+            last_observed_subtitle, message_count, transitioned_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            conversation_id,
+            archive_status,
+            last_archived_at,
+            observed_message_at if last_archived_at else None,
+            observed_time_precision if last_archived_at else None,
+            observed_subtitle if last_archived_at else None,
+            message_count,
+            transitioned_at,
+        ),
     )
 
 
@@ -638,7 +827,23 @@ def set_conversation_status(conversation_id: str, archive_status: str) -> None:
             "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
             (conversation_id,),
         ).fetchone()[0]
-        _append_archive_status(connection, conversation_id, archive_status, now, msg_count)
+        observation = connection.execute(
+            """
+            SELECT observed_message_at, observed_time_precision, subtitle
+            FROM conversation_current_state WHERE id=?
+            """,
+            (conversation_id,),
+        ).fetchone()
+        _append_archive_status(
+            connection,
+            conversation_id,
+            archive_status,
+            now,
+            msg_count,
+            observation["observed_message_at"] if observation else None,
+            observation["observed_time_precision"] if observation else None,
+            observation["subtitle"] if observation else None,
+        )
 
 
 def update_conversation_row_index(conversation_id: str, row_index: int) -> None:
@@ -648,7 +853,8 @@ def update_conversation_row_index(conversation_id: str, row_index: int) -> None:
         _ensure_registry_row(connection, conversation_id)
         current = connection.execute(
             """
-            SELECT id, title, subtitle, visible_time, unread_count_hint
+            SELECT id, title, subtitle, visible_time, observed_message_at,
+                   observed_time_precision, unread_count_hint
             FROM conversation_current_state
             WHERE id = ?
             """,
@@ -658,15 +864,18 @@ def update_conversation_row_index(conversation_id: str, row_index: int) -> None:
             connection.execute(
                 """INSERT INTO conversation_observations
                    (scan_id, registry_id, observed_title, observed_subtitle,
-                    observed_visible_time, observed_row_index,
+                    observed_visible_time, observed_message_at,
+                    observed_time_precision, observed_row_index,
                     observed_unread_count_hint, observed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     scan_id,
                     conversation_id,
                     current["title"] or "",
                     current["subtitle"],
                     current["visible_time"],
+                    current["observed_message_at"],
+                    current["observed_time_precision"],
                     row_index,
                     current["unread_count_hint"] or 0,
                     now,
@@ -684,7 +893,8 @@ def pending_conversations(limit: int = 0) -> list:
           AND (c.archive_status IS NULL
                OR c.archive_status = 'pending'
                OR c.archive_status = 'failed'
-               OR (c.archive_status IN ('partial', 'client_limit')
+               OR c.archive_status = 'partial'
+               OR (c.archive_status = 'client_limit'
                    AND NOT EXISTS (
                        SELECT 1 FROM messages WHERE messages.conversation_id = c.id
                    )))
@@ -711,8 +921,8 @@ def pending_conversations(limit: int = 0) -> list:
     return result
 
 
-def detect_and_mark_stale() -> dict:
-    """Mark archived conversations whose latest observation changed from its baseline."""
+def detect_and_mark_stale(scan_id: str = None) -> dict:
+    """Mark conversations whose persisted absolute sidebar timestamp advanced."""
     initialize()
     marked = []
     with connect() as connection:
@@ -720,40 +930,25 @@ def detect_and_mark_stale() -> dict:
             SELECT
                 reg.registry_id AS id,
                 current_state.title,
-                latest.observed_subtitle AS current_subtitle,
-                baseline.observed_subtitle AS baseline_subtitle,
-                latest.observed_visible_time AS current_visible_time,
-                baseline.observed_visible_time AS baseline_visible_time,
-                latest.observed_unread_count_hint AS current_unread_count,
-                latest.observed_at AS current_observed_at,
-                baseline.observed_at AS baseline_observed_at
+                current_state.subtitle AS current_subtitle,
+                archive.last_observed_subtitle AS baseline_subtitle,
+                current_state.observed_message_at AS current_message_at,
+                archive.last_observed_message_at AS baseline_message_at,
+                current_state.observed_time_precision AS current_time_precision,
+                archive.last_observed_time_precision AS baseline_time_precision,
+                current_state.unread_count_hint AS current_unread_count,
+                current_state.last_seen_at AS current_observed_at
             FROM conversation_registry reg
             JOIN conversation_archive_state archive
               ON archive.registry_id = reg.registry_id
             JOIN conversation_current_state current_state
               ON current_state.id = reg.registry_id
-            JOIN conversation_observations latest
-              ON latest.id = (
-                  SELECT current_obs.id
-                  FROM conversation_observations current_obs
-                  WHERE current_obs.registry_id = reg.registry_id
-                  ORDER BY current_obs.observed_at DESC, current_obs.id DESC
-                  LIMIT 1
-              )
-            LEFT JOIN conversation_observations baseline
-              ON baseline.id = (
-                  SELECT baseline_obs.id
-                  FROM conversation_observations baseline_obs
-                  WHERE baseline_obs.registry_id = reg.registry_id
-                    AND baseline_obs.observed_at <= archive.last_archived_at
-                  ORDER BY baseline_obs.observed_at DESC, baseline_obs.id DESC
-                  LIMIT 1
-              )
             WHERE reg.is_filtered = 0
               AND archive.archive_status IN ('complete', 'client_limit')
               AND archive.last_archived_at IS NOT NULL
-              AND latest.observed_at > archive.last_archived_at
-        """).fetchall()
+              AND current_state.last_seen_at > archive.last_archived_at
+              AND (? IS NULL OR current_state.latest_scan_id = ?)
+        """, (scan_id, scan_id)).fetchall()
 
         for row in rows:
             reasons = _observation_change_reasons(row)
@@ -766,6 +961,8 @@ def detect_and_mark_stale() -> dict:
                 "title": row["title"],
                 "previous_preview": row["baseline_subtitle"],
                 "current_preview": row["current_subtitle"],
+                "previous_message_at": row["baseline_message_at"],
+                "current_message_at": row["current_message_at"],
                 "reasons": reasons,
             })
     return {
@@ -776,50 +973,45 @@ def detect_and_mark_stale() -> dict:
 
 def _observation_change_reasons(row) -> list:
     reasons = []
-    if row["baseline_observed_at"] is None:
-        return ["missing_archive_baseline"]
+    time_comparison = _compare_observed_message_time(
+        row["current_message_at"],
+        row["current_time_precision"],
+        row["baseline_message_at"],
+        row["baseline_time_precision"],
+    )
+    if time_comparison > 0:
+        reasons.append("latest_message_at_advanced")
+    elif row["current_message_at"] and not row["baseline_message_at"]:
+        reasons.append("absolute_time_baseline_missing")
+
+    # Minute and day-only labels can hide multiple messages in one bucket.
     if (row["current_subtitle"] or "") != (row["baseline_subtitle"] or ""):
         reasons.append("preview_changed")
     if int(row["current_unread_count"] or 0) > 0:
         reasons.append("unread_messages")
-    if _visible_time_changed(
-        row["current_visible_time"],
-        row["current_observed_at"],
-        row["baseline_visible_time"],
-        row["baseline_observed_at"],
-    ):
-        reasons.append("visible_time_changed")
     return reasons
 
 
-def _visible_time_changed(current_label, current_observed_at, baseline_label, baseline_observed_at) -> bool:
-    if not current_label and not baseline_label:
-        return False
-    if not current_label or not baseline_label:
-        return True
-
-    from .time_resolver import resolve_time_context, time_label_precision
-
+def _compare_observed_message_time(
+    current_value,
+    current_precision,
+    baseline_value,
+    baseline_precision,
+) -> int:
+    if not current_value or not baseline_value:
+        return 0
     try:
-        current_reference = datetime.fromisoformat(current_observed_at)
-        baseline_reference = datetime.fromisoformat(baseline_observed_at)
-        current_time = resolve_time_context(current_label, current_reference)
-        baseline_time = resolve_time_context(baseline_label, baseline_reference)
+        current_time = datetime.fromisoformat(current_value)
+        baseline_time = datetime.fromisoformat(baseline_value)
     except (TypeError, ValueError):
-        current_time = baseline_time = None
-
-    if current_time is None or baseline_time is None:
-        return " ".join(current_label.split()) != " ".join(baseline_label.split())
-
-    precisions = {
-        time_label_precision(current_label, current_reference),
-        time_label_precision(baseline_label, baseline_reference),
-    }
-    if "day" in precisions:
-        return current_time.date() != baseline_time.date()
-    return current_time.replace(second=0, microsecond=0) != baseline_time.replace(
-        second=0, microsecond=0
-    )
+        return 0
+    if "day" in {current_precision, baseline_precision}:
+        current_time = current_time.date()
+        baseline_time = baseline_time.date()
+    else:
+        current_time = current_time.replace(second=0, microsecond=0)
+        baseline_time = baseline_time.replace(second=0, microsecond=0)
+    return (current_time > baseline_time) - (current_time < baseline_time)
 
 
 def repair_time_context(batch_size: int = 500) -> dict:

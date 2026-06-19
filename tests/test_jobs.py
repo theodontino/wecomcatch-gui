@@ -87,6 +87,36 @@ class JobMonitorTest(unittest.TestCase):
         self.assertEqual("start_next_archive_pending", result["decision"])
         self.assertEqual(3, result["estimate"]["remaining_conversations"])
 
+    def test_targeted_sync_completion_ignores_unrelated_pending_rows(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
+             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
+             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
+             patch.object(jobs, "_pid_running", return_value=False), \
+             patch.object(jobs, "database_status", return_value={
+                 "conversations": {"complete": 2, "pending": 99},
+                 "messages": 5,
+                 "recent_runs": [],
+             }), \
+             patch.object(jobs, "load_config", return_value={"job_monitor": {}}):
+            jobs.RUNS_DIR.mkdir(parents=True)
+            report_path = jobs.RUNS_DIR / "batch-sync.json"
+            jobs._write_json(report_path, {
+                "status": "complete",
+                "task_count": 1,
+                "tasks": [{"conversation_id": "changed", "status": "complete"}],
+            })
+            result = jobs.archive_job_status({
+                "job_id": "sync",
+                "mode": "sync",
+                "pid": 999,
+                "target_count": 1,
+                "started_at": "2026-06-16T00:00:00+00:00",
+                "report_path": str(report_path),
+            })
+
+        self.assertEqual("run_export_next", result["decision"])
+
     def test_status_flags_incomplete_batch_after_process_exit(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
@@ -128,12 +158,48 @@ class JobMonitorTest(unittest.TestCase):
              patch.object(jobs, "_pid_running", return_value=False), \
              patch.object(jobs.subprocess, "Popen", return_value=process), \
              patch.object(jobs, "archive_job_status", return_value={"job_status": "running"}):
-            result = jobs.start_archive_pending_job(1)
+            result = jobs.start_archive_pending_job(
+                0,
+                conversation_ids=["ax-a", "ax-b"],
+                mode="sync",
+            )
             meta = jobs._read_json(jobs.ACTIVE_JOB_PATH)
+            target_payload = jobs._read_json(Path(meta["target_file"]))
 
         self.assertTrue(result["started"])
         self.assertEqual(456, meta["pid"])
-        self.assertEqual(1, meta["limit"])
+        self.assertEqual(0, meta["limit"])
+        self.assertEqual(2, meta["target_count"])
+        self.assertEqual("sync", meta["mode"])
+        self.assertEqual(["ax-a", "ax-b"], target_payload["conversation_ids"])
+
+    def test_unfinished_target_ids_excludes_completed_tasks(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
+             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
+             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"):
+            jobs.JOBS_DIR.mkdir(parents=True)
+            jobs.RUNS_DIR.mkdir(parents=True)
+            target_path = jobs.JOBS_DIR / "sync-targets.json"
+            report_path = jobs.RUNS_DIR / "batch-test.json"
+            jobs._write_json(target_path, {"conversation_ids": ["done", "failed", "unstarted"]})
+            jobs._write_json(report_path, {
+                "status": "partial",
+                "task_count": 3,
+                "tasks": [
+                    {"conversation_id": "done", "status": "complete"},
+                    {"conversation_id": "failed", "status": "failed"},
+                ],
+            })
+            meta = {
+                "mode": "sync",
+                "target_file": str(target_path),
+                "report_path": str(report_path),
+            }
+
+            result = jobs.unfinished_target_ids(meta)
+
+        self.assertEqual(["failed", "unstarted"], result)
 
 
 if __name__ == "__main__":
