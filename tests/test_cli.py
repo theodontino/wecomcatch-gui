@@ -3,13 +3,41 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import call, patch
 
 from wecomcatch import cli
 
 
 class CliSyncTest(unittest.TestCase):
-    def test_full_sidebar_scan_only_stabilizes_near_bottom(self):
+    def test_doctor_reports_process_probe_failure(self):
+        process_result = CompletedProcess(
+            args=["pgrep"],
+            returncode=3,
+            stdout="",
+            stderr="process inspection unavailable",
+        )
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(cli, "DIAGNOSTICS_DIR", Path(directory)), \
+             patch.object(cli, "ensure_layout"), \
+             patch.object(cli, "load_config", return_value={
+                 "application_names": ["WeCom"],
+                 "accessibility_max_depth": 1,
+                 "accessibility_max_children": 10,
+             }), \
+             patch.object(cli.subprocess, "run", return_value=process_result), \
+             patch.object(cli, "inspect", return_value=("tree.json", {
+                 "trusted": True,
+                 "application": "WeCom",
+             })):
+            output = StringIO()
+            with redirect_stdout(output):
+                result = cli.command_doctor()
+
+        self.assertEqual(0, result)
+        self.assertIn('"process_probe_error": "process inspection unavailable"', output.getvalue())
+
+    def test_full_sidebar_scan_aggregates_then_persists_once(self):
         candidate = {
             "id": "ax-sidebar",
             "title": "Sidebar Chat",
@@ -18,29 +46,99 @@ class CliSyncTest(unittest.TestCase):
             "archive_filter": {"excluded": False},
         }
         config = {"application_names": ["WeCom"]}
+        snapshots = [
+            ("snapshot.json", {
+                "rows": [{"row_index": 1}],
+                "total_row_count": 1,
+                "window_size": {"width": 1200, "height": 800},
+                "conversation_table_width": 250,
+                "scroll_value": position,
+                "previous_scroll_value": 0.35,
+            })
+            for position in (1.0, 0.6, 0.0, 0.0, 0.0)
+        ]
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(cli, "DIAGNOSTICS_DIR", Path(directory)), \
              patch.object(cli, "initialize"), \
-             patch.object(cli, "inspect_conversations", return_value=("snapshot.json", {})) as inspect, \
+             patch.object(cli, "inspect_conversations", side_effect=snapshots) as inspect, \
              patch.object(cli, "conversation_candidates_from_rows", return_value=[candidate]), \
              patch.object(cli, "annotate_candidates", return_value=[candidate]), \
-             patch.object(cli, "record_scan", return_value={"new_registration_ids": []}), \
+             patch.object(cli, "record_scan", return_value={"new_registration_ids": []}) as record, \
              patch.object(cli, "scan_coverage", return_value={
                  "registry_total": 1,
                  "observed_this_scan": 1,
                  "missing_from_registry": 0,
                  "filtered_count": 0,
              }), \
-             patch.object(cli, "get_conversation_scroll",
-                          side_effect=[0.35, 0.0, 0.2, 0.4, 0.6, 0.99, 0.99, 0.99]), \
-             patch.object(cli, "scroll_conversation_list") as scroll, \
-             patch.object(cli.time, "sleep"):
+             patch.object(cli, "scroll_conversation_list") as scroll:
             result = cli._run_full_sidebar_scan(config)
 
-        self.assertEqual(7, inspect.call_count)
+        self.assertEqual(5, inspect.call_count)
         self.assertEqual(1, result["observed_count"])
-        self.assertEqual(call(0.0, ["WeCom"]), scroll.call_args_list[0])
-        self.assertEqual(call(0.35, ["WeCom"]), scroll.call_args_list[-1])
+        self.assertEqual(1, result["raw_row_count"])
+        self.assertEqual(1, result["source_total_row_count"])
+        self.assertEqual(
+            call(["WeCom"], scroll_value=1.0, visible_only=True),
+            inspect.call_args_list[0],
+        )
+        self.assertEqual([call(0.35, ["WeCom"])], scroll.call_args_list)
+        record.assert_called_once()
+        self.assertEqual([candidate], record.call_args.args[0])
+
+    def test_full_sidebar_scan_rejects_incomplete_coverage_before_persisting(self):
+        config = {"application_names": ["WeCom"]}
+        snapshot = ("snapshot.json", {
+            "rows": [{"row_index": 1}],
+            "total_row_count": 100,
+            "scroll_value": 0.0,
+            "previous_scroll_value": 0.5,
+        })
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(cli, "DIAGNOSTICS_DIR", Path(directory)), \
+             patch.object(cli, "initialize"), \
+             patch.object(cli, "inspect_conversations", return_value=snapshot), \
+             patch.object(cli, "record_scan") as record, \
+             patch.object(cli, "scroll_conversation_list"):
+            with self.assertRaisesRegex(RuntimeError, "scan incomplete"):
+                cli._run_full_sidebar_scan(config)
+
+        record.assert_not_called()
+
+    def test_full_sidebar_scan_rejects_window_resize_before_persisting(self):
+        config = {"application_names": ["WeCom"]}
+        snapshots = [
+            ("snapshot.json", {
+                "rows": [{"row_index": 1}],
+                "total_row_count": 1,
+                "scroll_value": 1.0,
+                "previous_scroll_value": 0.5,
+                "window_size": {"width": 1200, "height": 800},
+                "conversation_table_width": 250,
+            }),
+            ("snapshot.json", {
+                "rows": [{"row_index": 1}],
+                "total_row_count": 1,
+                "scroll_value": 0.5,
+                "window_size": {"width": 1000, "height": 800},
+                "conversation_table_width": 250,
+            }),
+        ]
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(cli, "DIAGNOSTICS_DIR", Path(directory)), \
+             patch.object(cli, "initialize"), \
+             patch.object(cli, "inspect_conversations", side_effect=snapshots), \
+             patch.object(cli, "record_scan") as record, \
+             patch.object(cli, "scroll_conversation_list"), \
+             patch.object(cli, "normalize_wecom_window", return_value={
+                 "changed": True,
+             }) as normalize_window, \
+             patch.object(cli, "restore_wecom_window") as restore_window:
+            with self.assertRaisesRegex(RuntimeError, "window size changed"):
+                cli._run_full_sidebar_scan(config)
+
+        record.assert_not_called()
+        normalize_window.assert_called_once_with(config)
+        restore_window.assert_called_once_with({"changed": True}, config)
 
     def test_sync_start_full_scans_then_archives_only_selected_targets(self):
         scan_result = {

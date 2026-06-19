@@ -15,6 +15,9 @@ AppleScript, Computer Use, or WeCom UI directly.
 - Conversation switching may mark unread messages read; report this before sync.
 - Respect `config.local.json` filters.
 - Keep the Mac unlocked while a sync worker is running.
+- Do not resize, minimize, or change the WeCom sidebar width during a sync.
+- Let WeComCatch normalize and restore the window size; never adjust it with
+  AppleScript or Computer Use.
 
 ## Commands
 
@@ -37,7 +40,8 @@ partial scans, manual row selection, or an unrestricted pending archive.
 Every `sync-start` must:
 
 1. Return the current job without scanning when a worker is already running.
-2. Scan the complete loaded sidebar from top to bottom.
+2. Scan the complete loaded sidebar from bottom to top using visible rows only.
+   Abort without persisting if the window geometry changes or coverage is below 99%.
 3. Persist each conversation's absolute `observed_message_at` in
    `Asia/Shanghai` with explicit `+08:00` offset.
 4. Compare it with the absolute timestamp frozen by the last successful archive.

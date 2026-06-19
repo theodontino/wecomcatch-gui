@@ -60,11 +60,19 @@ def inspect(
     return output_path, payload
 
 
-def inspect_conversations(application_names: list) -> tuple[Path, dict]:
+def inspect_conversations(
+    application_names: list,
+    scroll_value: float = None,
+    visible_only: bool = False,
+) -> tuple[Path, dict]:
     from .navigation import read_conversation_rows
 
     ensure_layout()
-    payload = read_conversation_rows(application_names)
+    payload = read_conversation_rows(
+        application_names,
+        scroll_value=scroll_value,
+        visible_only=visible_only,
+    )
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output_path = DIAGNOSTICS_DIR / f"conversation-list-{timestamp}.json"
     with output_path.open("w", encoding="utf-8") as handle:
