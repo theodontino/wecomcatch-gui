@@ -13,8 +13,10 @@ never silently merged.
 Runtime conversation state is stored in three append-friendly layers:
 
 - `conversation_registry`: stable local conversation identities.
-- `conversation_observations`: one immutable observation per scan per visible conversation.
-- `conversation_archive_log`: one immutable archive-state transition per status change.
+- `conversation_observations`: immutable full-scan observations, including the raw
+  label, absolute `observed_message_at`, and `observed_time_precision`.
+- `conversation_archive_log`: immutable archive-state transitions plus the
+  absolute sidebar timestamp and preview frozen at each successful archive.
 
 Fresh databases do not create the legacy `conversations` table. A compatibility
 reader can import an old database when that table is present, but all live state,
@@ -46,9 +48,13 @@ against the capture time before they are persisted.
 
 ## Incremental baseline
 
-After a successful archive, `last_archived_at` divides observations into two
-groups. Incremental detection compares the newest observation after that time
-with the newest observation at or before it. Preview text, unread hints, and
-normalized visible-time markers may mark a conversation pending. Natural label
-aging such as `下午 2:00` becoming `昨天` does not count as a change when both
-labels resolve to the same calendar date.
+Every sync performs a complete sidebar scan. The visible time label is resolved
+immediately and persisted as `observed_message_at`. After a successful archive,
+that exact value and its precision are frozen as `last_observed_message_at` and
+`last_observed_time_precision` in the archive log.
+
+The next full scan compares these persisted absolute values. A newer minute/date
+becomes a target. Preview and unread changes are fallback signals for multiple
+messages inside one minute or a day-only label. Natural label aging such as
+`下午 2:00` becoming `昨天` does not count as a change when both resolve to the
+same calendar date.

@@ -1,43 +1,26 @@
 # Operations
 
-## First machine run
+## Normal run
 
-1. Open WeCom and leave its main conversation window visible.
-2. Grant Accessibility permission to the app launching WeComCatch:
-   **System Settings > Privacy & Security > Accessibility**.
-3. Run `make doctor`. Both `accessibility_trusted` and
-   `matched_application` must be positive.
-4. Run `make inspect` and inspect the generated file under
-   `runtime/diagnostics/`.
-5. Run `make scan` to create an experimental conversation registry.
-
-Do not treat the first candidate list as complete until repeated scans return
-the same identities and list scrolling has been implemented and verified.
+1. Keep WeCom open, logged in, and the Mac unlocked.
+2. Run `make doctor`.
+3. Run `make sync` once. This performs the complete sidebar scan and starts only
+   the new, timestamp-advanced, or previously unfinished targets.
+4. Poll `make sync-status` at the returned interval. Never launch a second sync
+   while the decision is `continue_waiting_and_poll`.
+5. Run `make export` after `run_export_next`.
 
 ## Failure handling
 
-- A missing permission is an environment failure, not a completed empty scan.
-- A missing WeCom process is an environment failure, not zero conversations.
-- An empty Accessibility tree triggers OCR fallback investigation.
-- Duplicate conversation titles are retained as ambiguous records until visual
-  or history fingerprints distinguish them.
+- Missing Accessibility permission or a missing WeCom process is an environment
+  failure, not an empty successful scan.
+- Locking or sleeping the Mac can remove scrollbars and tables from the
+  Accessibility tree. The batch stops after consecutive structural failures.
+- After unlocking, run `sync-start` again. The full scan is repeated and only
+  unfinished targets from the previous sync are resumed.
+- A conversation absent from the latest full sidebar scan is not selected.
 
-## Runtime containment
+## No outbound communication
 
-Generated data, native binaries, caches, diagnostics, and future screenshots
-all remain inside this project. The tool does not write to user cache folders.
-
-## No-outbound-communication enforcement
-
-- Message-composer bounds are treated as a permanent exclusion zone.
-- No text may be entered into the composer, even if the text is not sent.
-- Send buttons, call controls, reactions, contact controls, and new-conversation
-  controls are prohibited targets.
-- `Return`, `Enter`, and send shortcuts are prohibited while WeCom is active.
-- Search-field input may only be added after the target field is positively
-  identified and the composer exclusion zone is verified.
-- Each navigation action must be logged locally with its target role and bounds.
-
-The native navigation helper is deliberately narrow: it can only locate the
-guarded conversation sidebar table and press one validated `AXRow`. It exposes
-no arbitrary element selector and no keyboard or text-input function.
+The native helpers expose no text entry, send action, call action, reaction, or
+contact mutation. The composer and all communication controls remain prohibited.

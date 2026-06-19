@@ -7,51 +7,26 @@ CLI="$PROJECT_ROOT/bin/wecomcatch"
 cd "$PROJECT_ROOT"
 
 case "${1:-}" in
+  init)
+    exec "$CLI" init
+    ;;
+  doctor)
+    exec "$CLI" doctor
+    ;;
+  sync-start)
+    exec "$CLI" sync-start
+    ;;
+  sync-status)
+    exec "$CLI" sync-status
+    ;;
   status)
     exec "$CLI" status
     ;;
-  plan)
-    exec "$CLI" plan-bootstrap
-    ;;
-  scan)
-    exec "$CLI" scan-sessions
-    ;;
-  scan-coverage)
-    shift
-    exec "$CLI" scan-coverage "$@"
-    ;;
-  scan-full-sidebar)
-    exec "$CLI" scan-full-sidebar
-    ;;
-  incremental-check)
-    exec "$CLI" check-incremental
-    ;;
-  incremental-auto)
-    exec "$CLI" check-incremental --auto
-    ;;
-  archive-one)
-    exec "$CLI" archive-pending --limit 1
-    ;;
-  archive-all)
-    exec "$CLI" archive-pending-bg --limit 0
-    ;;
-  archive-one-start)
-    exec "$CLI" archive-pending-bg --limit 1
-    ;;
-  archive-all-start)
-    exec "$CLI" archive-pending-bg --limit 0
-    ;;
-  archive-status)
-    exec "$CLI" archive-job-status
-    ;;
   export)
-    exec "$CLI" export-completed
-    ;;
-  refresh-time)
-    exec "$CLI" refresh-time-context
+    exec "$CLI" export
     ;;
   repair-time)
-    exec "$CLI" repair-time-context
+    exec "$CLI" repair-time
     ;;
   summarize)
     if [ "$#" -ne 2 ]; then
@@ -65,7 +40,7 @@ case "${1:-}" in
     exec "$CLI" summarize "$2"
     ;;
   *)
-    echo "allowed commands: status plan scan scan-coverage scan-full-sidebar incremental-check incremental-auto archive-one archive-all archive-one-start archive-all-start archive-status export refresh-time repair-time summarize" >&2
+    echo "allowed commands: init doctor sync-start sync-status status export repair-time summarize" >&2
     exit 2
     ;;
 esac
