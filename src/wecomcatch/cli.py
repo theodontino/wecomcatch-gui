@@ -4,7 +4,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import time
 from datetime import datetime
 
 from . import __version__
@@ -21,7 +20,7 @@ from .database import (
 from .exporting import export_completed
 from .filtering import annotate_candidates
 from .jobs import archive_job_status, start_archive_pending_job, unfinished_target_ids
-from .navigation import get_conversation_scroll, scroll_conversation_list
+from .navigation import scroll_conversation_list
 from .openclaw import summarize_archive
 from .paths import (
     DATABASE_PATH,
@@ -30,6 +29,7 @@ from .paths import (
     PROJECT_ROOT,
     ensure_layout,
 )
+from .windowing import normalize_wecom_window, restore_wecom_window
 
 
 def main(argv=None) -> int:
@@ -91,6 +91,11 @@ def command_doctor() -> int:
         capture_output=True,
     )
     checks["wecom_processes"] = process_result.stdout.strip().splitlines()
+    if process_result.returncode not in (0, 1):
+        checks["process_probe_error"] = (
+            process_result.stderr.strip()
+            or f"pgrep failed with exit code {process_result.returncode}"
+        )
     try:
         _, payload = inspect(
             config["application_names"],
@@ -162,39 +167,63 @@ def command_sync_start() -> int:
 def _run_full_sidebar_scan(config: dict) -> dict:
     initialize()
     scan_id = f"full-sidebar-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    original_position = get_conversation_scroll(config["application_names"])
-    scroll_conversation_list(0.0, config["application_names"])
-    time.sleep(0.5)
-
-    observed_ids = set()
-    included_ids = set()
-    new_registration_ids = []
+    window_state = normalize_wecom_window(config)
+    original_position = None
+    rows_by_index = {}
     rounds = 0
     stable_rounds = 0
-    max_rounds = 60
-    scroll_step = 0.06
+    max_rounds = 500
+    max_scroll_step = 0.06
+    source_total_row_count = 0
+    initial_window_size = None
+    initial_table_width = None
+    next_position = 1.0
     try:
         while rounds < max_rounds:
-            _, payload = inspect_conversations(config["application_names"])
-            candidates = annotate_candidates(
-                conversation_candidates_from_rows(payload), config
+            _, payload = inspect_conversations(
+                config["application_names"],
+                scroll_value=next_position,
+                visible_only=True,
             )
-            scan_result = record_scan(candidates, scan_id)
-            for conversation_id in scan_result.get("new_registration_ids", []):
-                if conversation_id not in new_registration_ids:
-                    new_registration_ids.append(conversation_id)
-            round_ids = {candidate["id"] for candidate in candidates}
-            new_ids = round_ids - observed_ids
-            observed_ids.update(round_ids)
-            included_ids.update(
-                candidate["id"]
-                for candidate in candidates
-                if not candidate["archive_filter"]["excluded"]
+            if original_position is None:
+                original_position = float(
+                    payload.get("previous_scroll_value", payload.get("scroll_value", 0.0))
+                )
+            window_size = payload.get("window_size") or {}
+            if window_size:
+                current_window_size = (
+                    float(window_size.get("width", 0.0)),
+                    float(window_size.get("height", 0.0)),
+                )
+                if initial_window_size is None:
+                    initial_window_size = current_window_size
+                elif any(
+                    abs(current - initial) > 2.0
+                    for current, initial in zip(current_window_size, initial_window_size)
+                ):
+                    raise RuntimeError("WeCom window size changed during full sidebar scan")
+            table_width = payload.get("conversation_table_width")
+            if table_width is not None:
+                table_width = float(table_width)
+                if initial_table_width is None:
+                    initial_table_width = table_width
+                elif abs(table_width - initial_table_width) > 2.0:
+                    raise RuntimeError("WeCom sidebar width changed during full sidebar scan")
+            source_total_row_count = max(
+                source_total_row_count,
+                int(payload.get("total_row_count") or 0),
             )
-            current_position = get_conversation_scroll(config["application_names"])
-            if new_ids:
+            new_rows = 0
+            visible_rows = payload.get("rows", [])
+            for row in visible_rows:
+                row_index = int(row["row_index"])
+                if row_index not in rows_by_index:
+                    new_rows += 1
+                rows_by_index[row_index] = row
+            current_position = float(payload.get("scroll_value", next_position))
+            if new_rows:
                 stable_rounds = 0
-            elif current_position >= 0.98:
+            elif current_position <= 0.02:
                 stable_rounds += 1
                 if stable_rounds >= 3 and rounds > 3:
                     break
@@ -203,15 +232,40 @@ def _run_full_sidebar_scan(config: dict) -> dict:
             rounds += 1
             if rounds >= max_rounds:
                 break
-            scroll_conversation_list(
-                min(1.0, scroll_step * rounds), config["application_names"]
-            )
-            time.sleep(0.4)
+            denominator = max(source_total_row_count - len(visible_rows), 1)
+            visible_scroll_fraction = len(visible_rows) / denominator
+            scroll_step = min(max_scroll_step, max(0.002, visible_scroll_fraction * 0.75))
+            next_position = max(0.0, current_position - scroll_step)
     finally:
         try:
-            scroll_conversation_list(original_position, config["application_names"])
-        except Exception:
-            pass
+            if original_position is not None:
+                scroll_conversation_list(original_position, config["application_names"])
+        finally:
+            restore_wecom_window(window_state, config)
+
+    if source_total_row_count:
+        raw_coverage = len(rows_by_index) / source_total_row_count
+        if raw_coverage < 0.99:
+            raise RuntimeError(
+                "full sidebar scan incomplete: "
+                f"observed {len(rows_by_index)} of {source_total_row_count} rows "
+                f"({raw_coverage:.1%})"
+            )
+
+    payload = {
+        "rows": [rows_by_index[index] for index in sorted(rows_by_index)]
+    }
+    candidates = annotate_candidates(
+        conversation_candidates_from_rows(payload), config
+    )
+    scan_result = record_scan(candidates, scan_id)
+    observed_ids = {candidate["id"] for candidate in candidates}
+    included_ids = {
+        candidate["id"]
+        for candidate in candidates
+        if not candidate["archive_filter"]["excluded"]
+    }
+    new_registration_ids = scan_result.get("new_registration_ids", [])
 
     coverage = scan_coverage(scan_id)
     new_registration_ids = [
@@ -222,6 +276,11 @@ def _run_full_sidebar_scan(config: dict) -> dict:
     report = {
         "scan_id": scan_id,
         "rounds": rounds,
+        "raw_row_count": len(rows_by_index),
+        "source_total_row_count": source_total_row_count,
+        "window_size": initial_window_size,
+        "conversation_table_width": initial_table_width,
+        "window_normalization": window_state,
         "observed_count": len(observed_ids),
         "observed_ids": sorted(observed_ids),
         "new_registration_ids": new_registration_ids,

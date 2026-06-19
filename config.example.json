@@ -4,6 +4,12 @@
   "lookback_days": 2,
   "accessibility_max_depth": 14,
   "accessibility_max_children": 5000,
+  "window_normalization": {
+    "enabled": true,
+    "width": 1200,
+    "height": 800,
+    "restore_after_task": true
+  },
   "history_scan": {
     "positions": [1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0],
     "settle_seconds": 1.0,

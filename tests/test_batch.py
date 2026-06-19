@@ -69,13 +69,19 @@ class BatchTest(unittest.TestCase):
              patch.object(batch, "pending_conversations", return_value=pending), \
              patch.object(batch, "_scan_candidates", return_value=(Path("index.json"), candidates)) as scan, \
              patch.object(batch, "archive_conversation_row", side_effect=archive) as archive_call, \
-             patch.object(batch, "select_existing_conversation") as restore:
+             patch.object(batch, "select_existing_conversation") as restore, \
+             patch.object(batch, "normalize_wecom_window", return_value={
+                 "changed": True,
+             }) as normalize_window, \
+             patch.object(batch, "restore_wecom_window") as restore_window:
             report = archive_pending(0, config)
 
         self.assertEqual("complete", report["status"])
         self.assertEqual(2, archive_call.call_count)
         self.assertEqual(2, scan.call_count)  # initial index plus one final restore refresh
         restore.assert_called_once()
+        normalize_window.assert_called_once_with(config)
+        restore_window.assert_called_once_with({"changed": True}, config)
 
     def test_stops_after_consecutive_structural_navigation_failures(self):
         config = {

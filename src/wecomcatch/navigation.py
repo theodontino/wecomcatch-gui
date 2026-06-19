@@ -89,10 +89,25 @@ def get_conversation_scroll(application_names: list) -> float:
     return float(payload["value"])
 
 
-def read_conversation_rows(application_names: list) -> dict:
+def read_conversation_rows(
+    application_names: list,
+    scroll_value: float = None,
+    visible_only: bool = False,
+) -> dict:
+    if scroll_value is not None and not 0 <= scroll_value <= 1:
+        raise RuntimeError("conversation scroll value must be within 0..1")
+    if scroll_value is not None and not visible_only:
+        raise RuntimeError("scroll-and-read requires visible_only=True")
     binary = build_navigation_tool()
+    arguments = [
+        str(binary),
+        "--list-visible-conversations" if visible_only else "--list-conversations",
+    ]
+    if scroll_value is not None:
+        arguments.extend(["--scroll-conversations", str(scroll_value)])
+    arguments.extend(application_names)
     result = subprocess.run(
-        [str(binary), "--list-conversations", *application_names],
+        arguments,
         text=True,
         capture_output=True,
     )
@@ -100,6 +115,38 @@ def read_conversation_rows(application_names: list) -> dict:
     if result.returncode != 0 or not payload.get("ok"):
         raise RuntimeError(
             payload.get("error") or result.stderr.strip() or "conversation list read failed"
+        )
+    return payload
+
+
+def get_wecom_window_size(application_names: list) -> dict:
+    binary = build_navigation_tool()
+    result = subprocess.run(
+        [str(binary), "--get-window-size", *application_names],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "reading window size failed"
+        )
+    return payload["current_size"]
+
+
+def set_wecom_window_size(width: float, height: float, application_names: list) -> dict:
+    if width < 700 or height < 500:
+        raise RuntimeError("window size is below the safe minimum")
+    binary = build_navigation_tool()
+    result = subprocess.run(
+        [str(binary), "--set-window-size", str(width), str(height), *application_names],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "setting window size failed"
         )
     return payload
 

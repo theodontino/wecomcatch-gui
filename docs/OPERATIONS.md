@@ -2,7 +2,10 @@
 
 ## Normal run
 
-1. Keep WeCom open, logged in, and the Mac unlocked.
+1. Keep WeCom open, logged in, and the Mac unlocked. Do not resize, minimize,
+   or change the sidebar width during scanning or archival.
+   WeComCatch temporarily normalizes the main window to the configured size and
+   restores the original size after the scan or archive batch.
 2. Run `make doctor`.
 3. Run `make sync` once. This performs the complete sidebar scan and starts only
    the new, timestamp-advanced, or previously unfinished targets.
@@ -16,6 +19,8 @@
   failure, not an empty successful scan.
 - Locking or sleeping the Mac can remove scrollbars and tables from the
   Accessibility tree. The batch stops after consecutive structural failures.
+- The full scan aborts without persisting when the window/sidebar size changes,
+  visible rows disappear, or raw row coverage falls below 99%.
 - After unlocking, run `sync-start` again. The full scan is repeated and only
   unfinished targets from the previous sync are resumed.
 - A conversation absent from the latest full sidebar scan is not selected.

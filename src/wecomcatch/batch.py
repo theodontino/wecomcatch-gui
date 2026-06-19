@@ -12,6 +12,7 @@ from .filtering import annotate_candidates, conversation_filter
 from .navigation import select_existing_conversation
 from .paths import RUNS_DIR
 from .workflow import archive_conversation_row
+from .windowing import normalize_wecom_window, restore_wecom_window
 
 
 def _scan_candidates(config: dict) -> tuple:
@@ -56,19 +57,22 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
 
     candidates = []
     original_conversation = None
-    if tasks:
-        candidate_path, candidates = _scan_candidates(config)
-        report["conversation_index"] = str(candidate_path)
-        original_conversation = next(
-            (candidate for candidate in candidates if candidate.get("selected")), None
-        )
-        _persist(report)
+    window_state = None
 
     consecutive_navigation_failures = 0
     max_consecutive_navigation_failures = int(
         config.get("batch", {}).get("max_consecutive_navigation_failures", 5)
     )
     try:
+        if tasks:
+            window_state = normalize_wecom_window(config)
+            report["window_normalization"] = window_state
+            candidate_path, candidates = _scan_candidates(config)
+            report["conversation_index"] = str(candidate_path)
+            original_conversation = next(
+                (candidate for candidate in candidates if candidate.get("selected")), None
+            )
+            _persist(report)
         for task in tasks:
             item = {
                 "conversation_id": task["id"],
@@ -166,6 +170,10 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                 report["restored_row"] = restore_candidate["row_index"]
             except Exception as restore_error:
                 report["restore_error"] = str(restore_error)
+        try:
+            restore_wecom_window(window_state, config)
+        except Exception as window_restore_error:
+            report["window_restore_error"] = str(window_restore_error)
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
         _persist(report)
     return report

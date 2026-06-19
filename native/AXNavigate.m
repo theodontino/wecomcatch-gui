@@ -158,6 +158,11 @@ static NSArray *VisibleConversationRows(AXUIElementRef table) {
     return ConversationRows(table);
 }
 
+static NSArray *StrictVisibleConversationRows(AXUIElementRef table) {
+    id rows = AXAttribute(table, kAXVisibleRowsAttribute);
+    return [rows isKindOfClass:[NSArray class]] ? rows : @[];
+}
+
 static AXUIElementRef FindConversationScrollBar(AXUIElementRef element, NSInteger depth) {
     if (depth > 14) return NULL;
     if ([AXRole(element) isEqualToString:(__bridge NSString *)kAXScrollAreaRole]) {
@@ -301,9 +306,14 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSInteger requestedRow = NSNotFound;
         BOOL listConversations = NO;
+        BOOL listVisibleConversations = NO;
         BOOL scrollConversations = NO;
         BOOL getConversationScroll = NO;
+        BOOL getWindowSize = NO;
+        BOOL setWindowSize = NO;
         double requestedConversationScroll = -1;
+        double requestedWindowWidth = 0;
+        double requestedWindowHeight = 0;
         NSString *expectedTitle = nil;
         NSString *expectedSubtitle = nil;
         NSMutableArray<NSString *> *names = [NSMutableArray array];
@@ -313,11 +323,19 @@ int main(int argc, const char *argv[]) {
                 requestedRow = [[NSString stringWithUTF8String:argv[++index]] integerValue];
             } else if ([argument isEqualToString:@"--list-conversations"]) {
                 listConversations = YES;
+            } else if ([argument isEqualToString:@"--list-visible-conversations"]) {
+                listVisibleConversations = YES;
             } else if ([argument isEqualToString:@"--scroll-conversations"] && index + 1 < argc) {
                 scrollConversations = YES;
                 requestedConversationScroll = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
             } else if ([argument isEqualToString:@"--get-conversation-scroll"]) {
                 getConversationScroll = YES;
+            } else if ([argument isEqualToString:@"--get-window-size"]) {
+                getWindowSize = YES;
+            } else if ([argument isEqualToString:@"--set-window-size"] && index + 2 < argc) {
+                setWindowSize = YES;
+                requestedWindowWidth = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
+                requestedWindowHeight = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
             } else if ([argument isEqualToString:@"--expected-title"] && index + 1 < argc) {
                 expectedTitle = [NSString stringWithUTF8String:argv[++index]];
             } else if ([argument isEqualToString:@"--expected-subtitle"] && index + 1 < argc) {
@@ -326,12 +344,17 @@ int main(int argc, const char *argv[]) {
                 [names addObject:argument];
             }
         }
-        if (!listConversations && !scrollConversations && !getConversationScroll
+        if (!listConversations && !listVisibleConversations
+            && !scrollConversations && !getConversationScroll
+            && !getWindowSize && !setWindowSize
             && (requestedRow == NSNotFound || requestedRow < 0)) {
             return Emit(@{ @"ok": @NO, @"error": @"A non-negative conversation row is required" }, 2);
         }
         if (scrollConversations && (requestedConversationScroll < 0 || requestedConversationScroll > 1)) {
             return Emit(@{ @"ok": @NO, @"error": @"Conversation scroll value must be within 0..1" }, 2);
+        }
+        if (setWindowSize && (requestedWindowWidth < 700 || requestedWindowHeight < 500)) {
+            return Emit(@{ @"ok": @NO, @"error": @"Window size is below the safe minimum" }, 2);
         }
         if (!AXIsProcessTrusted()) {
             return Emit(@{ @"ok": @NO, @"error": @"Accessibility permission is not granted" }, 2);
@@ -340,9 +363,52 @@ int main(int argc, const char *argv[]) {
         if (!application) return Emit(@{ @"ok": @NO, @"error": @"WeCom was not found" }, 2);
 
         AXUIElementRef appElement = AXUIElementCreateApplication(application.processIdentifier);
+        AXUIElementRef mainWindow = LargestWindow(appElement);
+        AXUIElementRef root = mainWindow ?: appElement;
+        id previousConversationScroll = nil;
+        if (getWindowSize || setWindowSize) {
+            if (!mainWindow) {
+                CFRelease(appElement);
+                return Emit(@{ @"ok": @NO, @"error": @"WeCom main window not found" }, 2);
+            }
+            id minimized = AXAttribute(mainWindow, kAXMinimizedAttribute);
+            if ([minimized isKindOfClass:[NSNumber class]] && [minimized boolValue]) {
+                CFRelease(appElement);
+                return Emit(@{ @"ok": @NO, @"error": @"WeCom main window is minimized" }, 2);
+            }
+            CGSize previousSize = AXSize(mainWindow);
+            if (setWindowSize) {
+                CGSize requestedSize = CGSizeMake(requestedWindowWidth, requestedWindowHeight);
+                AXValueRef value = AXValueCreate(kAXValueCGSizeType, &requestedSize);
+                AXError setResult = AXUIElementSetAttributeValue(
+                    mainWindow, kAXSizeAttribute, value
+                );
+                CFRelease(value);
+                if (setResult != kAXErrorSuccess) {
+                    CFRelease(appElement);
+                    return Emit(@{
+                        @"ok": @NO,
+                        @"error": @"Setting WeCom window size failed",
+                        @"ax_error": @(setResult)
+                    }, 1);
+                }
+                [NSThread sleepForTimeInterval:0.2];
+            }
+            CGSize currentSize = AXSize(mainWindow);
+            CFRelease(appElement);
+            return Emit(@{
+                @"ok": @YES,
+                @"action": setWindowSize ? @"set_window_size" : @"read_window_size",
+                @"previous_size": @{
+                    @"width": @(previousSize.width), @"height": @(previousSize.height)
+                },
+                @"current_size": @{
+                    @"width": @(currentSize.width), @"height": @(currentSize.height)
+                },
+                @"communication_action": @NO
+            }, 0);
+        }
         if (scrollConversations || getConversationScroll) {
-            AXUIElementRef mainWindow = LargestWindow(appElement);
-            AXUIElementRef root = mainWindow ?: appElement;
             AXUIElementRef scrollBar = FindConversationScrollBar(root, 0);
             if (!scrollBar) scrollBar = LeftmostVerticalScrollBar(root);
             if (!scrollBar) {
@@ -350,6 +416,7 @@ int main(int argc, const char *argv[]) {
                 return Emit(@{ @"ok": @NO, @"error": @"Guarded conversation scrollbar not found" }, 2);
             }
             id previous = AXAttribute(scrollBar, kAXValueAttribute) ?: @0;
+            previousConversationScroll = previous;
             if (getConversationScroll) {
                 CFRelease(appElement);
                 return Emit(@{
@@ -364,21 +431,25 @@ int main(int argc, const char *argv[]) {
                 kAXValueAttribute,
                 (__bridge CFTypeRef)@(requestedConversationScroll)
             );
-            CFRelease(appElement);
             if (scrollResult != kAXErrorSuccess) {
+                CFRelease(appElement);
                 return Emit(@{
                     @"ok": @NO,
                     @"error": @"Setting conversation scrollbar failed",
                     @"ax_error": @(scrollResult)
                 }, 1);
             }
-            return Emit(@{
-                @"ok": @YES,
-                @"action": @"scroll_existing_conversation_list",
-                @"previous_value": previous,
-                @"requested_value": @(requestedConversationScroll),
-                @"communication_action": @NO
-            }, 0);
+            if (!listVisibleConversations) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @YES,
+                    @"action": @"scroll_existing_conversation_list",
+                    @"previous_value": previous,
+                    @"requested_value": @(requestedConversationScroll),
+                    @"communication_action": @NO
+                }, 0);
+            }
+            [NSThread sleepForTimeInterval:0.15];
         }
         NSMutableArray *tables = [NSMutableArray array];
         FindTables(appElement, 0, tables);
@@ -387,18 +458,38 @@ int main(int argc, const char *argv[]) {
         for (id tableObject in tables) {
             AXUIElementRef table = (__bridge AXUIElementRef)tableObject;
             CGSize size = AXSize(table);
-            NSArray *rows = ConversationRows(table);
+            NSArray *rows = listVisibleConversations
+                ? StrictVisibleConversationRows(table)
+                : ConversationRows(table);
             if (size.width >= 180 && size.width <= 400 && rows.count > conversationRows.count) {
                 conversationTable = table;
                 conversationRows = rows;
             }
         }
-        id rawChildren = conversationTable ? AXAttribute(conversationTable, kAXChildrenAttribute) : nil;
-        NSArray *tableChildren = [rawChildren isKindOfClass:[NSArray class]] ? rawChildren : @[];
-        if (listConversations) {
+        if (listConversations || listVisibleConversations) {
+            if (!conversationTable) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @NO,
+                    @"error": @"Visible conversation table not found; keep the WeCom window open"
+                }, 2);
+            }
             NSMutableArray *summaries = [NSMutableArray array];
-            for (NSInteger index = 0; index < (NSInteger)tableChildren.count; index++) {
-                AXUIElementRef row = (__bridge AXUIElementRef)tableChildren[index];
+            NSArray *visibleRows = StrictVisibleConversationRows(conversationTable);
+            id allRows = conversationTable
+                ? AXAttribute(conversationTable, kAXRowsAttribute)
+                : nil;
+            if (![allRows isKindOfClass:[NSArray class]]) {
+                allRows = conversationTable
+                    ? AXAttribute(conversationTable, kAXChildrenAttribute)
+                    : nil;
+            }
+            NSUInteger totalRowCount = [allRows isKindOfClass:[NSArray class]]
+                ? [allRows count]
+                : [visibleRows count];
+            NSArray *rowsToSummarize = listVisibleConversations ? visibleRows : allRows;
+            for (NSInteger index = 0; index < (NSInteger)rowsToSummarize.count; index++) {
+                AXUIElementRef row = (__bridge AXUIElementRef)rowsToSummarize[index];
                 CGSize size = AXSize(row);
                 BOOL validRow = [AXRole(row) isEqualToString:(__bridge NSString *)kAXRowRole]
                     && size.width >= 180 && size.width <= 400
@@ -408,14 +499,32 @@ int main(int argc, const char *argv[]) {
                     [summaries addObject:ConversationRowSummary(row, rowIndex)];
                 }
             }
-            CFRelease(appElement);
-            return Emit(@{
+            AXUIElementRef scrollBar = FindConversationScrollBar(root, 0);
+            if (!scrollBar) scrollBar = LeftmostVerticalScrollBar(root);
+            id currentScroll = scrollBar ? AXAttribute(scrollBar, kAXValueAttribute) : nil;
+            NSMutableDictionary *payload = [@{
                 @"ok": @YES,
-                @"action": @"list_existing_conversations",
+                @"action": listVisibleConversations
+                    ? @"list_visible_conversations"
+                    : @"list_existing_conversations",
                 @"rows": summaries,
+                @"total_row_count": @(totalRowCount),
+                @"window_size": @{
+                    @"width": @(AXSize(mainWindow ?: appElement).width),
+                    @"height": @(AXSize(mainWindow ?: appElement).height)
+                },
+                @"conversation_table_width": @(AXSize(conversationTable).width),
                 @"communication_action": @NO
-            }, 0);
+            } mutableCopy];
+            if (currentScroll) payload[@"scroll_value"] = currentScroll;
+            if (previousConversationScroll) {
+                payload[@"previous_scroll_value"] = previousConversationScroll;
+            }
+            CFRelease(appElement);
+            return Emit(payload, 0);
         }
+        id rawChildren = conversationTable ? AXAttribute(conversationTable, kAXChildrenAttribute) : nil;
+        NSArray *tableChildren = [rawChildren isKindOfClass:[NSArray class]] ? rawChildren : @[];
         AXUIElementRef row = conversationTable
             ? RowForGlobalIndex(conversationTable, tableChildren, requestedRow)
             : NULL;
