@@ -46,6 +46,8 @@
   "openclaw": {
     "enabled": false,
     "command": ["openclaw"],
+    "max_retries": 3,
+    "timeout_seconds": 600,
     "output_format": "markdown"
   }
 }

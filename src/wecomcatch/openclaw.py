@@ -1,5 +1,6 @@
 import json
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -16,15 +17,33 @@ def summarize_archive(markdown_path: str, output_path: str, config: dict) -> dic
     if "--deliver" in command:
         raise RuntimeError("OpenClaw --deliver is prohibited")
     command += ["agent", "--json", "--message", prompt]
-    result = subprocess.run(command, text=True, capture_output=True, timeout=600)
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "OpenClaw failed")
-    payload = json.loads(result.stdout)
-    text = _find_text(payload)
-    if not text:
-        raise RuntimeError("OpenClaw response did not contain text")
-    Path(output_path).write_text(text.rstrip() + "\n", encoding="utf-8")
-    return {"output": output_path, "response_metadata": payload}
+    max_retries = int(config.get("max_retries", 3))
+    timeout = int(config.get("timeout_seconds", 600))
+    last_error = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+            if result.returncode != 0:
+                last_error = RuntimeError(result.stderr.strip() or "OpenClaw failed")
+                if attempt < max_retries:
+                    wait = min(attempt * 15, 60)
+                    time.sleep(wait)
+                continue
+            payload = json.loads(result.stdout)
+            text = _find_text(payload)
+            if not text:
+                last_error = RuntimeError("OpenClaw response did not contain text")
+                continue
+            Path(output_path).write_text(text.rstrip() + "\n", encoding="utf-8")
+            return {"output": output_path, "response_metadata": payload, "attempts": attempt}
+        except subprocess.TimeoutExpired:
+            last_error = RuntimeError(f"OpenClaw timed out after {timeout}s (attempt {attempt}/{max_retries})")
+            if attempt < max_retries:
+                time.sleep(min(attempt * 15, 60))
+        except json.JSONDecodeError:
+            last_error = RuntimeError("OpenClaw returned invalid JSON")
+            break
+    raise last_error or RuntimeError("OpenClaw summarization failed after retries")
 
 
 def _find_text(value):

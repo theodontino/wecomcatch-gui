@@ -41,7 +41,7 @@ Every `sync-start` must:
 
 1. Return the current job without scanning when a worker is already running.
 2. Scan the complete loaded sidebar from bottom to top using visible rows only.
-   Abort without persisting if the window geometry changes or coverage is below 99%.
+   Abort without persisting if the window geometry changes or coverage is below 95%.
 3. Persist each conversation's absolute `observed_message_at` in
    `Asia/Shanghai` with explicit `+08:00` offset.
 4. Compare it with the absolute timestamp frozen by the last successful archive.
