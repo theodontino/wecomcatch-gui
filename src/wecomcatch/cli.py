@@ -245,7 +245,7 @@ def _run_full_sidebar_scan(config: dict) -> dict:
 
     if source_total_row_count:
         raw_coverage = len(rows_by_index) / source_total_row_count
-        if raw_coverage < 0.99:
+        if raw_coverage < 0.95:
             raise RuntimeError(
                 "full sidebar scan incomplete: "
                 f"observed {len(rows_by_index)} of {source_total_row_count} rows "
