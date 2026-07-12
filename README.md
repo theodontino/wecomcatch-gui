@@ -49,7 +49,7 @@ Accessibility 暂时失效，长任务运行期间应保持电脑解锁。扫描
 ## 快速开始
 
 ```bash
-cd /Users/lizhirui/Documents/engineering/wecomcatch
+cd /path/to/wecomcatch
 ./bin/wecomcatch init
 ./bin/wecomcatch doctor
 ./bin/wecomcatch sync-start
@@ -63,6 +63,16 @@ cd /Users/lizhirui/Documents/engineering/wecomcatch
 ```
 
 权限必须授予实际运行命令的 App，例如 Terminal、Codex 或 OpenClaw。
+
+## 项目路径配置
+
+仓库内运行时无需配置，wrapper 会根据自身位置找到项目根目录。若 Skill 与 WeComCatch 源码分开放置，可使用以下任一方式覆盖：
+
+```bash
+export WECOMCATCH_PROJECT_ROOT="/absolute/path/to/wecomcatch"
+```
+
+或在 `$HOME/.config/wecomcatch/project-root` 写入一行绝对路径。也可以用 `WECOMCATCH_PROJECT_ROOT_FILE` 指定另一个路径文件。优先级为环境变量、路径文件、wrapper 相对目录。路径文件只是纯文本路径，不执行 shell 内容。
 
 ## 指令
 

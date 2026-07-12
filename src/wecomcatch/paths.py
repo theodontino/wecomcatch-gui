@@ -1,16 +1,30 @@
+import os
 from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RUNTIME_DIR = PROJECT_ROOT / "runtime"
-BUILD_DIR = PROJECT_ROOT / "build"
+
+
+def _path_from_env(name: str, default: Path) -> Path:
+    raw_value = os.environ.get(name, "").strip()
+    if not raw_value:
+        return default
+
+    configured = Path(raw_value).expanduser()
+    if not configured.is_absolute():
+        configured = PROJECT_ROOT / configured
+    return configured
+
+
+RUNTIME_DIR = _path_from_env("WECOMCATCH_RUNTIME_DIR", PROJECT_ROOT / "runtime")
+BUILD_DIR = _path_from_env("WECOMCATCH_BUILD_DIR", PROJECT_ROOT / "build")
 DIAGNOSTICS_DIR = RUNTIME_DIR / "diagnostics"
 RUNS_DIR = RUNTIME_DIR / "runs"
 JOBS_DIR = RUNTIME_DIR / "jobs"
 CONVERSATIONS_DIR = RUNTIME_DIR / "conversations"
 EXPORTS_DIR = RUNTIME_DIR / "exports"
 DATABASE_PATH = RUNTIME_DIR / "archive.sqlite3"
-CONFIG_PATH = PROJECT_ROOT / "config.local.json"
+CONFIG_PATH = _path_from_env("WECOMCATCH_CONFIG_PATH", PROJECT_ROOT / "config.local.json")
 EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
 
 

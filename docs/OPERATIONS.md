@@ -1,5 +1,13 @@
 # Operations
 
+## Project location
+
+The bundled wrapper resolves the project beside itself by default. For a detached
+Skill, set `WECOMCATCH_PROJECT_ROOT` to an absolute directory, or put that absolute
+directory on the first line of `$HOME/.config/wecomcatch/project-root`.
+`WECOMCATCH_PROJECT_ROOT_FILE` can select a different plain-text path file.
+No configuration file is sourced as shell code.
+
 ## Normal run
 
 1. Keep WeCom open, logged in, and the Mac unlocked. Do not resize, minimize,
