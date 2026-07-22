@@ -21,6 +21,42 @@ No configuration file is sourced as shell code.
    while the decision is `continue_waiting_and_poll`.
 5. Run `make export` after `run_export_next`.
 
+## GUI run
+
+Install local Python and frontend dependencies once, then start the loopback
+service:
+
+```bash
+make gui-install
+./bin/wecomcatch gui
+```
+
+Use `./bin/wecomcatch gui --no-browser` when another supervisor opens the page.
+The launcher uses `build/venv` for the GUI but unchanged CLI commands continue to
+use the system Python runtime. The built web assets remain rebuildable output
+and are not committed.
+
+Optional local path overrides are `WECOMCATCH_GUI_DATABASE_PATH` and
+`STUDENT_TRACK_DATABASE_PATH`. Keep development and frozen profiles on separate
+runtime, GUI database and configuration paths. Student Track should point all
+of its WCC environment variables to the frozen profile, not the development
+checkout.
+
+Before a live sync, confirm no other profile owns the WeCom control lease. A
+second profile exits before inspecting or moving the WeCom window. The FastAPI
+server itself does not hold the lease; only sync scanning and its inherited
+background worker do.
+
+The model setting is disabled by default. Enabling it does not call a model by
+itself: the user must select evidence and explicitly start extraction. Remote
+base URLs require HTTPS; loopback OpenAI-compatible servers may use HTTP.
+
+The privacy controls can export the GUI review database as JSON without model
+secrets. The retention job removes only `exported` and `ignored` candidates
+older than the configured number of days. The explicit `DELETE` action removes
+directory snapshots, contact mappings and extraction candidates while keeping
+the message archive, settings, Keychain entry and Student Track database intact.
+
 ## Failure handling
 
 - Missing Accessibility permission or a missing WeCom process is an environment

@@ -6,3 +6,9 @@ config.local.json
 *.pyc
 __pycache__/
 .DS_Store
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+web/vite.config.js
+web/vite.config.d.ts
+src/*.egg-info/

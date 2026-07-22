@@ -58,3 +58,23 @@ becomes a target. Preview and unread changes are fallback signals for multiple
 messages inside one minute or a day-only label. Natural label aging such as
 `下午 2:00` becoming `昨天` does not count as a change when both resolve to the
 same calendar date.
+
+## GUI integration model
+
+The independent GUI database contains no Student Track business records beyond
+the minimum selected directory snapshot:
+
+- `directory_snapshots`: versioned students, classes, semesters and class
+  sessions for one selected scope.
+- `contact_mappings`: one manually confirmed conversation-to-student relation,
+  including the confirmed title and snapshot version. A title change or a
+  student missing from the latest scope invalidates it.
+- `extraction_candidates`: candidate status, target student and session,
+  source message IDs, exact evidence quotes, model metadata and extraction
+  version.
+- `settings`: non-secret model and privacy settings. API keys are never stored
+  here.
+
+Candidate statuses are `pending_mapping`, `pending_review`, `confirmed`,
+`exported`, and `ignored`. Confirmation requires a student, session, summary and
+grounded evidence. Batch status changes and JSON export are capped at 50 items.

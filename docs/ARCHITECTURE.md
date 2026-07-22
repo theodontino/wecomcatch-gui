@@ -34,6 +34,34 @@ Accessibility discovery
   -> OpenClaw Markdown documents
 ```
 
+## Independent local GUI
+
+The GUI is a React/Vite single-page application served by FastAPI on
+`127.0.0.1:3210`. API routes use the `/api/v1` prefix and task progress uses
+Server-Sent Events. Existing CLI commands remain the orchestration primitives;
+the GUI task manager starts only public CLI commands and records no message body
+in its task log.
+
+The integration boundary is deliberately asymmetric:
+
+```text
+Student Track SQLite (read-only directory fields)
+  -> StudentDirectoryProvider
+  -> versioned WCC directory snapshot
+  -> manually confirmed ContactMapping
+  -> grounded ExtractionCandidate
+  -> StudentTrackLegacyJsonAdapter
+  -> Student Track preview/import/rollback
+```
+
+WCC never migrates or writes the Student Track database. GUI schema migrations
+apply only to `runtime/gui.sqlite3`. The future API delivery adapter remains
+disabled until the JSON workflow has passed live acceptance.
+
+All local checkouts share a per-user operating-system file lease while scanning
+or archiving. The lease descriptor is inherited by the background worker, so a
+legacy and development runtime cannot control WeCom at the same time.
+
 Conversation discovery uses a dedicated read-only sidebar index. Batch runs
 reuse that index and refresh it only when guarded selection reports that an
 incoming message reordered the rows. Selection verifies the expected title
@@ -63,6 +91,9 @@ not trigger direction repair.
   region until screenshot retention expires.
 - No content leaves the machine unless OpenClaw is explicitly configured to
   use a remote model.
+- GUI cloud extraction is off by default and requires both an explicit setting
+  and an action-time data-boundary acknowledgement. Credentials live in macOS
+  Keychain; grounded quotes must exactly match cited messages.
 - Outbound communication is forbidden: no messages, calls, reactions, contact
   changes, or new conversations. Navigation actions must never target the
   message composer or communication controls.

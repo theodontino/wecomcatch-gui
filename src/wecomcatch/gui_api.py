@@ -1,0 +1,457 @@
+"""FastAPI application for the loopback-only WeComCatch GUI."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .database import status as archive_status
+from .delivery import StudentTrackLegacyJsonAdapter
+from .directory import StudentTrackSQLiteProvider
+from .gui_database import (
+    create_candidate,
+    delete_review_data,
+    initialize_gui_database,
+    list_candidates,
+    list_directory_snapshots,
+    list_mappings,
+    load_settings,
+    purge_terminal_candidates,
+    save_directory_snapshot,
+    save_mapping,
+    save_setting,
+    update_candidate_status,
+)
+from .gui_tasks import TASKS
+from .jobs import archive_job_status
+from .keychain import ModelKeychain
+from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
+from .paths import DATABASE_PATH, EXPORTS_DIR, PROJECT_ROOT, STUDENT_TRACK_DATABASE_PATH
+
+
+ALLOWED_ORIGIN = "http://127.0.0.1:3210"
+ALLOWED_HOST = "127.0.0.1:3210"
+MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+PROXY_HEADERS = {
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+}
+
+
+class SnapshotRequest(BaseModel):
+    semesterId: str = ""
+    classId: str = ""
+
+
+class MappingRequest(BaseModel):
+    conversationId: str
+    conversationTitle: str
+    studentId: str
+    snapshotVersion: str
+
+
+class CandidateRequest(BaseModel):
+    conversationId: str
+    conversationTitle: str
+    studentId: Optional[str] = None
+    studentBusinessId: Optional[str] = None
+    studentName: Optional[str] = None
+    sessionCode: Optional[str] = None
+    occurredAt: Optional[str] = None
+    target: str = "家长"
+    summary: str
+    confidence: str = "medium"
+    evidence: list[dict] = Field(default_factory=list)
+    sourceMessageIds: list[str] = Field(default_factory=list)
+    modelProvider: str = "deterministic"
+    modelName: str = "manual"
+    modelVersion: str = "local"
+    extractionVersion: str = "1"
+    snapshotVersion: Optional[str] = None
+
+
+class BatchRequest(BaseModel):
+    candidateIds: list[str]
+    action: str
+
+
+class ExportRequest(BaseModel):
+    candidateIds: Optional[list[str]] = None
+
+
+class SettingsRequest(BaseModel):
+    cloudModelEnabled: bool = False
+    provider: str = "openai-compatible"
+    baseUrl: str = ""
+    model: str = ""
+    retentionDays: int = Field(default=90, ge=1, le=3650)
+    noticeRead: bool = False
+
+
+class ApiKeyRequest(BaseModel):
+    apiKey: str = Field(min_length=1, max_length=4096)
+
+
+class ModelExtractionRequest(BaseModel):
+    conversationId: str
+    messageIds: list[str] = Field(min_length=1, max_length=100)
+    sessionCode: str
+    acknowledgeExternalData: bool = False
+
+
+class DeleteDataRequest(BaseModel):
+    confirmation: str
+
+
+def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
+    initialize_gui_database()
+    app = FastAPI(title="WeComCatch", version="1.0.0", docs_url=None, redoc_url=None)
+    csrf_token = secrets.token_urlsafe(32)
+
+    @app.middleware("http")
+    async def local_security(request: Request, call_next):
+        client_host = request.client.host if request.client else ""
+        if client_host not in {"127.0.0.1", "::1"} and not (
+            allow_test_client and client_host == "testclient"
+        ):
+            return JSONResponse({"detail": "loopback requests only"}, status_code=403)
+        allowed_host = "testserver" if allow_test_client else ALLOWED_HOST
+        if request.headers.get("host") != allowed_host:
+            return JSONResponse({"detail": "host rejected"}, status_code=403)
+        if any(header in request.headers for header in PROXY_HEADERS):
+            return JSONResponse({"detail": "forwarded requests are not accepted"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and origin != ALLOWED_ORIGIN:
+            return JSONResponse({"detail": "origin rejected"}, status_code=403)
+        if request.method in MUTATING_METHODS:
+            if origin != ALLOWED_ORIGIN:
+                return JSONResponse({"detail": "origin required"}, status_code=403)
+            cookie_token = request.cookies.get("wcc_csrf")
+            header_token = request.headers.get("x-csrf-token")
+            if not cookie_token or not secrets.compare_digest(cookie_token, csrf_token) or not header_token or not secrets.compare_digest(header_token, csrf_token):
+                return JSONResponse({"detail": "CSRF token rejected"}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+        return response
+
+    @app.get("/api/v1/security/csrf")
+    def csrf():
+        response = JSONResponse({"token": csrf_token})
+        response.set_cookie(
+            "wcc_csrf", csrf_token, httponly=True, samesite="strict", secure=False, path="/"
+        )
+        return response
+
+    @app.get("/api/v1/overview")
+    def overview():
+        archive = archive_status()
+        candidates = list_candidates()
+        return {
+            "archive": archive,
+            "sync": archive_job_status(),
+            "candidates": {
+                status: sum(item["status"] == status for item in candidates)
+                for status in ("pending_mapping", "pending_review", "confirmed", "exported", "ignored")
+            },
+            "tasks": TASKS.snapshot(),
+            "safetyMode": "no_outbound_communication",
+            "cloudModelEnabled": bool(load_settings().get("model", {}).get("cloudModelEnabled", False)),
+        }
+
+    @app.post("/api/v1/tasks/{command}")
+    def start_task(command: str):
+        try:
+            return TASKS.start_cli_task(command)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.get("/api/v1/events")
+    def events(request: Request):
+        try:
+            last_id = int(request.headers.get("last-event-id") or request.query_params.get("after") or 0)
+        except ValueError:
+            last_id = 0
+
+        def stream():
+            sequence = last_id
+            while True:
+                items = TASKS.events_after(sequence, timeout=15)
+                if not items:
+                    yield ": heartbeat\n\n"
+                    continue
+                for item in items:
+                    sequence = item["id"]
+                    yield f"id: {sequence}\nevent: {item['type']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    @app.get("/api/v1/conversations")
+    def conversations(limit: int = 100, offset: int = 0):
+        limit = max(1, min(limit, 250))
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """SELECT id, title, subtitle, archive_status, message_count,
+                          last_archived_at, last_seen_at
+                   FROM conversation_current_state
+                   WHERE is_filtered=0
+                   ORDER BY COALESCE(last_seen_at, first_seen_at) DESC
+                   LIMIT ? OFFSET ?""",
+                (limit, max(0, offset)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @app.get("/api/v1/conversations/{conversation_id}/messages")
+    def messages(conversation_id: str, limit: int = 200):
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """SELECT id, sent_at, time_context, sender, direction, message_type,
+                          content, confidence
+                   FROM messages WHERE conversation_id=?
+                   ORDER BY sequence_order, created_at LIMIT ?""",
+                (conversation_id, max(1, min(limit, 500))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @app.get("/api/v1/directory")
+    def directory(semesterId: str = "", classId: str = ""):
+        try:
+            return StudentTrackSQLiteProvider(STUDENT_TRACK_DATABASE_PATH).snapshot(semesterId, classId)
+        except sqlite3.Error as error:
+            raise HTTPException(503, "Student Track directory is unavailable") from error
+
+    @app.get("/api/v1/directory/snapshots")
+    def snapshots():
+        return list_directory_snapshots()
+
+    @app.post("/api/v1/directory/snapshots")
+    def create_snapshot(request: SnapshotRequest):
+        try:
+            payload = StudentTrackSQLiteProvider(STUDENT_TRACK_DATABASE_PATH).snapshot(
+                request.semesterId, request.classId
+            )
+            return {**save_directory_snapshot(payload), "directory": payload}
+        except (sqlite3.Error, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.get("/api/v1/mappings")
+    def mappings():
+        titles = {item["id"]: item.get("title") or "" for item in conversations(250, 0)}
+        return list_mappings(titles)
+
+    @app.post("/api/v1/mappings")
+    def create_mapping(request: MappingRequest):
+        try:
+            return save_mapping(request.model_dump())
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.get("/api/v1/candidates")
+    def candidates(status: str = ""):
+        return list_candidates(status)
+
+    @app.post("/api/v1/candidates")
+    def new_candidate(request: CandidateRequest):
+        try:
+            payload = request.model_dump()
+            selected_messages = _load_messages(request.conversationId, request.sourceMessageIds)
+            payload["evidence"] = validate_grounded_evidence(
+                selected_messages, payload.get("evidence") or []
+            )
+            return create_candidate(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/extractions/openai-compatible")
+    def model_extraction(request: ModelExtractionRequest):
+        conversation_title = _conversation_title(request.conversationId)
+        mapping = next((
+            item for item in list_mappings({request.conversationId: conversation_title})
+            if item["conversationId"] == request.conversationId and item["status"] == "valid"
+        ), None)
+        if mapping is None:
+            raise HTTPException(400, "a valid manual contact mapping is required")
+        selected_messages = _load_messages(request.conversationId, request.messageIds)
+        model_settings = load_settings().get("model", {})
+        try:
+            extracted = run_openai_compatible_extraction(
+                model_settings, selected_messages, request.acknowledgeExternalData
+            )
+            return create_candidate({
+                "conversationId": request.conversationId,
+                "conversationTitle": conversation_title,
+                "studentId": mapping["studentId"],
+                "studentBusinessId": mapping["studentBusinessId"],
+                "studentName": mapping["studentName"],
+                "sessionCode": request.sessionCode,
+                "occurredAt": next((
+                    item.get("sent_at") for item in reversed(selected_messages)
+                    if item.get("sent_at")
+                ), None),
+                "summary": extracted["summary"],
+                "confidence": extracted["confidence"],
+                "evidence": extracted["evidence"],
+                "sourceMessageIds": request.messageIds,
+                "modelProvider": "openai-compatible",
+                "modelName": model_settings.get("model") or "",
+                "modelVersion": "configured",
+                "extractionVersion": "1",
+                "snapshotVersion": mapping["snapshotVersion"],
+            })
+        except RuntimeError as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/candidates/batch")
+    def candidate_batch(request: BatchRequest):
+        status_by_action = {
+            "confirm": "confirmed",
+            "ignore": "ignored",
+            "requeue": "pending_review",
+        }
+        if request.action not in status_by_action:
+            raise HTTPException(400, "unsupported batch action")
+        try:
+            return update_candidate_status(
+                request.candidateIds, status_by_action[request.action]
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/student-track/export/preview")
+    def export_preview(request: ExportRequest):
+        return StudentTrackLegacyJsonAdapter().preview(request.candidateIds)
+
+    @app.post("/api/v1/student-track/export")
+    def export_candidates(request: ExportRequest):
+        try:
+            return StudentTrackLegacyJsonAdapter().export(request.candidateIds)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.get("/api/v1/settings")
+    def settings():
+        stored = load_settings()
+        return {
+            "model": stored.get("model", {
+                "cloudModelEnabled": False,
+                "provider": "openai-compatible",
+                "baseUrl": "",
+                "model": "",
+            }),
+            "privacy": stored.get("privacy", {"retentionDays": 90, "noticeRead": False}),
+            "paths": {
+                "archiveDatabase": str(DATABASE_PATH),
+                "studentTrackDatabase": str(STUDENT_TRACK_DATABASE_PATH),
+            },
+            "keychainConfigured": ModelKeychain().exists(),
+        }
+
+    @app.post("/api/v1/settings")
+    def update_settings(request: SettingsRequest):
+        model = {
+            "cloudModelEnabled": request.cloudModelEnabled,
+            "provider": request.provider,
+            "baseUrl": request.baseUrl.strip(),
+            "model": request.model.strip(),
+        }
+        if request.cloudModelEnabled and (not model["baseUrl"] or not model["model"]):
+            raise HTTPException(400, "cloud model requires a base URL and model name")
+        save_setting("model", model)
+        save_setting("privacy", {
+            "retentionDays": request.retentionDays,
+            "noticeRead": request.noticeRead,
+        })
+        purged = purge_terminal_candidates(request.retentionDays)
+        return {"model": model, "privacy": {"retentionDays": request.retentionDays, "noticeRead": request.noticeRead}, "purged": purged}
+
+    @app.post("/api/v1/settings/model-key")
+    def save_model_key(request: ApiKeyRequest):
+        try:
+            ModelKeychain().save(request.apiKey)
+        except (OSError, RuntimeError) as error:
+            raise HTTPException(503, "macOS Keychain is unavailable") from error
+        return {"configured": True}
+
+    @app.delete("/api/v1/settings/model-key")
+    def delete_model_key():
+        try:
+            ModelKeychain().delete()
+        except (OSError, RuntimeError) as error:
+            raise HTTPException(503, "macOS Keychain is unavailable") from error
+        return {"configured": False}
+
+    @app.post("/api/v1/privacy/export")
+    def export_private_data():
+        from datetime import datetime
+
+        export_dir = EXPORTS_DIR / "privacy"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        path = export_dir / f"wecomcatch-gui-data-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+        payload = {
+            "formatVersion": "wecomcatch-private-export-v1",
+            "candidates": list_candidates(),
+            "mappings": list_mappings(),
+            "directorySnapshots": list_directory_snapshots(),
+            "settings": load_settings(),
+            "secretsIncluded": False,
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {"path": str(path), "secretsIncluded": False}
+
+    @app.delete("/api/v1/privacy/data")
+    def delete_private_data(request: DeleteDataRequest):
+        if request.confirmation != "DELETE":
+            raise HTTPException(400, "type DELETE to confirm local review-data deletion")
+        return {"deleted": delete_review_data(), "archivePreserved": True, "studentTrackPreserved": True}
+
+    if static_directory is None:
+        static_directory = PROJECT_ROOT / "web" / "dist"
+    if static_directory.exists():
+        app.mount("/", StaticFiles(directory=static_directory, html=True), name="web")
+
+    return app
+
+
+def _load_messages(conversation_id: str, message_ids: list) -> list:
+    unique_ids = list(dict.fromkeys(message_ids))
+    if not unique_ids:
+        raise ValueError("at least one source message is required")
+    placeholders = ",".join("?" for _item in unique_ids)
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            f"SELECT id, content, sent_at FROM messages "
+            f"WHERE conversation_id=? AND id IN ({placeholders}) ORDER BY sequence_order, created_at",
+            (conversation_id, *unique_ids),
+        ).fetchall()
+    indexed = {row["id"]: dict(row) for row in rows}
+    if any(message_id not in indexed for message_id in unique_ids):
+        raise ValueError("source message is outside the selected conversation")
+    return [indexed[message_id] for message_id in unique_ids]
+
+
+def _conversation_title(conversation_id: str) -> str:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        row = connection.execute(
+            "SELECT title FROM conversation_current_state WHERE id=?", (conversation_id,)
+        ).fetchone()
+    if row is None:
+        raise ValueError("conversation not found")
+    return row[0] or ""

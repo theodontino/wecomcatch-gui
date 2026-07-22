@@ -56,6 +56,21 @@ cd /path/to/wecomcatch
 ./bin/wecomcatch sync-status
 ```
 
+独立 GUI 首次安装与启动：
+
+```bash
+make gui-install
+./bin/wecomcatch gui
+```
+
+GUI 只监听 `127.0.0.1:3210`，前端与 FastAPI 后端同源提供。所有写操作都要求
+精确 Origin 和 CSRF cookie/header 配对；伪造转发来源和非回环客户端会被拒绝。
+GUI 任务进度由 `/api/v1/events` 的 Server-Sent Events 提供。
+
+GUI 使用独立的 `runtime/gui.sqlite3` 保存目录快照、人工映射、提取候选和设置。
+可通过 `STUDENT_TRACK_DATABASE_PATH` 指定 Student Track SQLite；连接使用
+`mode=ro`、`query_only=ON` 和短 busy timeout，只读班级、学生、学期和课次。
+
 辅助功能授权位置：
 
 ```text
@@ -76,7 +91,7 @@ export WECOMCATCH_PROJECT_ROOT="/absolute/path/to/wecomcatch"
 
 ## 指令
 
-公开指令只有 8 个：
+公开指令只有 9 个：
 
 - `init`：初始化目录和数据库结构。
 - `doctor`：检查企业微信进程、依赖和 Accessibility 权限。
@@ -86,6 +101,7 @@ export WECOMCATCH_PROJECT_ROOT="/absolute/path/to/wecomcatch"
 - `summarize ID`：调用 OpenClaw 总结一个已导出的会话，不使用 `--deliver`。
 - `repair-time`：维护命令，回修缺失的消息绝对时间。
 - `status`：查看会话和消息统计。
+- `gui`：在回环地址启动独立本机 GUI；`--no-browser` 禁止自动打开浏览器。
 
 低层选行、滚动、局部扫描和批量归档函数仍保留为内部实现，不再暴露为公开
 CLI，避免人或 agent 绕过全表差异流程。
@@ -115,6 +131,20 @@ CLI，避免人或 agent 绕过全表差异流程。
 
 运行文件位于 `runtime/`，编译缓存位于 `build/`，隔离备份位于
 `local-backups/`。
+
+GUI 候选状态为 `pending_mapping`、`pending_review`、`confirmed`、
+`exported` 和 `ignored`。人工确认前要求有效联系人映射、课次、非空摘要与经原文
+子串校验的消息证据。`StudentTrackLegacyJsonAdapter` 仅导出已确认候选，并保留
+`source: "wecomcatch"` 和 `mode: "candidateOnly"`。
+
+OpenAI-compatible 模型默认关闭。启用前 GUI 显示外部数据边界；API 密钥只保存在
+macOS Keychain。模型输出会校验引用消息 ID 和原文片段，失败至多重试一次。
+云端开关关闭时，提取路径不读 Keychain，也不创建网络请求。
+
+设置页可配置已导出/已忽略候选的保留天数；保存设置时仅清理超过期限的终态候选，
+不会清理待处理项。隐私导出包含 GUI 候选、映射、目录快照元数据和设置，但不包含
+Keychain 密钥。删除入口要求输入 `DELETE`，只删除 WCC 自己的复核数据，保留原始
+归档、Student Track 数据库和 WCC 设置。
 
 ## 会话过滤
 
