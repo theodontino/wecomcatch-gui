@@ -56,7 +56,7 @@ class MessagePackagesTest(unittest.TestCase):
 
         result = message_packages.list_candidate_message_packages()
 
-        self.assertEqual("wcc.candidate-message-package.v1", result["contractVersion"])
+        self.assertEqual("wcc.candidate-message-package.v2", result["contractVersion"])
         self.assertEqual(1, len(result["packages"]))
         package = result["packages"][0]
         self.assertEqual(["incoming", "outgoing"], [item["id"] for item in package["messages"]])
@@ -87,17 +87,17 @@ class MessagePackagesTest(unittest.TestCase):
         )
         self.assertEqual([], exhausted["packages"])
 
-    def test_low_value_segments_are_optional(self):
+    def test_short_segments_wait_for_semantic_triage_without_a_value_score(self):
         database.merge_messages([
             self._message("short", "好的", "2026-07-22T09:00:00+08:00", "outgoing"),
         ])
 
         candidates = message_packages.list_candidate_message_packages()
-        all_packages = message_packages.list_candidate_message_packages(include_low_value=True)
 
-        self.assertEqual([], candidates["packages"])
-        self.assertEqual(1, len(all_packages["packages"]))
-        self.assertFalse(all_packages["packages"][0]["classification"]["worthProcessing"])
+        self.assertEqual(1, len(candidates["packages"]))
+        classification = candidates["packages"][0]["classification"]
+        self.assertEqual("untriaged", classification["decision"])
+        self.assertNotIn("score", classification)
 
 
 if __name__ == "__main__":

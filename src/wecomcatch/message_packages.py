@@ -18,7 +18,7 @@ from .database import initialize as initialize_archive
 from .paths import DATABASE_PATH
 
 
-CONTRACT_VERSION = "wcc.candidate-message-package.v1"
+CONTRACT_VERSION = "wcc.candidate-message-package.v2"
 SEGMENT_GAP_SECONDS = 4 * 60 * 60
 MAX_MESSAGES_PER_SEGMENT = 80
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -36,19 +36,6 @@ _AD_MARKERS = (
     "加群领取",
     "免费领取资料",
 )
-_ATTENTION_MARKERS = (
-    "请",
-    "需要",
-    "安排",
-    "确认",
-    "反馈",
-    "问题",
-    "注意",
-    "报名",
-    "请假",
-)
-
-
 def list_candidate_message_packages(
     after_watermark: int = 0,
     limit: int = 100,
@@ -135,10 +122,7 @@ def list_candidate_message_packages(
         all_segments.append(current)
 
     packages = [_package(segment, source) for segment in all_segments]
-    candidates = [
-        item for item in packages
-        if include_low_value or item["classification"]["worthProcessing"]
-    ]
+    candidates = packages
     candidates.sort(key=lambda item: item["sourceWatermark"])
     selected = candidates[:bounded_limit]
     scanned_watermark = max((int(row["source_watermark"]) for row in rows), default=bounded_watermark)
@@ -177,8 +161,8 @@ def _basic_filter_reason(message: dict) -> Optional[str]:
     message_type = (message.get("message_type") or "").lower()
     if not content:
         return "empty"
-    if message_type in {"system", "notice", "recall"}:
-        return "system"
+    if message_type == "recall":
+        return "recall"
     if message_type != "text" and re.fullmatch(r"\[[^\]]+\]", content):
         return "no_text_body"
     if any(marker in content for marker in _SYSTEM_MARKERS):
@@ -254,28 +238,9 @@ def _package(messages: list, source: dict) -> dict:
 
 
 def _classify(messages: list) -> dict:
-    content = "\n".join((item.get("content") or "").strip() for item in messages)
-    score = 0.0
-    reasons = []
-    if any(item.get("direction") == "incoming" for item in messages):
-        score += 0.25
-        reasons.append("contains_incoming_message")
-    if "?" in content or "？" in content:
-        score += 0.2
-        reasons.append("contains_question")
-    if len(content) >= 24:
-        score += 0.25
-        reasons.append("substantive_text")
-    if {item.get("direction") for item in messages} >= {"incoming", "outgoing"}:
-        score += 0.15
-        reasons.append("two_way_exchange")
-    if any(marker in content for marker in _ATTENTION_MARKERS):
-        score += 0.2
-        reasons.append("attention_signal")
-    score = min(1.0, round(score, 2))
     return {
-        "worthProcessing": score >= 0.4,
-        "score": score,
-        "reasons": reasons,
-        "classifier": "generic-rules-v1",
+        "worthProcessing": True,
+        "decision": "untriaged",
+        "reasons": ["awaiting_semantic_triage"],
+        "classifier": "semantic-triage-pending-v2",
     }

@@ -67,11 +67,16 @@ GUI 只监听 `127.0.0.1:3210`，前端与 FastAPI 后端同源提供。所有�
 精确 Origin 和 CSRF cookie/header 配对；伪造转发来源和非回环客户端会被拒绝。
 GUI 任务进度由 `/api/v1/events` 的 Server-Sent Events 提供。
 
-WCC 的核心交付是 `/api/v1/message-packages`：按会话和 `Asia/Shanghai` 时间切段，
-排除系统通知、保守识别的广告和无正文占位，保留原文、发送者、时间、类型、置信度
-与稳定消息 ID。接口返回来源标识、增量水位、归档完整状态、通用价值信号和内容指纹，
-不包含学生、课次或教学业务判断。`source_profile` 可为每个账号或数据源配置稳定 ID；
-不同运行档案的水位不可混用。
+WCC 的主链先由 `/api/v1/message-packages` 按会话和 `Asia/Shanghai` 时间切段，只排除
+撤回、空正文、无正文占位和明确噪声；有正文的系统通知会保留。随后
+`/api/v1/triage/run` 使用所选轻量模型把消息段分成学生相关、其他重要、低价值或
+不确定，并只允许按 StudentTrack 目录中的唯一精确姓名自动对齐。重名、简称或无法
+对齐的信息留在 WCC 人工队列，绝不由模型猜测身份。
+
+已完成姓名对齐的消息段通过 `wcc.student-track-candidates.v1` API 交给 StudentTrack。
+WCC 只附带班级和按发生时间建议的学期，不推断课次或业务记录；StudentTrack 自动
+提取沟通事实和证据，教师选择实际课次并确认后才正式入库。`source_profile` 可为每个
+账号或数据源配置稳定 ID，不同运行档案的水位不可混用。
 
 “批量增量摘要”是附加工具，不参与候选消息包筛选或交付契约。它可筛选并选择最多
 50 个已归档会话。每个会话保存最后处理消息
@@ -145,26 +150,30 @@ CLI，避免人或 agent 绕过全表差异流程。
 运行文件位于 `runtime/`，编译缓存位于 `build/`，隔离备份位于
 `local-backups/`。
 
-WCC 的 `wcc.candidate-message-package.v1` 契约只做通用消息整理。StudentTrack 负责
-学生匹配、业务提取、证据校验、教师复核，以及沟通记录、学生画像、VPS 证据和
-AI 反馈。开发版暂时保留旧目录映射、提取候选和 JSON 适配端点作为迁移兼容面，
-但它们不再出现在 WCC 主导航，也不是新集成应依赖的契约。
+WCC 的消息包契约只做通用消息整理；语义初筛层可以结合 StudentTrack 的最小目录做
+唯一精确姓名对齐。StudentTrack 仍负责业务提取、证据校验、教师复核，以及沟通记录、
+学生画像、VPS 证据和 AI 反馈。旧目录映射、提取候选和 JSON 适配端点继续作为迁移
+兼容面与离线保底格式。
 
-OpenAI-compatible 模型默认关闭，仅供摘要附加工具使用。启用前 GUI 显示外部数据
-边界；API 密钥只保存在 macOS Keychain。云端开关关闭时，摘要路径不读 Keychain，
-也不创建模型网络请求。核心候选消息包始终使用本机通用规则，不依赖模型。
+WCC 支持多个命名 OpenAI-compatible 配置，分别分配给语义初筛和附加摘要。每个
+配置的密钥使用独立 macOS Keychain 项；本机和云端配置会明确标识，绝不静默跨配置
+降级。初筛模型不可用时消息段进入不确定队列，不会静默丢弃。
 
 设置页可配置附加摘要数据的保留天数。隐私导出不包含 Keychain 密钥。删除入口要求
 输入 `DELETE`，清理摘要、报表和过渡期兼容数据，但保留原始消息归档与 WCC 设置。
 
 ## 会话过滤
 
-过滤规则放在 `config.local.json`，使用大小写不敏感的正则表达式：
+过滤规则可在 GUI 设置页调整，也保存在 `config.local.json`。稳定会话 ID 优先，标题
+正则作为辅助；黑名单优先于白名单：
 
 ```json
 {
   "conversation_filter": {
     "enabled": true,
+    "mode": "all_except_denylist",
+    "allow_conversation_ids": [],
+    "deny_conversation_ids": [],
     "include_title_patterns": [],
     "exclude_title_patterns": ["^(每日消息|每日新闻|系统消息|行业资讯|学员联系)$"],
     "exclude_subtitle_patterns": []

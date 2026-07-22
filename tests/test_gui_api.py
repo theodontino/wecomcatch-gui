@@ -117,7 +117,7 @@ class MessagePackageApiTest(unittest.TestCase):
 
                 self.assertEqual(200, response.status_code)
                 payload = response.json()
-                self.assertEqual("wcc.candidate-message-package.v1", payload["contractVersion"])
+                self.assertEqual("wcc.candidate-message-package.v2", payload["contractVersion"])
                 self.assertEqual(1, len(payload["packages"]))
                 self.assertNotIn("studentId", payload["packages"][0])
 

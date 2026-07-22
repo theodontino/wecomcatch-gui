@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 from copy import deepcopy
 
 from .paths import CONFIG_PATH, EXAMPLE_CONFIG_PATH
@@ -22,3 +24,23 @@ def _merge(target: dict, override: dict) -> dict:
         else:
             target[key] = deepcopy(value)
     return target
+
+
+def save_conversation_filter(settings: dict) -> dict:
+    """Atomically update only the GUI-managed collection policy."""
+    existing = {}
+    if CONFIG_PATH.exists():
+        with CONFIG_PATH.open("r", encoding="utf-8") as handle:
+            existing = json.load(handle)
+    existing["conversation_filter"] = settings
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix="wcc-config-", suffix=".json", dir=CONFIG_PATH.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(existing, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(temporary, CONFIG_PATH)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return load_config()["conversation_filter"]

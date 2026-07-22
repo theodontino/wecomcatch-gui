@@ -2,11 +2,14 @@
 
 import hashlib
 import json
+import sqlite3
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .gui_database import list_candidates, update_candidate_status
-from .paths import EXPORTS_DIR
+from .gui_database import get_triage_segment, list_candidates, record_delivery, update_candidate_status
+from .paths import DATABASE_PATH, EXPORTS_DIR
 
 
 class StudentTrackLegacyJsonAdapter:
@@ -142,9 +145,68 @@ class StudentTrackLegacyJsonAdapter:
 
 
 class StudentTrackApiDeliveryAdapter:
-    """Reserved versioned adapter; intentionally disabled in the SQLite phase."""
+    contract_version = "wcc.student-track-candidates.v1"
 
-    def deliver(self, _candidates: list) -> dict:
-        raise RuntimeError(
-            "Student Track API delivery is not enabled; use the legacy JSON adapter"
+    def __init__(self, base_url: str, token: str, timeout_seconds: int = 120):
+        self.base_url = str(base_url or "").rstrip("/")
+        self.token = str(token or "")
+        self.timeout_seconds = max(5, min(int(timeout_seconds), 300))
+
+    def deliver(self, segment_id: str) -> dict:
+        segment = get_triage_segment(segment_id)
+        if segment["status"] not in {"ready_delivery", "delivery_failed"}:
+            raise ValueError("only aligned student-related segments can be delivered")
+        if not segment["students"]:
+            raise ValueError("delivery requires at least one aligned student")
+        messages = self._messages(segment["conversationId"], segment["messageIds"])
+        batch_id = segment["id"]
+        payload = {
+            "contractVersion": self.contract_version,
+            "batchId": batch_id,
+            "directoryVersion": segment.get("directoryVersion") or "",
+            "source": {"id": segment["sourceId"], "accountLabel": "default"},
+            "conversation": {
+                "id": segment["conversationId"], "title": segment["conversationTitle"],
+            },
+            "messages": messages,
+            "subjects": segment["students"],
+            "semesterSuggestion": segment.get("semesterId"),
+            "triage": {
+                "classifier": segment["classifier"], "modelName": segment.get("modelName"),
+                "reasonCodes": segment.get("reasonCodes") or [],
+            },
+        }
+        request = Request(
+            self.base_url + "/api/integrations/wecomcatch/v1/candidate-batches",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            method="POST",
         )
+        try:
+            with urlopen(request, timeout=self.timeout_seconds) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            record_delivery(segment_id, batch_id, "delivered", result.get("status") or "accepted")
+            return result
+        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
+            record_delivery(segment_id, batch_id, "delivery_failed", error=type(error).__name__)
+            raise RuntimeError("Student Track candidate delivery failed") from error
+
+    @staticmethod
+    def _messages(conversation_id: str, message_ids: list) -> list:
+        if not message_ids:
+            raise ValueError("delivery requires source message IDs")
+        placeholders = ",".join("?" for _item in message_ids)
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                f"""SELECT id, sender, sent_at, content FROM messages
+                    WHERE conversation_id=? AND id IN ({placeholders})
+                    ORDER BY sequence_order, created_at""",
+                (conversation_id, *message_ids),
+            ).fetchall()
+        if len(rows) != len(set(message_ids)):
+            raise ValueError("one or more delivery messages are missing from the archive")
+        return [{
+            "id": row["id"], "sender": row["sender"],
+            "sentAt": row["sent_at"], "content": row["content"] or "",
+        } for row in rows]

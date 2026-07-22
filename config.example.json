@@ -47,6 +47,9 @@
   },
   "conversation_filter": {
     "enabled": false,
+    "mode": "all_except_denylist",
+    "allow_conversation_ids": [],
+    "deny_conversation_ids": [],
     "include_title_patterns": [],
     "exclude_title_patterns": [],
     "exclude_subtitle_patterns": []
