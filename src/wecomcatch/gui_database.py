@@ -118,6 +118,67 @@ CREATE TABLE IF NOT EXISTS summary_reports (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_report_period_source
     ON summary_reports(period_type, period_start, period_end, source_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_report_created ON summary_reports(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS triage_segments (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    source_watermark INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    conversation_title TEXT NOT NULL,
+    time_start TEXT,
+    time_end TEXT,
+    message_ids_json TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason_codes_json TEXT NOT NULL,
+    classifier TEXT NOT NULL,
+    model_profile_id TEXT,
+    model_name TEXT,
+    directory_version TEXT,
+    semester_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_triage_status ON triage_segments(status, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_triage_fingerprint ON triage_segments(fingerprint);
+
+CREATE TABLE IF NOT EXISTS triage_student_links (
+    segment_id TEXT NOT NULL REFERENCES triage_segments(id) ON DELETE CASCADE,
+    student_id TEXT NOT NULL,
+    student_business_id TEXT NOT NULL,
+    student_name TEXT NOT NULL,
+    class_id TEXT,
+    match_method TEXT NOT NULL,
+    match_status TEXT NOT NULL,
+    PRIMARY KEY (segment_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS source_identity_mappings (
+    source_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    identity_kind TEXT NOT NULL,
+    identity_key TEXT NOT NULL,
+    conversation_title TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    student_business_id TEXT NOT NULL,
+    student_name TEXT NOT NULL,
+    snapshot_version TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'valid',
+    PRIMARY KEY (source_id, conversation_id, identity_kind, identity_key)
+);
+
+CREATE TABLE IF NOT EXISTS delivery_ledger (
+    segment_id TEXT PRIMARY KEY REFERENCES triage_segments(id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    remote_status TEXT,
+    last_error TEXT,
+    delivered_at TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 _SCHEMA_LOCK = threading.Lock()
@@ -617,10 +678,253 @@ def delete_review_data() -> dict:
             "reports": connection.execute(
                 "SELECT COUNT(*) FROM summary_reports"
             ).fetchone()[0],
+            "triageSegments": connection.execute(
+                "SELECT COUNT(*) FROM triage_segments"
+            ).fetchone()[0],
         }
         connection.execute("DELETE FROM summary_reports")
         connection.execute("DELETE FROM conversation_summary_versions")
         connection.execute("DELETE FROM extraction_candidates")
         connection.execute("DELETE FROM contact_mappings")
+        connection.execute("DELETE FROM delivery_ledger")
+        connection.execute("DELETE FROM triage_student_links")
+        connection.execute("DELETE FROM triage_segments")
+        connection.execute("DELETE FROM source_identity_mappings")
         connection.execute("DELETE FROM directory_snapshots")
     return counts
+
+
+def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
+    """Persist routing metadata while source message bodies remain in the archive DB."""
+    initialize_gui_database()
+    now = utc_now()
+    decision = result["decision"]
+    exact_students = {
+        str(item.get("name") or ""): item for item in directory.get("students") or []
+    }
+    linked = [
+        exact_students[name] for name in result.get("studentNames") or []
+        if name in exact_students
+    ]
+    if decision == "student_related":
+        status = "ready_delivery" if linked else "pending_alignment"
+    elif decision == "other_important":
+        status = "other_review"
+    elif decision == "low_value":
+        status = "archived_only"
+    else:
+        status = "needs_triage"
+    message_ids = result.get("relevantMessageIds") or [
+        item["id"] for item in package.get("messages") or []
+    ]
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO triage_segments
+               (id, source_id, source_watermark, conversation_id, conversation_title,
+                time_start, time_end, message_ids_json, fingerprint, decision, status,
+                reason_codes_json, classifier, model_profile_id, model_name,
+                directory_version, semester_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(fingerprint) DO UPDATE SET
+                 decision=excluded.decision, status=excluded.status,
+                 reason_codes_json=excluded.reason_codes_json,
+                 model_profile_id=excluded.model_profile_id, model_name=excluded.model_name,
+                 directory_version=excluded.directory_version, updated_at=excluded.updated_at""",
+            (
+                package["id"], package.get("sourceId") or "wecom-local",
+                int(package.get("sourceWatermark") or 0),
+                package["conversation"]["id"], package["conversation"].get("title") or "",
+                package.get("timeRange", {}).get("start"), package.get("timeRange", {}).get("end"),
+                json.dumps(message_ids, ensure_ascii=False), package["fingerprint"], decision, status,
+                json.dumps(result.get("reasonCodes") or [], ensure_ascii=False),
+                result.get("classifier") or "semantic-triage-v1",
+                result.get("modelProfileId"), result.get("modelName"), directory.get("version"),
+                _suggest_semester(package, directory), now, now,
+            ),
+        )
+        connection.execute("DELETE FROM triage_student_links WHERE segment_id=?", (package["id"],))
+        for student in linked:
+            connection.execute(
+                """INSERT INTO triage_student_links
+                   (segment_id, student_id, student_business_id, student_name, class_id,
+                    match_method, match_status) VALUES (?, ?, ?, ?, ?, 'exact_name', 'automatic')""",
+                (
+                    package["id"], student["id"], student.get("studentId") or "",
+                    student["name"], student.get("classId"),
+                ),
+            )
+    return get_triage_segment(package["id"])
+
+
+def _suggest_semester(package: dict, directory: dict) -> Optional[str]:
+    occurred = package.get("timeRange", {}).get("end") or ""
+    date = occurred[:10]
+    matches = [
+        item for item in directory.get("semesters") or []
+        if item.get("startDate", "") <= date <= item.get("endDate", "")
+    ]
+    return matches[0]["id"] if len(matches) == 1 else None
+
+
+def get_triage_segment(segment_id: str) -> dict:
+    items = list_triage_segments(segment_id=segment_id)
+    if not items:
+        raise ValueError("triage segment not found")
+    return items[0]
+
+
+def list_triage_segments(status: str = "", segment_id: str = "") -> list:
+    initialize_gui_database()
+    conditions, parameters = [], []
+    if status:
+        conditions.append("s.status=?")
+        parameters.append(status)
+    if segment_id:
+        conditions.append("s.id=?")
+        parameters.append(segment_id)
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    with connect_gui() as connection:
+        rows = connection.execute(
+            f"SELECT s.* FROM triage_segments s {where} ORDER BY s.updated_at DESC",
+            parameters,
+        ).fetchall()
+        output = []
+        for row in rows:
+            item = dict(row)
+            links = connection.execute(
+                "SELECT * FROM triage_student_links WHERE segment_id=? ORDER BY student_name",
+                (item["id"],),
+            ).fetchall()
+            output.append({
+                "id": item["id"], "sourceId": item["source_id"],
+                "sourceWatermark": item["source_watermark"],
+                "conversationId": item["conversation_id"],
+                "conversationTitle": item["conversation_title"],
+                "timeStart": item["time_start"], "timeEnd": item["time_end"],
+                "messageIds": json.loads(item["message_ids_json"]),
+                "fingerprint": item["fingerprint"], "decision": item["decision"],
+                "status": item["status"], "reasonCodes": json.loads(item["reason_codes_json"]),
+                "classifier": item["classifier"], "modelProfileId": item["model_profile_id"],
+                "modelName": item["model_name"], "directoryVersion": item["directory_version"],
+                "semesterId": item["semester_id"],
+                "students": [{
+                    "id": link["student_id"], "studentId": link["student_business_id"],
+                    "name": link["student_name"], "classId": link["class_id"],
+                    "matchMethod": link["match_method"], "matchStatus": link["match_status"],
+                } for link in links],
+                "createdAt": item["created_at"], "updatedAt": item["updated_at"],
+            })
+    return output
+
+
+def align_triage_segment(
+    segment_id: str,
+    student_ids: list,
+    snapshot_version: str,
+    remember_source: bool = False,
+    identity_kind: str = "conversation",
+    identity_key: str = "",
+) -> dict:
+    snapshot = get_directory_snapshot(snapshot_version)
+    indexed = {item["id"]: item for item in snapshot.get("students") or []}
+    unique_ids = list(dict.fromkeys(student_ids))
+    if not unique_ids or any(student_id not in indexed for student_id in unique_ids):
+        raise ValueError("every aligned student must exist in the selected directory snapshot")
+    now = utc_now()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT conversation_id, conversation_title, source_id FROM triage_segments WHERE id=?",
+            (segment_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("triage segment not found")
+        connection.execute("DELETE FROM triage_student_links WHERE segment_id=?", (segment_id,))
+        for student_id in unique_ids:
+            student = indexed[student_id]
+            connection.execute(
+                """INSERT INTO triage_student_links
+                   (segment_id, student_id, student_business_id, student_name, class_id,
+                    match_method, match_status) VALUES (?, ?, ?, ?, ?, 'manual', 'confirmed')""",
+                (
+                    segment_id, student["id"], student.get("studentId") or "",
+                    student["name"], student.get("classId"),
+                ),
+            )
+        connection.execute(
+            "UPDATE triage_segments SET status='ready_delivery', directory_version=?, updated_at=? WHERE id=?",
+            (snapshot_version, now, segment_id),
+        )
+        if remember_source and len(unique_ids) == 1:
+            if identity_kind not in {"conversation", "sender"}:
+                raise ValueError("identity kind must be conversation or sender")
+            student = indexed[unique_ids[0]]
+            stable_key = identity_key.strip() if identity_kind == "sender" else row["conversation_id"]
+            if not stable_key:
+                raise ValueError("sender identity requires a non-empty key")
+            connection.execute(
+                """INSERT INTO source_identity_mappings
+                   (source_id, conversation_id, identity_kind, identity_key,
+                    conversation_title, student_id, student_business_id, student_name,
+                    snapshot_version, confirmed_at, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')
+                   ON CONFLICT(source_id, conversation_id, identity_kind, identity_key) DO UPDATE SET
+                     conversation_title=excluded.conversation_title, student_id=excluded.student_id,
+                     student_business_id=excluded.student_business_id, student_name=excluded.student_name,
+                     snapshot_version=excluded.snapshot_version, confirmed_at=excluded.confirmed_at,
+                     status='valid'""",
+                (
+                    row["source_id"], row["conversation_id"], identity_kind, stable_key,
+                    row["conversation_title"], student["id"], student.get("studentId") or "",
+                    student["name"], snapshot_version, now,
+                ),
+            )
+    return get_triage_segment(segment_id)
+
+
+def remembered_student_ids(
+    source_id: str, conversation_id: str, conversation_title: str, sender_keys: list = None
+) -> list:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            """SELECT student_id, conversation_title, identity_kind, identity_key
+               FROM source_identity_mappings
+               WHERE source_id=? AND conversation_id=? AND status='valid'""",
+            (source_id, conversation_id),
+        ).fetchall()
+    senders = set(sender_keys or [])
+    return [
+        row["student_id"] for row in rows
+        if row["conversation_title"] == conversation_title
+        and (
+            row["identity_kind"] == "conversation"
+            or (row["identity_kind"] == "sender" and row["identity_key"] in senders)
+        )
+    ]
+
+
+def record_delivery(segment_id: str, batch_id: str, status: str, remote_status: str = "", error: str = "") -> dict:
+    initialize_gui_database()
+    now = utc_now()
+    delivered_at = now if status == "delivered" else None
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO delivery_ledger
+               (segment_id, batch_id, status, attempt_count, remote_status, last_error,
+                delivered_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+               ON CONFLICT(segment_id) DO UPDATE SET
+                 status=excluded.status, attempt_count=delivery_ledger.attempt_count+1,
+                 remote_status=excluded.remote_status, last_error=excluded.last_error,
+                 delivered_at=COALESCE(excluded.delivered_at, delivery_ledger.delivered_at),
+                 updated_at=excluded.updated_at""",
+            (segment_id, batch_id, status, remote_status, error[:500], delivered_at, now),
+        )
+        if status == "delivered":
+            connection.execute(
+                "UPDATE triage_segments SET status='delivered', updated_at=? WHERE id=?",
+                (now, segment_id),
+            )
+        row = connection.execute(
+            "SELECT * FROM delivery_ledger WHERE segment_id=?", (segment_id,)
+        ).fetchone()
+    return dict(row)

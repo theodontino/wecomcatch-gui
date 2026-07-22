@@ -15,23 +15,29 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .database import status as archive_status
-from .delivery import StudentTrackLegacyJsonAdapter
-from .directory import StudentTrackSQLiteProvider
+from .delivery import StudentTrackApiDeliveryAdapter, StudentTrackLegacyJsonAdapter
+from .config import load_config, save_conversation_filter
+from .directory import StudentTrackApiDirectoryProvider, StudentTrackSQLiteProvider
 from .gui_database import (
     create_candidate,
     delete_review_data,
     get_summary_report,
+    align_triage_segment,
+    get_directory_snapshot,
     initialize_gui_database,
     list_candidates,
     list_conversation_summaries,
     list_directory_snapshots,
     list_mappings,
     list_summary_reports,
+    list_triage_segments,
     load_settings,
     purge_terminal_candidates,
     save_directory_snapshot,
     save_mapping,
     save_setting,
+    save_triage_segment,
+    remembered_student_ids,
     update_candidate_status,
 )
 from .gui_tasks import TASKS
@@ -46,6 +52,7 @@ from .summary_service import (
     incremental_summary_plan,
     list_summary_targets,
 )
+from .triage import exact_name_candidates, run_semantic_triage
 
 
 ALLOWED_ORIGIN = "http://127.0.0.1:3210"
@@ -141,6 +148,52 @@ class SummaryPlanRequest(BaseModel):
 class ReportRequest(BaseModel):
     periodType: str
     anchorDate: str
+
+
+class TriageRequest(BaseModel):
+    packageIds: list[str] = Field(default_factory=list, max_length=100)
+    afterWatermark: int = 0
+    limit: int = Field(default=100, ge=1, le=100)
+
+
+class TriageAlignmentRequest(BaseModel):
+    studentIds: list[str] = Field(min_length=1, max_length=20)
+    snapshotVersion: str
+    rememberSource: bool = False
+    identityKind: str = "conversation"
+    identityKey: str = ""
+
+
+class ModelProfileRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=80)
+    name: str = Field(min_length=1, max_length=120)
+    baseUrl: str
+    model: str
+    location: str = "cloud"
+    enabled: bool = True
+    timeoutSeconds: int = Field(default=60, ge=5, le=120)
+    apiKey: str = Field(default="", max_length=4096)
+
+
+class ModelAssignmentsRequest(BaseModel):
+    triageProfileId: Optional[str] = None
+    summaryProfileId: Optional[str] = None
+
+
+class ConversationPolicyRequest(BaseModel):
+    enabled: bool = True
+    mode: str = "all_except_denylist"
+    allowConversationIds: list[str] = Field(default_factory=list)
+    denyConversationIds: list[str] = Field(default_factory=list)
+    includeTitlePatterns: list[str] = Field(default_factory=list)
+    excludeTitlePatterns: list[str] = Field(default_factory=list)
+    excludeSubtitlePatterns: list[str] = Field(default_factory=list)
+
+
+class StudentTrackIntegrationRequest(BaseModel):
+    enabled: bool = True
+    baseUrl: str = "http://127.0.0.1:3000"
+    token: str = Field(default="", max_length=4096)
 
 
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
@@ -278,8 +331,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/directory")
     def directory(semesterId: str = "", classId: str = ""):
         try:
-            return StudentTrackSQLiteProvider(STUDENT_TRACK_DATABASE_PATH).snapshot(semesterId, classId)
-        except sqlite3.Error as error:
+            return _directory_provider().snapshot(semesterId, classId)
+        except (sqlite3.Error, RuntimeError, ValueError) as error:
             raise HTTPException(503, "Student Track directory is unavailable") from error
 
     @app.get("/api/v1/directory/snapshots")
@@ -289,9 +342,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/directory/snapshots")
     def create_snapshot(request: SnapshotRequest):
         try:
-            payload = StudentTrackSQLiteProvider(STUDENT_TRACK_DATABASE_PATH).snapshot(
-                request.semesterId, request.classId
-            )
+            payload = _directory_provider().snapshot(request.semesterId, request.classId)
             return {**save_directory_snapshot(payload), "directory": payload}
         except (sqlite3.Error, ValueError) as error:
             raise HTTPException(400, str(error)) from error
@@ -311,6 +362,73 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/candidates")
     def candidates(status: str = ""):
         return list_candidates(status)
+
+    @app.get("/api/v1/triage")
+    def triage_segments(status: str = ""):
+        return list_triage_segments(status)
+
+    @app.post("/api/v1/triage/run")
+    def run_triage(request: TriageRequest):
+        stored = load_settings()
+        profiles = _model_profiles(stored)
+        assignments = stored.get("modelAssignments") or {}
+        profile = next((
+            item for item in profiles if item.get("id") == assignments.get("triageProfileId")
+        ), None)
+        if profile is None:
+            raise HTTPException(409, "a semantic triage model profile must be selected")
+        try:
+            snapshot = _directory_provider().snapshot()
+            save_directory_snapshot(snapshot)
+            package_result = list_candidate_message_packages(
+                request.afterWatermark, request.limit, include_low_value=True
+            )
+            requested = set(request.packageIds)
+            packages = [
+                item for item in package_result["packages"]
+                if not requested or item["id"] in requested
+            ]
+            output = []
+            for package in packages:
+                remembered = remembered_student_ids(
+                    package["sourceId"], package["conversation"]["id"],
+                    package["conversation"].get("title") or "",
+                    [item.get("sender") or "" for item in package.get("messages") or []],
+                )
+                candidates = exact_name_candidates(package, snapshot, remembered)
+                result = run_semantic_triage(profile, package, candidates["students"])
+                result["ambiguousNames"] = candidates["ambiguousNames"]
+                output.append(save_triage_segment(package, result, snapshot))
+            return {
+                "processed": len(output), "segments": output,
+                "nextWatermark": package_result["nextWatermark"],
+                "directoryVersion": snapshot["version"],
+            }
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/v1/triage/{segment_id}/align")
+    def align_segment(segment_id: str, request: TriageAlignmentRequest):
+        try:
+            return align_triage_segment(
+                segment_id, request.studentIds, request.snapshotVersion,
+                request.rememberSource, request.identityKind, request.identityKey,
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/triage/{segment_id}/deliver")
+    def deliver_segment(segment_id: str):
+        stored = load_settings().get("studentTrack") or {}
+        if not stored.get("enabled") or not ModelKeychain("student-track-integration").exists():
+            raise HTTPException(409, "Student Track API integration is not configured")
+        try:
+            return StudentTrackApiDeliveryAdapter(
+                stored.get("baseUrl") or "http://127.0.0.1:3000",
+                ModelKeychain("student-track-integration").load(),
+            ).deliver(segment_id)
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/candidates")
     def new_candidate(request: CandidateRequest):
@@ -489,7 +607,69 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 "studentTrackDatabase": str(STUDENT_TRACK_DATABASE_PATH),
             },
             "keychainConfigured": ModelKeychain().exists(),
+            "modelProfiles": [
+                {**profile, "keychainConfigured": ModelKeychain(profile["id"]).exists()}
+                for profile in _model_profiles(stored)
+            ],
+            "modelAssignments": stored.get("modelAssignments", {
+                "triageProfileId": None, "summaryProfileId": None,
+            }),
+            "conversationPolicy": _conversation_policy_response(),
+            "studentTrack": {
+                **stored.get("studentTrack", {"enabled": False, "baseUrl": "http://127.0.0.1:3000"}),
+                "tokenConfigured": ModelKeychain("student-track-integration").exists(),
+            },
         }
+
+    @app.post("/api/v1/settings/model-profiles")
+    def save_model_profile(request: ModelProfileRequest):
+        stored = load_settings()
+        profiles = stored.get("modelProfiles") or []
+        if request.location not in {"local", "cloud"}:
+            raise HTTPException(400, "model location must be local or cloud")
+        profile = request.model_dump(exclude={"apiKey"})
+        profiles = [item for item in profiles if item.get("id") != request.id] + [profile]
+        save_setting("modelProfiles", profiles)
+        if request.apiKey:
+            ModelKeychain(request.id).save(request.apiKey)
+        return {**profile, "keychainConfigured": ModelKeychain(request.id).exists()}
+
+    @app.post("/api/v1/settings/model-assignments")
+    def save_model_assignments(request: ModelAssignmentsRequest):
+        profiles = load_settings().get("modelProfiles") or []
+        ids = {item.get("id") for item in profiles}
+        values = request.model_dump()
+        if any(value and value not in ids for value in values.values()):
+            raise HTTPException(400, "assigned model profile does not exist")
+        save_setting("modelAssignments", values)
+        return values
+
+    @app.post("/api/v1/settings/conversation-policy")
+    def save_conversation_policy(request: ConversationPolicyRequest):
+        if request.mode not in {"all_except_denylist", "allowlist_only"}:
+            raise HTTPException(400, "unsupported conversation policy mode")
+        payload = {
+            "enabled": request.enabled, "mode": request.mode,
+            "allow_conversation_ids": list(dict.fromkeys(request.allowConversationIds)),
+            "deny_conversation_ids": list(dict.fromkeys(request.denyConversationIds)),
+            "include_title_patterns": request.includeTitlePatterns,
+            "exclude_title_patterns": request.excludeTitlePatterns,
+            "exclude_subtitle_patterns": request.excludeSubtitlePatterns,
+        }
+        try:
+            return save_conversation_filter(payload)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/settings/student-track")
+    def save_student_track_integration(request: StudentTrackIntegrationRequest):
+        if not request.baseUrl.startswith(("http://127.0.0.1:", "http://localhost:")):
+            raise HTTPException(400, "Student Track must use a loopback address")
+        value = {"enabled": request.enabled, "baseUrl": request.baseUrl.rstrip("/")}
+        save_setting("studentTrack", value)
+        if request.token:
+            ModelKeychain("student-track-integration").save(request.token)
+        return {**value, "tokenConfigured": ModelKeychain("student-track-integration").exists()}
 
     @app.post("/api/v1/settings")
     def update_settings(request: SettingsRequest):
@@ -585,3 +765,43 @@ def _conversation_title(conversation_id: str) -> str:
     if row is None:
         raise ValueError("conversation not found")
     return row[0] or ""
+
+
+def _directory_provider():
+    stored = load_settings().get("studentTrack") or {}
+    if stored.get("enabled"):
+        if not ModelKeychain("student-track-integration").exists():
+            raise RuntimeError("Student Track integration token is not configured")
+        return StudentTrackApiDirectoryProvider(
+            stored.get("baseUrl") or "http://127.0.0.1:3000",
+            ModelKeychain("student-track-integration").load(),
+        )
+    return StudentTrackSQLiteProvider(STUDENT_TRACK_DATABASE_PATH)
+
+
+def _conversation_policy_response() -> dict:
+    policy = load_config().get("conversation_filter") or {}
+    return {
+        "enabled": bool(policy.get("enabled", False)),
+        "mode": policy.get("mode") or "all_except_denylist",
+        "allowConversationIds": policy.get("allow_conversation_ids") or [],
+        "denyConversationIds": policy.get("deny_conversation_ids") or [],
+        "includeTitlePatterns": policy.get("include_title_patterns") or [],
+        "excludeTitlePatterns": policy.get("exclude_title_patterns") or [],
+        "excludeSubtitlePatterns": policy.get("exclude_subtitle_patterns") or [],
+    }
+
+
+def _model_profiles(stored: dict) -> list:
+    profiles = stored.get("modelProfiles") or []
+    if profiles:
+        return profiles
+    legacy = stored.get("model") or {}
+    if not legacy.get("baseUrl") or not legacy.get("model"):
+        return []
+    return [{
+        "id": "default", "name": "原摘要模型",
+        "baseUrl": legacy.get("baseUrl"), "model": legacy.get("model"),
+        "location": "cloud", "enabled": bool(legacy.get("cloudModelEnabled")),
+        "timeoutSeconds": 60,
+    }]

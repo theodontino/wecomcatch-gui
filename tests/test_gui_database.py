@@ -135,7 +135,7 @@ class GuiDatabaseTest(unittest.TestCase):
             self.assertEqual(
                 {
                     "candidates": 1, "mappings": 1, "snapshots": 1,
-                    "summaries": 0, "reports": 0,
+                    "summaries": 0, "reports": 0, "triageSegments": 0,
                 },
                 gui_database.delete_review_data(),
             )

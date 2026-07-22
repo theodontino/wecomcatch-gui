@@ -5,7 +5,13 @@ import subprocess
 
 class ModelKeychain:
     service = "org.wecomcatch.model-api-key"
-    account = "openai-compatible"
+
+    def __init__(self, profile_id: str = "default"):
+        normalized = "".join(
+            character for character in str(profile_id or "default")
+            if character.isalnum() or character in {"-", "_", "."}
+        )
+        self.account = "openai-compatible" if normalized == "default" else (normalized or "openai-compatible")
 
     def save(self, secret: str) -> None:
         if not secret:

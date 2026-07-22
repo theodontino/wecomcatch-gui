@@ -8,8 +8,19 @@ def conversation_filter(candidate: dict, config: dict) -> dict:
 
     title = candidate.get("title") or ""
     subtitle = candidate.get("subtitle") or ""
+    conversation_id = candidate.get("id") or candidate.get("conversation_id") or ""
+    mode = settings.get("mode") or (
+        "allowlist_only" if settings.get("include_title_patterns") else "all_except_denylist"
+    )
+    allow_ids = set(settings.get("allow_conversation_ids") or [])
+    deny_ids = set(settings.get("deny_conversation_ids") or [])
+    if conversation_id in deny_ids:
+        return {"excluded": True, "reason": "conversation_id_denied"}
+    if mode == "allowlist_only" and conversation_id not in allow_ids:
+        if not _matches_any(title, settings.get("include_title_patterns", [])):
+            return {"excluded": True, "reason": "conversation_not_allowed"}
     include_patterns = settings.get("include_title_patterns", [])
-    if include_patterns and not _matches_any(title, include_patterns):
+    if mode == "allowlist_only" and include_patterns and conversation_id not in allow_ids and not _matches_any(title, include_patterns):
         return {"excluded": True, "reason": "title_not_included"}
     if _matches_any(title, settings.get("exclude_title_patterns", [])):
         return {"excluded": True, "reason": "title_pattern"}
