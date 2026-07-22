@@ -51,6 +51,8 @@ def main(argv=None) -> int:
     summarize_parser.add_argument("conversation_id")
     subparsers.add_parser("repair-time", help="repair missing absolute message timestamps")
     subparsers.add_parser("status", help="show database status")
+    gui_parser = subparsers.add_parser("gui", help="start the local WeComCatch GUI")
+    gui_parser.add_argument("--no-browser", action="store_true")
 
     args = parser.parse_args(argv)
     try:
@@ -63,6 +65,7 @@ def main(argv=None) -> int:
             "summarize": lambda: command_summarize(args.conversation_id),
             "repair-time": command_repair_time,
             "status": command_status,
+            "gui": lambda: command_gui(open_browser=not args.no_browser),
         }
         return commands[args.command]()
     except (RuntimeError, OSError, json.JSONDecodeError, ValueError) as error:
@@ -330,6 +333,12 @@ def command_repair_time() -> int:
 def command_status() -> int:
     print(json.dumps(database_status(), ensure_ascii=False, indent=2))
     return 0
+
+
+def command_gui(open_browser: bool = True) -> int:
+    from .gui import run
+
+    return run(open_browser=open_browser)
 
 
 if __name__ == "__main__":

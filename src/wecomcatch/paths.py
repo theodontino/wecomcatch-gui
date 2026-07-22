@@ -24,8 +24,15 @@ JOBS_DIR = RUNTIME_DIR / "jobs"
 CONVERSATIONS_DIR = RUNTIME_DIR / "conversations"
 EXPORTS_DIR = RUNTIME_DIR / "exports"
 DATABASE_PATH = RUNTIME_DIR / "archive.sqlite3"
+GUI_DATABASE_PATH = _path_from_env(
+    "WECOMCATCH_GUI_DATABASE_PATH", RUNTIME_DIR / "gui.sqlite3"
+)
 CONFIG_PATH = _path_from_env("WECOMCATCH_CONFIG_PATH", PROJECT_ROOT / "config.local.json")
 EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
+STUDENT_TRACK_DATABASE_PATH = _path_from_env(
+    "STUDENT_TRACK_DATABASE_PATH",
+    PROJECT_ROOT.parent / "档案中心" / "student-track" / "dev.db",
+)
 
 
 def ensure_layout() -> None:

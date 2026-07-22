@@ -3,4 +3,8 @@ set -eu
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export PYTHONPATH="$PROJECT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPYCACHEPREFIX="$PROJECT_DIR/build/pycache"
-exec python3 -m wecomcatch.cli "$@"
+PYTHON_BIN=python3
+if [ "${1:-}" = "gui" ] && [ -x "$PROJECT_DIR/build/venv/bin/python" ]; then
+  PYTHON_BIN="$PROJECT_DIR/build/venv/bin/python"
+fi
+exec "$PYTHON_BIN" -m wecomcatch.cli "$@"
