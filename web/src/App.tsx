@@ -80,28 +80,37 @@ function Pill({ children, tone = "neutral" }: { children: React.ReactNode; tone?
 
 function Overview({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const [data, setData] = useState<Json | null>(null);
-  useEffect(() => { api("/api/v1/overview").then(setData); }, []);
+  useEffect(() => { Promise.all([api("/api/v1/overview"), api("/api/v1/message-packages?limit=1")]).then(([overview,packages])=>setData({...overview,packageContract:packages.contractVersion,source:packages.source})); }, []);
   if (!data) return <Loading />;
   const conversations = data.archive?.conversations ?? {};
   const latestTask = data.tasks?.[0];
   return <>
-    <PageTitle eyebrow="采集 · 整理 · 减负" title="今天的归档进度" description="把企业微信新增消息整理成完整、可追溯、可能值得处理的通用消息包。" action={<button className="primary" onClick={() => onNavigate("sync")}>开始同步 <span>→</span></button>} />
+    <PageTitle eyebrow="WCC 理想工作流" title="把散落的企微消息，变成下游可直接处理的信息流" description="WeComCatch 负责采集、整理和减负：发现新增消息，保存可追溯原文，完成去重、切段与基础过滤，再交付通用候选消息包。" action={<div className="button-row"><button className="secondary" onClick={() => onNavigate("packages")}>查看候选包</button><button className="primary" onClick={() => onNavigate("sync")}>立即同步 <span>→</span></button></div>} />
+    <section className="core-answer card"><div><span className="eyebrow">一句话理解</span><h2>WCC 是企业微信消息的本机整理与交付层</h2><p>输入是企业微信中的原始消息，输出是完整、去重、按时间组织、带来源 ID 的候选消息包。它不判断“这是哪个学生、属于什么业务记录”。</p></div><div className="contract-stamp"><span>核心输出</span><strong>{data.packageContract||'wcc.candidate-message-package.v1'}</strong><small>{data.source?.label||'本机企业微信'} · 本机规则生成</small></div></section>
+    <section className="ideal-flow card">
+      <div className="card-head"><div><span className="eyebrow">从左到右的一条主链</span><h2>一次理想工作流</h2></div><Pill tone="green">无自动外发</Pill></div>
+      <div className="workflow-map">
+        <div className="workflow-stage passive"><span className="stage-number">01</span><div className="stage-icon">◎</div><strong>确定数据源</strong><p>为账号或运行档案设置稳定来源 ID，水位彼此隔离。</p><small>{data.source?.accountLabel||'default'} · 配置一次</small></div>
+        <span className="flow-arrow">→</span>
+        <button className="workflow-stage" onClick={()=>onNavigate('sync')}><span className="stage-number">02</span><div className="stage-icon">↻</div><strong>扫描新增消息</strong><p>快速扫描会话列表，只打开变化会话，维护同步水位。</p><small>{conversations.pending??0} 个会话待归档</small></button>
+        <span className="flow-arrow">→</span>
+        <button className="workflow-stage" onClick={()=>onNavigate('conversations')}><span className="stage-number">03</span><div className="stage-icon">≡</div><strong>归档与整理</strong><p>保留原文、发送者、时间、消息 ID；去重并按会话时间切段。</p><small>{data.archive.messages??0} 条可追溯消息</small></button>
+        <span className="flow-arrow">→</span>
+        <button className="workflow-stage" onClick={()=>onNavigate('packages')}><span className="stage-number">04</span><div className="stage-icon">⇥</div><strong>交付候选消息包</strong><p>排除系统通知、广告和无正文内容，用通用信号降低噪音。</p><small>API + 增量水位 + 内容指纹</small></button>
+      </div>
+      <div className="downstream-lane"><span>下游接手</span><strong>StudentTrack</strong><p>学生匹配 → 业务提取 → 证据校验 → 教师复核 → 沟通记录 / 学生画像 / VPS 证据 / AI 反馈</p></div>
+    </section>
     <section className="metric-grid">
       <Metric label="已归档会话" value={conversations.complete ?? 0} detail={`${data.archive.messages ?? 0} 条消息证据`} accent="blue" />
       <Metric label="消息证据" value={data.archive.messages ?? 0} detail="原文、发送者、时间与消息 ID" accent="amber" />
       <Metric label="候选消息包 API" value="v1" detail="通用结构，不含学生业务判断" accent="green" compact />
       <Metric label="归档水位" value={conversations.pending ? `${conversations.pending} 待归档` : "已追平"} detail="以消息回执判断增量" accent="violet" compact />
     </section>
-    <section className="split-grid">
-      <div className="card workflow-card"><div className="card-head"><div><span className="eyebrow">推荐下一步</span><h2>渐进工作流</h2></div><Pill tone="green">安全边界已启用</Pill></div>
-        <div className="flow-steps">
-          {[['01','获取新增消息','读取企微并维护同步水位', conversations.pending ? 'current' : 'done'], ['02','整理与去重','保留原文、发送者、时间和稳定 ID', 'done'], ['03','通用切段与过滤','排除系统通知、广告和无正文消息', 'current'], ['04','交给下游 API','StudentTrack 完成学生匹配与业务处理', '']].map(([n,t,b,s]) => <button key={n} className={`flow-step ${s}`} onClick={() => onNavigate(n === '01' ? 'sync' : n === '02' ? 'conversations' : 'packages')}><span>{s === 'done' ? '✓' : n}</span><div><strong>{t}</strong><small>{b}</small></div><b>›</b></button>)}
-        </div>
-      </div>
-      <div className="card"><div className="card-head"><div><span className="eyebrow">最近任务</span><h2>运行记录</h2></div></div>
-        {latestTask ? <div className="task-summary"><div className="task-orb">↻</div><div><strong>{latestTask.command}</strong><p>{latestTask.phase} · {latestTask.progress}%</p></div><Pill tone={latestTask.status === 'failed' ? 'amber' : 'blue'}>{latestTask.status}</Pill></div> : <Empty title="还没有 GUI 任务" body="首次同步后，这里会显示阶段与检查点。" />}
-        <div className="safety-note"><span>⌁</span><div><strong>职责边界</strong><p>WCC 不做学生匹配、业务提取、教师复核或 StudentTrack 写入；摘要功能仅是附加工具。</p></div></div>
-      </div>
+    <section className="boundary-grid">
+      <div className="card boundary-card"><div className="card-head"><div><span className="eyebrow">WCC 核心能力</span><h2>它真正帮你省掉什么</h2></div><Pill tone="blue">主产品</Pill></div><ul><li><b>少找消息：</b>自动发现新增会话并维护水位。</li><li><b>少做清洗：</b>去重、按时间切段、排除明显噪音。</li><li><b>少丢证据：</b>保留原文、发送者、时间和稳定消息 ID。</li><li><b>少做搬运：</b>通过版本化 API 让下游增量读取。</li></ul></div>
+      <div className="card boundary-card muted-boundary"><div className="card-head"><div><span className="eyebrow">明确不做</span><h2>这些判断交给 StudentTrack</h2></div><Pill tone="amber">业务边界</Pill></div><ul><li>不自动判断会话对应哪个学生。</li><li>不提取课次、沟通记录或学生画像。</li><li>不替教师确认业务事实或证据。</li><li>不直接写入 StudentTrack 数据库。</li></ul></div>
+      <div className="card boundary-card addon-card"><div className="card-head"><div><span className="eyebrow">可选添头</span><h2>摘要、日报与周报</h2></div><Pill tone="neutral">非主链</Pill></div><p>需要快速浏览大量会话时可以使用；关闭也完全不影响扫描、归档和候选消息包 API。</p><div className="button-row"><button className="secondary" onClick={()=>onNavigate('summaries')}>增量摘要</button><button className="secondary" onClick={()=>onNavigate('reports')}>日报周报</button></div></div>
+      <div className="card boundary-card"><div className="card-head"><div><span className="eyebrow">最近任务</span><h2>运行记录</h2></div></div>{latestTask ? <div className="task-summary"><div className="task-orb">↻</div><div><strong>{latestTask.command}</strong><p>{latestTask.phase} · {latestTask.progress}%</p></div><Pill tone={latestTask.status === 'failed' ? 'amber' : 'blue'}>{latestTask.status}</Pill></div> : <Empty title="还没有 GUI 任务" body="首次同步后，这里会显示阶段与检查点。" />}</div>
     </section>
   </>;
 }
