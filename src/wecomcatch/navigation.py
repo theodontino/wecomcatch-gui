@@ -119,6 +119,36 @@ def read_conversation_rows(
     return payload
 
 
+def scan_conversation_rows(
+    application_names: list,
+    settle_seconds: float = 0.08,
+    overlap_rows: int = 2,
+) -> dict:
+    settle_seconds = float(settle_seconds)
+    overlap_rows = int(overlap_rows)
+    if not 0.05 <= settle_seconds <= 0.5:
+        raise RuntimeError("conversation scan settle time must be within 0.05..0.5 seconds")
+    if not 1 <= overlap_rows <= 10:
+        raise RuntimeError("conversation scan overlap must be within 1..10 rows")
+    binary = build_navigation_tool()
+    result = subprocess.run(
+        [
+            str(binary), "--scan-conversations",
+            "--scan-settle-ms", str(round(settle_seconds * 1000)),
+            "--scan-overlap-rows", str(overlap_rows),
+            *application_names,
+        ],
+        text=True,
+        capture_output=True,
+    )
+    payload = json.loads(result.stdout or "{}")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "conversation scan failed"
+        )
+    return payload
+
+
 def get_wecom_window_size(application_names: list) -> dict:
     binary = build_navigation_tool()
     result = subprocess.run(

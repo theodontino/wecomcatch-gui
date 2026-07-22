@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +9,15 @@ from wecomcatch import gui_database
 
 
 class GuiDatabaseTest(unittest.TestCase):
+    def test_schema_initialization_is_safe_under_parallel_gui_requests(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                results = list(executor.map(
+                    lambda _index: gui_database.list_candidates(), range(24)
+                ))
+        self.assertEqual([[] for _index in range(24)], results)
+
     def test_mapping_invalidates_when_title_changes_and_batch_is_capped(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
@@ -54,15 +64,51 @@ class GuiDatabaseTest(unittest.TestCase):
                 "conversationId": "chat-pending", "conversationTitle": "待处理会话",
                 "summary": "仍需处理", "status": "pending_review",
             })
+            summary_payload = {
+                "conversationId": "chat-summary", "conversationTitle": "摘要会话",
+                "summary": "累计摘要", "deltaSummary": "新增摘要",
+                "sourceMessageIds": ["message-1"],
+                "evidence": [{"messageId": "message-1", "quote": "证据"}],
+                "firstSequence": 0, "lastSequence": 0,
+                "firstMessageAt": "2026-01-01T09:00:00+08:00",
+                "lastMessageAt": "2026-01-01T09:00:00+08:00",
+                "chunkFingerprint": "chunk-old", "cumulativeFingerprint": "all-old",
+                "summaryVersion": "test-v1",
+            }
+            old_summary = gui_database.save_conversation_summary(summary_payload)
+            latest_summary = gui_database.save_conversation_summary({
+                **summary_payload, "chunkFingerprint": "chunk-new",
+                "cumulativeFingerprint": "all-new", "lastSequence": 1,
+                "sourceMessageIds": ["message-2"],
+            })
+            report = gui_database.save_summary_report({
+                "periodType": "daily", "periodStart": "2026-01-01T00:00:00+08:00",
+                "periodEnd": "2026-01-02T00:00:00+08:00", "timezone": "Asia/Shanghai",
+                "title": "旧日报", "contentMarkdown": "# 旧日报\n",
+                "summaryIds": [old_summary["id"]], "sourceFingerprint": "report-old",
+            })
             old_timestamp = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
             with gui_database.connect_gui() as connection:
                 connection.execute(
                     "UPDATE extraction_candidates SET updated_at=? WHERE id IN (?, ?)",
                     (old_timestamp, ignored["id"], pending["id"]),
                 )
+                connection.execute(
+                    "UPDATE conversation_summary_versions SET created_at=? WHERE id=?",
+                    (old_timestamp, old_summary["id"]),
+                )
+                connection.execute(
+                    "UPDATE summary_reports SET created_at=? WHERE id=?",
+                    (old_timestamp, report["id"]),
+                )
 
-            self.assertEqual(1, gui_database.purge_terminal_candidates(30))
+            self.assertEqual(3, gui_database.purge_terminal_candidates(30))
             self.assertEqual([pending["id"]], [item["id"] for item in gui_database.list_candidates()])
+            self.assertEqual(
+                [latest_summary["id"]],
+                [item["id"] for item in gui_database.list_conversation_summaries(latest_only=False)],
+            )
+            self.assertEqual([], gui_database.list_summary_reports())
 
     def test_delete_review_data_preserves_settings(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -87,7 +133,10 @@ class GuiDatabaseTest(unittest.TestCase):
             gui_database.save_setting("privacy", {"retentionDays": 90})
 
             self.assertEqual(
-                {"candidates": 1, "mappings": 1, "snapshots": 1},
+                {
+                    "candidates": 1, "mappings": 1, "snapshots": 1,
+                    "summaries": 0, "reports": 0,
+                },
                 gui_database.delete_review_data(),
             )
             self.assertEqual([], gui_database.list_candidates())

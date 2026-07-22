@@ -1,6 +1,11 @@
 {
   "application_names": ["企业微信", "WeCom", "WXWork"],
   "safety_mode": "no_outbound_communication",
+  "source_profile": {
+    "id": "wecom-local",
+    "label": "本机企业微信",
+    "account_label": "default"
+  },
   "lookback_days": 2,
   "accessibility_max_depth": 14,
   "accessibility_max_children": 5000,
@@ -28,6 +33,10 @@
   "conversation_navigation": {
     "sidebar_settle_seconds": 0.25,
     "scroll_probe_offsets": [0, -0.03, 0.03, -0.08, 0.08, -0.15, 0.15]
+  },
+  "sidebar_scan": {
+    "settle_seconds": 0.08,
+    "overlap_rows": 2
   },
   "batch": {
     "max_consecutive_navigation_failures": 5

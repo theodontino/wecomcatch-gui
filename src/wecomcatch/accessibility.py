@@ -80,6 +80,26 @@ def inspect_conversations(
     return output_path, payload
 
 
+def inspect_conversation_scan(
+    application_names: list,
+    settle_seconds: float = 0.08,
+    overlap_rows: int = 2,
+) -> tuple[Path, dict]:
+    from .navigation import scan_conversation_rows
+
+    ensure_layout()
+    payload = scan_conversation_rows(
+        application_names,
+        settle_seconds=settle_seconds,
+        overlap_rows=overlap_rows,
+    )
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    output_path = DIAGNOSTICS_DIR / f"conversation-scan-{timestamp}.json"
+    with output_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    return output_path, payload
+
+
 def conversation_candidates(payload: dict) -> list:
     table = _find_conversation_table(payload.get("tree"))
     if table is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import sqlite3
@@ -19,10 +20,13 @@ from .directory import StudentTrackSQLiteProvider
 from .gui_database import (
     create_candidate,
     delete_review_data,
+    get_summary_report,
     initialize_gui_database,
     list_candidates,
+    list_conversation_summaries,
     list_directory_snapshots,
     list_mappings,
+    list_summary_reports,
     load_settings,
     purge_terminal_candidates,
     save_directory_snapshot,
@@ -34,7 +38,14 @@ from .gui_tasks import TASKS
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
 from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
+from .message_packages import list_candidate_message_packages
 from .paths import DATABASE_PATH, EXPORTS_DIR, PROJECT_ROOT, STUDENT_TRACK_DATABASE_PATH
+from .summary_service import (
+    export_summary_report,
+    generate_period_report,
+    incremental_summary_plan,
+    list_summary_targets,
+)
 
 
 ALLOWED_ORIGIN = "http://127.0.0.1:3210"
@@ -114,6 +125,24 @@ class DeleteDataRequest(BaseModel):
     confirmation: str
 
 
+class SummaryBatchRequest(BaseModel):
+    conversationIds: list[str] = Field(min_length=1, max_length=50)
+    acknowledgeExternalData: bool = False
+    force: bool = False
+    startDate: str = ""
+
+
+class SummaryPlanRequest(BaseModel):
+    conversationIds: list[str] = Field(min_length=1, max_length=50)
+    force: bool = False
+    startDate: str = ""
+
+
+class ReportRequest(BaseModel):
+    periodType: str
+    anchorDate: str
+
+
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version="1.0.0", docs_url=None, redoc_url=None)
@@ -167,6 +196,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 status: sum(item["status"] == status for item in candidates)
                 for status in ("pending_mapping", "pending_review", "confirmed", "exported", "ignored")
             },
+            "summaries": {
+                "conversationCount": len(list_conversation_summaries(latest_only=True)),
+                "reportCount": len(list_summary_reports(200)),
+            },
             "tasks": TASKS.snapshot(),
             "safetyMode": "no_outbound_communication",
             "cloudModelEnabled": bool(load_settings().get("model", {}).get("cloudModelEnabled", False)),
@@ -186,10 +219,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         except ValueError:
             last_id = 0
 
-        def stream():
+        async def stream():
             sequence = last_id
-            while True:
-                items = TASKS.events_after(sequence, timeout=15)
+            while not await request.is_disconnected():
+                items = await asyncio.to_thread(TASKS.events_after, sequence, 2)
                 if not items:
                     yield ": heartbeat\n\n"
                     continue
@@ -227,6 +260,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 (conversation_id, max(1, min(limit, 500))),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    @app.get("/api/v1/message-packages")
+    def message_packages(
+        afterWatermark: int = 0,
+        limit: int = 100,
+        conversationId: str = "",
+        includeLowValue: bool = False,
+    ):
+        try:
+            return list_candidate_message_packages(
+                afterWatermark, limit, conversationId, includeLowValue
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
 
     @app.get("/api/v1/directory")
     def directory(semesterId: str = "", classId: str = ""):
@@ -334,6 +381,87 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
+    @app.get("/api/v1/summaries/targets")
+    def summary_targets(limit: int = 250):
+        return list_summary_targets(limit)
+
+    @app.get("/api/v1/summaries")
+    def summaries(conversationId: str = "", latestOnly: bool = True):
+        return list_conversation_summaries(conversationId, latestOnly)
+
+    @app.post("/api/v1/summaries/plan")
+    def summary_plan(request: SummaryPlanRequest):
+        output = []
+        try:
+            for conversation_id in dict.fromkeys(request.conversationIds):
+                plan = incremental_summary_plan(
+                    conversation_id, request.force, request.startDate
+                )
+                output.append({
+                    "conversationId": conversation_id,
+                    "conversationTitle": plan["conversationTitle"],
+                    "pendingMessageCount": plan["pendingMessageCount"],
+                    "nextChunkMessageCount": len(plan["messages"]),
+                    "remainingMessageCount": plan["remainingMessageCount"],
+                    "estimatedModelCalls": plan["estimatedChunkCount"],
+                    "invalidationReason": plan["invalidationReason"],
+                    "previousSummaryId": plan["previousSummaryId"],
+                })
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        return {
+            "conversationCount": len(output), "items": output,
+            "estimatedModelCalls": sum(item["estimatedModelCalls"] for item in output),
+            "failureStrategy": "continue",
+        }
+
+    @app.post("/api/v1/summaries/batch")
+    def start_summary_batch(request: SummaryBatchRequest):
+        model_settings = load_settings().get("model", {})
+        if not model_settings.get("cloudModelEnabled"):
+            raise HTTPException(409, "cloud model is disabled")
+        if not request.acknowledgeExternalData:
+            raise HTTPException(400, "external data boundary acknowledgement is required")
+        if not ModelKeychain().exists():
+            raise HTTPException(409, "model key is not configured")
+        try:
+            oversized = []
+            for conversation_id in dict.fromkeys(request.conversationIds):
+                plan = incremental_summary_plan(
+                    conversation_id, request.force, request.startDate
+                )
+                if plan["estimatedChunkCount"] > 20:
+                    oversized.append(conversation_id)
+            if oversized:
+                raise ValueError(
+                    "summary range exceeds 20 model calls for a conversation; "
+                    "choose a later start date"
+                )
+            return TASKS.start_summary_task(
+                request.conversationIds, model_settings,
+                request.acknowledgeExternalData, request.force, request.startDate,
+            )
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.get("/api/v1/reports")
+    def reports(limit: int = 50):
+        return list_summary_reports(limit)
+
+    @app.post("/api/v1/reports")
+    def create_report(request: ReportRequest):
+        try:
+            return generate_period_report(request.periodType, request.anchorDate)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/reports/{report_id}/export")
+    def export_report(report_id: str):
+        try:
+            return export_summary_report(get_summary_report(report_id))
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from error
+
     @app.post("/api/v1/student-track/export/preview")
     def export_preview(request: ExportRequest):
         return StudentTrackLegacyJsonAdapter().preview(request.candidateIds)
@@ -407,6 +535,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         payload = {
             "formatVersion": "wecomcatch-private-export-v1",
             "candidates": list_candidates(),
+            "conversationSummaries": list_conversation_summaries(latest_only=False),
+            "summaryReports": list_summary_reports(10000),
             "mappings": list_mappings(),
             "directorySnapshots": list_directory_snapshots(),
             "settings": load_settings(),

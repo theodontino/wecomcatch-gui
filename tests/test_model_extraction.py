@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 from wecomcatch.model_extraction import (
     run_openai_compatible_extraction,
+    run_openai_compatible_summary,
     validate_grounded_evidence,
 )
 
@@ -64,6 +65,34 @@ class ModelExtractionTest(unittest.TestCase):
             )
         self.assertEqual("high", result["confidence"])
         self.assertEqual(2, urlopen.call_count)
+
+    def test_incremental_summary_requires_exact_new_message_evidence(self):
+        keychain = Mock()
+        keychain.load.return_value = "test-secret"
+        response = Mock()
+        response.read.return_value = json.dumps({
+            "choices": [{"message": {"content": json.dumps({
+                "summary": "累计：近期学习更主动。",
+                "deltaSummary": "新增：家长反馈学习更主动。",
+                "evidence": [{"messageId": "message-2", "quote": "学习更主动"}],
+            }, ensure_ascii=False)}}],
+        }, ensure_ascii=False).encode("utf-8")
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        with patch("wecomcatch.model_extraction.urlopen", return_value=response):
+            result = run_openai_compatible_summary(
+                {
+                    "cloudModelEnabled": True,
+                    "baseUrl": "https://example.test/v1",
+                    "model": "test-model",
+                },
+                "此前暂无明确变化。",
+                [{"id": "message-2", "content": "家长反馈学习更主动。"}],
+                acknowledge_external_data=True,
+                keychain=keychain,
+            )
+        self.assertIn("累计", result["summary"])
+        self.assertEqual("message-2", result["evidence"][0]["messageId"])
 
 
 if __name__ == "__main__":

@@ -2,9 +2,11 @@
 
 import json
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from .paths import GUI_DATABASE_PATH
 
@@ -72,7 +74,54 @@ CREATE TABLE IF NOT EXISTS settings (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS conversation_summary_versions (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    conversation_title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    delta_summary TEXT NOT NULL,
+    source_message_ids_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    first_sequence INTEGER NOT NULL,
+    last_sequence INTEGER NOT NULL,
+    first_message_at TEXT,
+    last_message_at TEXT,
+    chunk_fingerprint TEXT NOT NULL,
+    cumulative_fingerprint TEXT NOT NULL,
+    previous_summary_id TEXT,
+    model_provider TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    summary_version TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_summary_chunk_version
+    ON conversation_summary_versions(conversation_id, chunk_fingerprint, summary_version);
+CREATE INDEX IF NOT EXISTS idx_summary_conversation_created
+    ON conversation_summary_versions(conversation_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_summary_message_range
+    ON conversation_summary_versions(first_message_at, last_message_at);
+
+CREATE TABLE IF NOT EXISTS summary_reports (
+    id TEXT PRIMARY KEY,
+    period_type TEXT NOT NULL,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content_markdown TEXT NOT NULL,
+    summary_ids_json TEXT NOT NULL,
+    source_fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_report_period_source
+    ON summary_reports(period_type, period_start, period_end, source_fingerprint);
+CREATE INDEX IF NOT EXISTS idx_report_created ON summary_reports(created_at DESC);
 """
+
+_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_DATABASES = set()
 
 
 def utc_now() -> str:
@@ -94,8 +143,22 @@ def connect_gui():
 
 
 def initialize_gui_database() -> None:
-    with connect_gui() as connection:
-        connection.executescript(SCHEMA)
+    database_key = str(GUI_DATABASE_PATH.resolve())
+    if database_key in _INITIALIZED_DATABASES:
+        return
+    with _SCHEMA_LOCK:
+        if database_key in _INITIALIZED_DATABASES:
+            return
+        with connect_gui() as connection:
+            connection.executescript(SCHEMA)
+            connection.execute("DROP INDEX IF EXISTS idx_summary_chunk_version")
+            connection.execute(
+                """CREATE INDEX idx_summary_chunk_version
+                   ON conversation_summary_versions(
+                     conversation_id, chunk_fingerprint, summary_version
+                   )"""
+            )
+        _INITIALIZED_DATABASES.add(database_key)
 
 
 def save_directory_snapshot(payload: dict) -> dict:
@@ -349,16 +412,190 @@ def load_settings() -> dict:
     return {row["key"]: json.loads(row["value_json"]) for row in rows}
 
 
+def save_conversation_summary(payload: dict) -> dict:
+    initialize_gui_database()
+    summary_id = payload.get("id") or f"summary-{uuid.uuid4()}"
+    now = utc_now()
+    values = (
+        summary_id,
+        payload["conversationId"], payload["conversationTitle"],
+        payload["summary"].strip(), payload["deltaSummary"].strip(),
+        json.dumps(payload["sourceMessageIds"], ensure_ascii=False),
+        json.dumps(payload["evidence"], ensure_ascii=False),
+        int(payload["firstSequence"]), int(payload["lastSequence"]),
+        payload.get("firstMessageAt"), payload.get("lastMessageAt"),
+        payload["chunkFingerprint"], payload["cumulativeFingerprint"],
+        payload.get("previousSummaryId"), payload.get("modelProvider") or "deterministic",
+        payload.get("modelName") or "manual", payload.get("modelVersion") or "local",
+        payload.get("summaryVersion") or "1", now,
+    )
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO conversation_summary_versions
+               (id, conversation_id, conversation_title, summary, delta_summary,
+                source_message_ids_json, evidence_json, first_sequence, last_sequence,
+                first_message_at, last_message_at, chunk_fingerprint,
+                cumulative_fingerprint, previous_summary_id, model_provider, model_name,
+                model_version, summary_version, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            values,
+        )
+    return get_conversation_summary(summary_id)
+
+
+def _summary_from_row(row) -> dict:
+    item = dict(row)
+    return {
+        "id": item["id"], "conversationId": item["conversation_id"],
+        "conversationTitle": item["conversation_title"], "summary": item["summary"],
+        "deltaSummary": item["delta_summary"],
+        "sourceMessageIds": json.loads(item["source_message_ids_json"]),
+        "evidence": json.loads(item["evidence_json"]),
+        "firstSequence": item["first_sequence"], "lastSequence": item["last_sequence"],
+        "firstMessageAt": item["first_message_at"], "lastMessageAt": item["last_message_at"],
+        "chunkFingerprint": item["chunk_fingerprint"],
+        "cumulativeFingerprint": item["cumulative_fingerprint"],
+        "previousSummaryId": item["previous_summary_id"],
+        "modelProvider": item["model_provider"], "modelName": item["model_name"],
+        "modelVersion": item["model_version"], "summaryVersion": item["summary_version"],
+        "createdAt": item["created_at"],
+    }
+
+
+def get_conversation_summary(summary_id: str) -> dict:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT * FROM conversation_summary_versions WHERE id=?", (summary_id,)
+        ).fetchone()
+    if row is None:
+        raise ValueError("conversation summary not found")
+    return _summary_from_row(row)
+
+
+def latest_conversation_summary(conversation_id: str) -> Optional[dict]:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            """SELECT * FROM conversation_summary_versions
+               WHERE conversation_id=? ORDER BY created_at DESC LIMIT 1""",
+            (conversation_id,),
+        ).fetchone()
+    return _summary_from_row(row) if row is not None else None
+
+
+def list_conversation_summaries(conversation_id: str = "", latest_only: bool = True) -> list:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        if latest_only:
+            rows = connection.execute(
+                """SELECT summaries.* FROM conversation_summary_versions summaries
+                   JOIN (
+                     SELECT conversation_id, MAX(created_at) AS created_at
+                     FROM conversation_summary_versions GROUP BY conversation_id
+                   ) heads ON heads.conversation_id=summaries.conversation_id
+                          AND heads.created_at=summaries.created_at
+                   WHERE (?='' OR summaries.conversation_id=?)
+                   ORDER BY summaries.created_at DESC""",
+                (conversation_id, conversation_id),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                """SELECT * FROM conversation_summary_versions
+                   WHERE (?='' OR conversation_id=?) ORDER BY created_at DESC""",
+                (conversation_id, conversation_id),
+            ).fetchall()
+    return [_summary_from_row(row) for row in rows]
+
+
+def save_summary_report(payload: dict) -> dict:
+    initialize_gui_database()
+    report_id = payload.get("id") or f"report-{uuid.uuid4()}"
+    now = utc_now()
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT OR IGNORE INTO summary_reports
+               (id, period_type, period_start, period_end, timezone, title,
+                content_markdown, summary_ids_json, source_fingerprint, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                report_id, payload["periodType"], payload["periodStart"],
+                payload["periodEnd"], payload["timezone"], payload["title"],
+                payload["contentMarkdown"],
+                json.dumps(payload["summaryIds"], ensure_ascii=False),
+                payload["sourceFingerprint"], now,
+            ),
+        )
+        row = connection.execute(
+            """SELECT * FROM summary_reports WHERE period_type=? AND period_start=?
+               AND period_end=? AND source_fingerprint=?""",
+            (
+                payload["periodType"], payload["periodStart"], payload["periodEnd"],
+                payload["sourceFingerprint"],
+            ),
+        ).fetchone()
+    return _report_from_row(row)
+
+
+def _report_from_row(row) -> dict:
+    item = dict(row)
+    return {
+        "id": item["id"], "periodType": item["period_type"],
+        "periodStart": item["period_start"], "periodEnd": item["period_end"],
+        "timezone": item["timezone"], "title": item["title"],
+        "contentMarkdown": item["content_markdown"],
+        "summaryIds": json.loads(item["summary_ids_json"]),
+        "sourceFingerprint": item["source_fingerprint"], "createdAt": item["created_at"],
+    }
+
+
+def list_summary_reports(limit: int = 50) -> list:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            "SELECT * FROM summary_reports ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(int(limit), 10000)),),
+        ).fetchall()
+    return [_report_from_row(row) for row in rows]
+
+
+def get_summary_report(report_id: str) -> dict:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT * FROM summary_reports WHERE id=?", (report_id,)
+        ).fetchone()
+    if row is None:
+        raise ValueError("summary report not found")
+    return _report_from_row(row)
+
+
 def purge_terminal_candidates(retention_days: int) -> int:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
     initialize_gui_database()
     with connect_gui() as connection:
-        cursor = connection.execute(
+        candidate_cursor = connection.execute(
             """DELETE FROM extraction_candidates
                WHERE status IN ('exported', 'ignored') AND updated_at < ?""",
             (cutoff,),
         )
-    return cursor.rowcount
+        summary_cursor = connection.execute(
+            """DELETE FROM conversation_summary_versions
+               WHERE created_at < ? AND id NOT IN (
+                 SELECT latest.id FROM conversation_summary_versions latest
+                 WHERE latest.created_at=(
+                   SELECT MAX(candidate.created_at)
+                   FROM conversation_summary_versions candidate
+                   WHERE candidate.conversation_id=latest.conversation_id
+                 )
+               )""",
+            (cutoff,),
+        )
+        report_cursor = connection.execute(
+            "DELETE FROM summary_reports WHERE created_at < ?", (cutoff,)
+        )
+        deleted = candidate_cursor.rowcount + summary_cursor.rowcount + report_cursor.rowcount
+    return deleted
 
 
 def delete_review_data() -> dict:
@@ -374,7 +611,15 @@ def delete_review_data() -> dict:
             "snapshots": connection.execute(
                 "SELECT COUNT(*) FROM directory_snapshots"
             ).fetchone()[0],
+            "summaries": connection.execute(
+                "SELECT COUNT(*) FROM conversation_summary_versions"
+            ).fetchone()[0],
+            "reports": connection.execute(
+                "SELECT COUNT(*) FROM summary_reports"
+            ).fetchone()[0],
         }
+        connection.execute("DELETE FROM summary_reports")
+        connection.execute("DELETE FROM conversation_summary_versions")
         connection.execute("DELETE FROM extraction_candidates")
         connection.execute("DELETE FROM contact_mappings")
         connection.execute("DELETE FROM directory_snapshots")

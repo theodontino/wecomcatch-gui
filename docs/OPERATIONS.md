@@ -36,9 +36,9 @@ The launcher uses `build/venv` for the GUI but unchanged CLI commands continue t
 use the system Python runtime. The built web assets remain rebuildable output
 and are not committed.
 
-Optional local path overrides are `WECOMCATCH_GUI_DATABASE_PATH` and
-`STUDENT_TRACK_DATABASE_PATH`. Keep development and frozen profiles on separate
-runtime, GUI database and configuration paths. Student Track should point all
+Optional local path overrides include `WECOMCATCH_GUI_DATABASE_PATH`. Keep
+development and frozen profiles on separate runtime, GUI database and
+configuration paths. Student Track should point all
 of its WCC environment variables to the frozen profile, not the development
 checkout.
 
@@ -47,15 +47,33 @@ second profile exits before inspecting or moving the WeCom window. The FastAPI
 server itself does not hold the lease; only sync scanning and its inherited
 background worker do.
 
-The model setting is disabled by default. Enabling it does not call a model by
-itself: the user must select evidence and explicitly start extraction. Remote
-base URLs require HTTPS; loopback OpenAI-compatible servers may use HTTP.
+The optional summary model is disabled by default. Enabling it does not call a
+model by itself: the user must select conversations, acknowledge the data
+boundary and explicitly start a summary batch. Core message-package generation
+never calls a model. Remote base URLs require HTTPS; loopback
+OpenAI-compatible servers may use HTTP.
 
-The privacy controls can export the GUI review database as JSON without model
-secrets. The retention job removes only `exported` and `ignored` candidates
-older than the configured number of days. The explicit `DELETE` action removes
-directory snapshots, contact mappings and extraction candidates while keeping
-the message archive, settings, Keychain entry and Student Track database intact.
+Downstream consumers should poll `/api/v1/message-packages` with their last
+`afterWatermark` and persist the returned source ID plus `nextWatermark` only
+after accepting the batch. A watermark is local to one configured
+`source_profile`; never reuse it for another account or runtime profile.
+
+Before starting a summary batch, use impact preview. It reports selected
+conversations, pending messages, rebuilds and estimated calls. Batches continue
+after an item failure and expose failed conversation IDs for retry. A single
+conversation is limited to 20 chunks per task; choose a later initial start date
+when the preview exceeds that bound. Report generation is local and deterministic.
+
+The optimized sidebar engine uses the `sidebar_scan` settings. Keep
+`settle_seconds` within `0.05..0.5` and `overlap_rows` within `1..10`; the shipped
+values are `0.08` and `2`. Do not lower them without comparing candidate IDs and
+raw coverage against a known-good full scan.
+
+The privacy controls can export optional GUI data without model secrets.
+Retention removes old non-head summary versions and old reports while preserving
+each conversation's latest summary watermark. The explicit `DELETE` action also
+removes temporary migration-compatibility data while keeping the message archive,
+settings and Keychain entry intact.
 
 ## Failure handling
 

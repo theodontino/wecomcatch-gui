@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -189,6 +190,57 @@ class DatabaseMergeTest(unittest.TestCase):
 
 
 class NewModelTest(unittest.TestCase):
+    def test_view_schema_replacement_is_invisible_to_concurrent_readers(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            database.record_scan([{
+                "id": "ax-concurrent", "title": "Concurrent", "subtitle": "preview",
+                "identity_hint": "concurrent", "row_index": 1,
+                "archive_filter": {"excluded": False},
+            }], "scan-concurrent")
+            with database.connect() as connection:
+                connection.execute(
+                    "UPDATE schema_metadata SET value='outdated' "
+                    "WHERE key='view_schema_version'"
+                )
+            database._INITIALIZED_DATABASES.discard(str(database.DATABASE_PATH.resolve()))
+
+            dropped = threading.Event()
+            release = threading.Event()
+            original_recreate = database._recreate_views
+            worker_errors = []
+
+            def paused_recreate(connection):
+                connection.execute("DROP VIEW IF EXISTS conversation_current_state")
+                dropped.set()
+                release.wait(timeout=2)
+                original_recreate(connection)
+
+            def initialize_in_worker():
+                try:
+                    database.initialize()
+                except Exception as error:  # pragma: no cover - asserted below
+                    worker_errors.append(error)
+
+            with patch.object(database, "_recreate_views", paused_recreate):
+                worker = threading.Thread(target=initialize_in_worker)
+                worker.start()
+                self.assertTrue(dropped.wait(timeout=2))
+                try:
+                    with database.connect() as connection:
+                        row = connection.execute(
+                            "SELECT title FROM conversation_current_state "
+                            "WHERE id='ax-concurrent'"
+                        ).fetchone()
+                    self.assertEqual("Concurrent", row["title"])
+                finally:
+                    release.set()
+                    worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual([], worker_errors)
+
     def test_record_scan_creates_registry_and_observation(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
