@@ -42,25 +42,41 @@ Server-Sent Events. Existing CLI commands remain the orchestration primitives;
 the GUI task manager starts only public CLI commands and records no message body
 in its task log.
 
-The integration boundary is deliberately asymmetric:
+The primary integration boundary is deliberately generic:
 
 ```text
-Student Track SQLite (read-only directory fields)
-  -> StudentDirectoryProvider
-  -> versioned WCC directory snapshot
-  -> manually confirmed ContactMapping
-  -> grounded ExtractionCandidate
-  -> StudentTrackLegacyJsonAdapter
-  -> Student Track preview/import/rollback
+WeCom source profile
+  -> normalized messages and stable IDs
+  -> deduplication and Shanghai-time segmentation
+  -> system/ad/no-body filtering
+  -> generic lightweight value signals
+  -> wcc.candidate-message-package.v1
+  -> downstream API consumer
 ```
 
-WCC never migrates or writes the Student Track database. GUI schema migrations
-apply only to `runtime/gui.sqlite3`. The future API delivery adapter remains
-disabled until the JSON workflow has passed live acceptance.
+For StudentTrack, the downstream side owns student matching, business
+extraction, evidence validation, teacher review and all teaching records. WCC
+never migrates or writes the StudentTrack database. The earlier directory,
+extraction and legacy JSON endpoints remain only as a temporary migration
+compatibility surface and are not part of the primary GUI workflow.
 
 All local checkouts share a per-user operating-system file lease while scanning
 or archiving. The lease descriptor is inherited by the background worker, so a
 legacy and development runtime cannot control WeCom at the same time.
+
+The full sidebar scan keeps one guarded native process alive for the complete
+visible-row traversal. It locates the window, table and scrollbar once, uses a
+two-row overlap between pages, validates window/table dimensions on every round,
+and restores the original scrollbar value before returning. Python still applies
+the raw coverage guard before any scan observation is committed.
+
+Incremental summaries are an optional add-on and never alter candidate message
+packages or their watermarks. They form a separate version chain in the GUI database. Each
+version stores the processed sequence range, chunk and cumulative fingerprints,
+exact evidence and the previous version ID. A cumulative-prefix mismatch or a
+summary-version change resets the plan to a rebuild. Daily and weekly reports are
+deterministic views of day-bounded delta versions, so report creation causes no
+additional model request.
 
 Conversation discovery uses a dedicated read-only sidebar index. Batch runs
 reuse that index and refresh it only when guarded selection reports that an
@@ -91,9 +107,9 @@ not trigger direction repair.
   region until screenshot retention expires.
 - No content leaves the machine unless OpenClaw is explicitly configured to
   use a remote model.
-- GUI cloud extraction is off by default and requires both an explicit setting
-  and an action-time data-boundary acknowledgement. Credentials live in macOS
-  Keychain; grounded quotes must exactly match cited messages.
+- The optional summary model is off by default and requires both an explicit
+  setting and an action-time data-boundary acknowledgement. Credentials live in
+  macOS Keychain. Core package generation is local and deterministic.
 - Outbound communication is forbidden: no messages, calls, reactions, contact
   changes, or new conversations. Navigation actions must never target the
   message composer or communication controls.

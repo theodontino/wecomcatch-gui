@@ -14,6 +14,12 @@ Return JSON only with keys summary, confidence, evidence. confidence is high, me
 evidence is an array of {messageId, quote}; every quote must be an exact substring of that
 message. Do not infer identity, intent, diagnosis, or facts absent from the messages."""
 
+SUMMARY_SYSTEM_PROMPT = """Maintain an evidence-backed cumulative summary of one WeCom
+conversation. Return JSON only with keys summary, deltaSummary, evidence. summary is the
+updated cumulative factual summary. deltaSummary covers only the supplied new messages.
+evidence is an array of {messageId, quote} from the new messages and every quote must be an
+exact substring. Do not infer identity, intent, diagnosis, or absent facts."""
+
 
 def validate_grounded_evidence(messages: list, evidence: list) -> list:
     indexed = {str(item["id"]): str(item.get("content") or "") for item in messages}
@@ -86,6 +92,71 @@ def run_openai_compatible_extraction(
         except (HTTPError, URLError, socket.timeout, KeyError, TypeError, json.JSONDecodeError, ValueError) as error:
             last_error = error
     raise RuntimeError("model extraction failed after one retry") from last_error
+
+
+def run_openai_compatible_summary(
+    settings: dict,
+    previous_summary: str,
+    messages: list,
+    acknowledge_external_data: bool,
+    keychain: ModelKeychain = None,
+) -> dict:
+    if not settings.get("cloudModelEnabled"):
+        raise RuntimeError("cloud model is disabled")
+    if not acknowledge_external_data:
+        raise RuntimeError("external data boundary acknowledgement is required")
+    base_url = str(settings.get("baseUrl") or "").rstrip("/")
+    model = str(settings.get("model") or "").strip()
+    _validate_base_url(base_url)
+    if not model:
+        raise RuntimeError("model name is not configured")
+    secret = (keychain or ModelKeychain()).load()
+    message_text = "\n".join(
+        f"[{item['id']}] {item.get('content') or ''}" for item in messages
+    )
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": (
+                "Previous cumulative summary:\n"
+                + (previous_summary or "(none)")
+                + "\n\nNew messages:\n" + message_text
+            )},
+        ],
+    }
+    last_error = None
+    for _attempt in range(2):
+        try:
+            request = Request(
+                base_url + "/chat/completions",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {secret}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urlopen(request, timeout=60) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            content = body["choices"][0]["message"]["content"]
+            result = json.loads(content)
+            summary = str(result.get("summary") or "").strip()
+            delta_summary = str(result.get("deltaSummary") or "").strip()
+            if not summary or not delta_summary:
+                raise ValueError("model returned an empty incremental summary")
+            evidence = validate_grounded_evidence(messages, result.get("evidence") or [])
+            return {
+                "summary": summary, "deltaSummary": delta_summary, "evidence": evidence,
+            }
+        except (
+            HTTPError, URLError, socket.timeout, KeyError, TypeError,
+            json.JSONDecodeError, ValueError,
+        ) as error:
+            last_error = error
+    raise RuntimeError("incremental summary failed after one retry") from last_error
 
 
 def _validate_base_url(base_url: str) -> None:

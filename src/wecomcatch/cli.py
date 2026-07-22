@@ -7,7 +7,7 @@ import sys
 from datetime import datetime
 
 from . import __version__
-from .accessibility import conversation_candidates_from_rows, inspect, inspect_conversations
+from .accessibility import conversation_candidates_from_rows, inspect, inspect_conversation_scan
 from .config import load_config
 from .control import WeComControlLease
 from .database import (
@@ -21,7 +21,6 @@ from .database import (
 from .exporting import export_completed
 from .filtering import annotate_candidates
 from .jobs import archive_job_status, start_archive_pending_job, unfinished_target_ids
-from .navigation import scroll_conversation_list
 from .openclaw import summarize_archive
 from .paths import (
     DATABASE_PATH,
@@ -176,80 +175,25 @@ def _run_full_sidebar_scan(config: dict) -> dict:
     initialize()
     scan_id = f"full-sidebar-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     window_state = normalize_wecom_window(config)
-    original_position = None
-    rows_by_index = {}
-    rounds = 0
-    stable_rounds = 0
-    max_rounds = 500
-    max_scroll_step = 0.06
-    source_total_row_count = 0
-    initial_window_size = None
-    initial_table_width = None
-    next_position = 1.0
     try:
-        while rounds < max_rounds:
-            _, payload = inspect_conversations(
-                config["application_names"],
-                scroll_value=next_position,
-                visible_only=True,
-            )
-            if original_position is None:
-                original_position = float(
-                    payload.get("previous_scroll_value", payload.get("scroll_value", 0.0))
-                )
-            window_size = payload.get("window_size") or {}
-            if window_size:
-                current_window_size = (
-                    float(window_size.get("width", 0.0)),
-                    float(window_size.get("height", 0.0)),
-                )
-                if initial_window_size is None:
-                    initial_window_size = current_window_size
-                elif any(
-                    abs(current - initial) > 2.0
-                    for current, initial in zip(current_window_size, initial_window_size)
-                ):
-                    raise RuntimeError("WeCom window size changed during full sidebar scan")
-            table_width = payload.get("conversation_table_width")
-            if table_width is not None:
-                table_width = float(table_width)
-                if initial_table_width is None:
-                    initial_table_width = table_width
-                elif abs(table_width - initial_table_width) > 2.0:
-                    raise RuntimeError("WeCom sidebar width changed during full sidebar scan")
-            source_total_row_count = max(
-                source_total_row_count,
-                int(payload.get("total_row_count") or 0),
-            )
-            new_rows = 0
-            visible_rows = payload.get("rows", [])
-            for row in visible_rows:
-                row_index = int(row["row_index"])
-                if row_index not in rows_by_index:
-                    new_rows += 1
-                rows_by_index[row_index] = row
-            current_position = float(payload.get("scroll_value", next_position))
-            if new_rows:
-                stable_rounds = 0
-            elif current_position <= 0.02:
-                stable_rounds += 1
-                if stable_rounds >= 3 and rounds > 3:
-                    break
-            else:
-                stable_rounds = 0
-            rounds += 1
-            if rounds >= max_rounds:
-                break
-            denominator = max(source_total_row_count - len(visible_rows), 1)
-            visible_scroll_fraction = len(visible_rows) / denominator
-            scroll_step = min(max_scroll_step, max(0.002, visible_scroll_fraction * 0.75))
-            next_position = max(0.0, current_position - scroll_step)
+        scan_settings = config.get("sidebar_scan", {})
+        _diagnostic_path, payload = inspect_conversation_scan(
+            config["application_names"],
+            settle_seconds=float(scan_settings.get("settle_seconds", 0.08)),
+            overlap_rows=int(scan_settings.get("overlap_rows", 2)),
+        )
     finally:
-        try:
-            if original_position is not None:
-                scroll_conversation_list(original_position, config["application_names"])
-        finally:
-            restore_wecom_window(window_state, config)
+        restore_wecom_window(window_state, config)
+
+    rows_by_index = {int(row["row_index"]): row for row in payload.get("rows", [])}
+    rounds = int(payload.get("rounds") or 0)
+    source_total_row_count = int(payload.get("total_row_count") or 0)
+    window_size = payload.get("window_size") or {}
+    initial_window_size = (
+        (float(window_size.get("width", 0.0)), float(window_size.get("height", 0.0)))
+        if window_size else None
+    )
+    initial_table_width = payload.get("conversation_table_width")
 
     if source_total_row_count:
         raw_coverage = len(rows_by_index) / source_total_row_count
@@ -288,6 +232,9 @@ def _run_full_sidebar_scan(config: dict) -> dict:
         "source_total_row_count": source_total_row_count,
         "window_size": initial_window_size,
         "conversation_table_width": initial_table_width,
+        "scan_engine": "single_process_visible_rows_v1",
+        "scan_settle_ms": payload.get("settle_ms"),
+        "scan_overlap_rows": payload.get("overlap_rows"),
         "window_normalization": window_state,
         "observed_count": len(observed_ids),
         "observed_ids": sorted(observed_ids),

@@ -7,6 +7,7 @@ from wecomcatch.navigation import (
     get_message_scroll,
     read_conversation_rows,
     read_visible_messages,
+    scan_conversation_rows,
     scroll_conversation_list,
     scroll_message_history,
     select_existing_conversation,
@@ -52,6 +53,31 @@ class NavigationGuardTest(unittest.TestCase):
         self.assertEqual(
             ["/tmp/axnavigate", "--list-visible-conversations",
              "--scroll-conversations", "0.5", "WeCom"],
+            run.call_args.args[0],
+        )
+
+    def test_full_scan_uses_one_guarded_native_process(self):
+        completed = CompletedProcess(
+            args=[], returncode=0,
+            stdout='{"ok": true, "rows": [], "rounds": 10}', stderr="",
+        )
+        with patch(
+            "wecomcatch.navigation.build_navigation_tool",
+            return_value=Path("/tmp/axnavigate"),
+        ), patch(
+            "wecomcatch.navigation.subprocess.run", return_value=completed
+        ) as run:
+            payload = scan_conversation_rows(
+                ["WeCom"], settle_seconds=0.08, overlap_rows=2
+            )
+
+        self.assertEqual(10, payload["rounds"])
+        self.assertEqual(1, run.call_count)
+        self.assertEqual(
+            [
+                "/tmp/axnavigate", "--scan-conversations", "--scan-settle-ms", "80",
+                "--scan-overlap-rows", "2", "WeCom",
+            ],
             run.call_args.args[0],
         )
 

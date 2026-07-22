@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 
 type Json = Record<string, any>;
-type Page = "overview" | "sync" | "conversations" | "mappings" | "extract" | "review" | "export" | "settings" | "about";
+type Page = "overview" | "sync" | "conversations" | "packages" | "summaries" | "reports" | "settings" | "about";
 
 const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
   { id: "overview", label: "概览", glyph: "◇" },
   { id: "sync", label: "同步与日志", glyph: "↻", group: "工作流" },
   { id: "conversations", label: "会话", glyph: "▱" },
-  { id: "mappings", label: "联系人映射", glyph: "⌁" },
-  { id: "extract", label: "模型提取", glyph: "✦" },
-  { id: "review", label: "批量复核", glyph: "✓" },
-  { id: "export", label: "Student Track 导出", glyph: "⇥" },
+  { id: "packages", label: "候选消息包", glyph: "⌁" },
+  { id: "summaries", label: "批量增量摘要", glyph: "≋", group: "附加工具" },
+  { id: "reports", label: "日报与周报", glyph: "▤" },
   { id: "settings", label: "设置与隐私", glyph: "⚙", group: "系统" },
   { id: "about", label: "关于与使用须知", glyph: "i" },
 ];
@@ -45,10 +44,9 @@ function App() {
   const content = !ready ? <Loading /> : page === "overview" ? <Overview onNavigate={setPage} />
     : page === "sync" ? <SyncPage notify={notify} />
     : page === "conversations" ? <Conversations />
-    : page === "mappings" ? <Mappings notify={notify} />
-    : page === "extract" ? <Extract notify={notify} />
-    : page === "review" ? <Review notify={notify} />
-    : page === "export" ? <ExportPage notify={notify} />
+    : page === "packages" ? <MessagePackages />
+    : page === "summaries" ? <Summaries notify={notify} />
+    : page === "reports" ? <Reports notify={notify} />
     : page === "settings" ? <Settings notify={notify} />
     : <About />;
 
@@ -85,25 +83,24 @@ function Overview({ onNavigate }: { onNavigate: (page: Page) => void }) {
   useEffect(() => { api("/api/v1/overview").then(setData); }, []);
   if (!data) return <Loading />;
   const conversations = data.archive?.conversations ?? {};
-  const candidate = data.candidates ?? {};
   const latestTask = data.tasks?.[0];
   return <>
-    <PageTitle eyebrow="本机工作台" title="今天的归档进度" description="从企微证据到经人工确认的 Student Track 候选记录。" action={<button className="primary" onClick={() => onNavigate("sync")}>开始同步 <span>→</span></button>} />
+    <PageTitle eyebrow="采集 · 整理 · 减负" title="今天的归档进度" description="把企业微信新增消息整理成完整、可追溯、可能值得处理的通用消息包。" action={<button className="primary" onClick={() => onNavigate("sync")}>开始同步 <span>→</span></button>} />
     <section className="metric-grid">
       <Metric label="已归档会话" value={conversations.complete ?? 0} detail={`${data.archive.messages ?? 0} 条消息证据`} accent="blue" />
-      <Metric label="待处理" value={(candidate.pending_mapping ?? 0) + (candidate.pending_review ?? 0)} detail={`${candidate.pending_mapping ?? 0} 项等待映射`} accent="amber" />
-      <Metric label="已确认候选" value={candidate.confirmed ?? 0} detail="可生成兼容 JSON" accent="green" />
+      <Metric label="消息证据" value={data.archive.messages ?? 0} detail="原文、发送者、时间与消息 ID" accent="amber" />
+      <Metric label="候选消息包 API" value="v1" detail="通用结构，不含学生业务判断" accent="green" compact />
       <Metric label="归档水位" value={conversations.pending ? `${conversations.pending} 待归档` : "已追平"} detail="以消息回执判断增量" accent="violet" compact />
     </section>
     <section className="split-grid">
       <div className="card workflow-card"><div className="card-head"><div><span className="eyebrow">推荐下一步</span><h2>渐进工作流</h2></div><Pill tone="green">安全边界已启用</Pill></div>
         <div className="flow-steps">
-          {[['01','同步消息','读取企微窗口并保存本机证据', conversations.pending ? 'current' : 'done'], ['02','确认映射','会话与学生必须人工绑定', candidate.pending_mapping ? 'current' : ''], ['03','复核候选','模型只提出候选，不自动确认', candidate.pending_review ? 'current' : ''], ['04','交付 JSON','由 Student Track 最终校验与写入', candidate.confirmed ? 'current' : '']].map(([n,t,b,s]) => <button key={n} className={`flow-step ${s}`} onClick={() => onNavigate(n === '01' ? 'sync' : n === '02' ? 'mappings' : n === '03' ? 'review' : 'export')}><span>{s === 'done' ? '✓' : n}</span><div><strong>{t}</strong><small>{b}</small></div><b>›</b></button>)}
+          {[['01','获取新增消息','读取企微并维护同步水位', conversations.pending ? 'current' : 'done'], ['02','整理与去重','保留原文、发送者、时间和稳定 ID', 'done'], ['03','通用切段与过滤','排除系统通知、广告和无正文消息', 'current'], ['04','交给下游 API','StudentTrack 完成学生匹配与业务处理', '']].map(([n,t,b,s]) => <button key={n} className={`flow-step ${s}`} onClick={() => onNavigate(n === '01' ? 'sync' : n === '02' ? 'conversations' : 'packages')}><span>{s === 'done' ? '✓' : n}</span><div><strong>{t}</strong><small>{b}</small></div><b>›</b></button>)}
         </div>
       </div>
       <div className="card"><div className="card-head"><div><span className="eyebrow">最近任务</span><h2>运行记录</h2></div></div>
         {latestTask ? <div className="task-summary"><div className="task-orb">↻</div><div><strong>{latestTask.command}</strong><p>{latestTask.phase} · {latestTask.progress}%</p></div><Pill tone={latestTask.status === 'failed' ? 'amber' : 'blue'}>{latestTask.status}</Pill></div> : <Empty title="还没有 GUI 任务" body="首次同步后，这里会显示阶段与检查点。" />}
-        <div className="safety-note"><span>⌁</span><div><strong>数据边界</strong><p>云端模型当前{data.cloudModelEnabled ? '已启用，请核对外部数据范围' : '关闭；不会发生模型网络调用'}。</p></div></div>
+        <div className="safety-note"><span>⌁</span><div><strong>职责边界</strong><p>WCC 不做学生匹配、业务提取、教师复核或 StudentTrack 写入；摘要功能仅是附加工具。</p></div></div>
       </div>
     </section>
   </>;
@@ -134,6 +131,17 @@ function Conversations() {
     </div></>;
 }
 
+function MessagePackages() {
+  const [data,setData]=useState<Json|null>(null); const [includeLowValue,setIncludeLowValue]=useState(false);
+  useEffect(()=>{api(`/api/v1/message-packages?limit=100&includeLowValue=${includeLowValue}`).then(setData)},[includeLowValue]);
+  if(!data)return<Loading/>;
+  return <><PageTitle eyebrow="WCC 核心交付" title="候选消息包" description="按会话和上海时区切段，应用通用过滤与轻量价值信号；保留完整原文和来源 ID，通过 /api/v1/message-packages 交给下游。" />
+    <div className="amber-banner slim"><span>→</span><div><strong>业务判断留在下游</strong><p>这里不匹配学生、不判断课次、不生成沟通记录。StudentTrack 负责学生匹配、业务提取、证据校验与教师复核。</p></div></div>
+    <div className="batch-bar"><label><input type="checkbox" checked={includeLowValue} onChange={e=>setIncludeLowValue(e.target.checked)}/>同时显示低价值片段</label><span>契约 {data.contractVersion} · 水位 {data.nextWatermark} · 返回 {data.packages.length} 包</span></div>
+    <div className="package-list">{data.packages.map((item:Json)=><article className="card package-card" key={item.id}><div className="card-head"><div><span className="eyebrow">{item.conversation.title}</span><h2>{item.messages.length} 条消息 · {item.timeRange.start?.slice(0,16).replace('T',' ')||'时间未知'}</h2></div><Pill tone={item.classification.worthProcessing?'green':'neutral'}>{Math.round(item.classification.score*100)} 分</Pill></div><div className="package-meta"><code>{item.id}</code><span>{item.classification.classifier}</span><span>{item.completeness.archiveStatus}</span></div><details><summary>查看原文与 {item.classification.reasons.length} 个通用信号</summary><div className="package-messages">{item.messages.map((message:Json)=><div key={message.id}><span>{message.sender||message.direction||'未知'} · {message.sentAt||message.timeContext||'时间未知'}</span><p>{message.content}</p><code>{message.id}</code></div>)}</div></details></article>)}{!data.packages.length&&<Empty title="当前没有候选消息包" body="同步后，符合通用价值规则的消息段会显示在这里。"/>}</div>
+  </>;
+}
+
 function Mappings({ notify }: { notify: (x: string) => void }) {
   const [directory, setDirectory] = useState<Json | null>(null); const [conversations, setConversations] = useState<Json[]>([]); const [mappings, setMappings] = useState<Json[]>([]); const [conversationId, setConversationId] = useState(""); const [studentId, setStudentId] = useState(""); const [classId, setClassId] = useState(""); const [semesterId, setSemesterId] = useState("");
   const refresh = () => Promise.all([api('/api/v1/conversations?limit=250'), api('/api/v1/mappings')]).then(([c,m]) => { setConversations(c); setMappings(m); });
@@ -146,6 +154,33 @@ function Mappings({ notify }: { notify: (x: string) => void }) {
     </div>
     <div className="card table-card"><div className="card-head"><div><span className="eyebrow">已确认关系</span><h2>{mappings.length} 个联系人映射</h2></div></div><div className="data-table-wrap"><table><thead><tr><th>会话</th><th>学生</th><th>学号</th><th>快照</th><th>状态</th><th>确认时间</th></tr></thead><tbody>{mappings.map((m) => <tr key={m.conversationId}><td><strong>{m.conversationTitle}</strong></td><td>{m.studentName}</td><td><code>{m.studentBusinessId}</code></td><td><code>{m.snapshotVersion.slice(0,10)}</code></td><td><Pill tone={m.status === 'valid' ? 'green' : 'amber'}>{m.status === 'valid' ? '有效' : '需重新确认'}</Pill></td><td>{new Date(m.confirmedAt).toLocaleString()}</td></tr>)}</tbody></table></div></div>
   </>;
+}
+
+function Summaries({ notify }: { notify: (x: string) => void }) {
+  const [targets,setTargets]=useState<Json[]>([]); const [settings,setSettings]=useState<Json>({}); const [selected,setSelected]=useState<string[]>([]); const [query,setQuery]=useState(''); const [scope,setScope]=useState('new'); const [fromDate,setFromDate]=useState(''); const [toDate,setToDate]=useState(''); const [force,setForce]=useState(false); const [ack,setAck]=useState(false); const [plan,setPlan]=useState<Json|null>(null); const [task,setTask]=useState<Json|null>(null);
+  const refresh=()=>Promise.all([api('/api/v1/summaries/targets?limit=500'),api('/api/v1/settings'),api('/api/v1/overview')]).then(([t,s,o])=>{setTargets(t);setSettings({...s.model,keychainConfigured:s.keychainConfigured});const running=(o.tasks||[]).find((x:Json)=>x.command==='summarize-batch'&&x.status==='running');if(running)setTask(running)});
+  useEffect(()=>{refresh();const source=new EventSource('/api/v1/events');source.addEventListener('task',(event)=>{const next=JSON.parse((event as MessageEvent).data);if(next.command==='summarize-batch'){setTask(next);if(next.status!=='running')refresh()}});return()=>source.close()},[]);
+  const filtered=targets.filter(item=>{const hay=`${item.conversationTitle} ${item.subtitle||''}`.toLowerCase();const day=(item.lastMessageAt||'').slice(0,10);return hay.includes(query.toLowerCase())&&(scope!=='new'||item.newMessageCount>0)&&(!fromDate||day>=fromDate)&&(!toDate||day<=toDate)});
+  const visibleTargets=filtered.slice(0,100);
+  const toggle=(id:string)=>setSelected(old=>old.includes(id)?old.filter(x=>x!==id):old.length>=50?(notify('每批最多 50 个会话'),old):[...old,id]);
+  const selectVisible=()=>setSelected(filtered.slice(0,50).map(x=>x.conversationId));
+  const preview=async()=>{if(!selected.length)return notify('请先选择会话');try{setPlan(await api('/api/v1/summaries/plan',{method:'POST',body:JSON.stringify({conversationIds:selected,force,startDate:fromDate})}))}catch(e:any){notify(e.message)}};
+  const start=async()=>{if(!selected.length)return notify('请先选择会话');if(!settings.cloudModelEnabled||!settings.keychainConfigured)return notify('请先在设置中启用模型并配置 Keychain 密钥');if(!ack)return notify('请确认本批消息正文的数据边界');try{const next=await api('/api/v1/summaries/batch',{method:'POST',body:JSON.stringify({conversationIds:selected,force,startDate:fromDate,acknowledgeExternalData:ack})});setTask(next);notify(`已启动 ${selected.length} 个会话的增量摘要`)}catch(e:any){notify(e.message)}};
+  const retryFailures=()=>{const ids=(task?.failures||[]).map((x:Json)=>x.conversationId).slice(0,50);setSelected(ids);setPlan(null);notify(`已重新选择 ${ids.length} 个失败会话`)};
+  const selectedMessages=targets.filter(x=>selected.includes(x.conversationId)).reduce((sum,x)=>sum+(x.newMessageCount||0),0);
+  return <><PageTitle eyebrow="附加工具 · 不进入交付契约" title="批量增量摘要" description="可选地按会话水位摘要新增消息；它不参与候选消息包筛选，也不承担 StudentTrack 业务提取。" action={<div className="button-row"><button className="secondary" onClick={preview}>影响预览</button><button className="warning" disabled={task?.status==='running'} onClick={start}>{task?.status==='running'?'摘要运行中…':'启动所选摘要'}</button></div>} />
+    <div className="amber-banner"><span>!</span><div><strong>批量模型调用</strong><p>正文只在你启动后发送到已配置服务。失败策略为继续处理其余会话；每批最多 50 个会话，可单独重试失败项。</p></div></div>
+    <div className="summary-layout"><section className="card summary-picker"><div className="summary-filters"><div className="search"><span>⌕</span><input placeholder="搜索会话" value={query} onChange={e=>setQuery(e.target.value)}/></div><select value={scope} onChange={e=>setScope(e.target.value)}><option value="new">仅有新增消息</option><option value="all">全部已归档会话</option></select><input type="date" value={fromDate} onChange={e=>{setFromDate(e.target.value);setPlan(null)}} title="首次摘要起始日期；同时过滤会话"/><input type="date" value={toDate} onChange={e=>setToDate(e.target.value)} title="会话筛选结束日期"/></div><div className="batch-bar"><label><input type="checkbox" checked={filtered.length>0&&selected.length===Math.min(filtered.length,50)} onChange={()=>selected.length?setSelected([]):selectVisible()}/> 已选 {selected.length} / 50</label><span>显示 {visibleTargets.length} / {filtered.length} 个结果 · {selectedMessages} 条待处理消息</span></div><div className="summary-targets">{visibleTargets.map(item=><label className={`summary-target ${selected.includes(item.conversationId)?'selected':''}`} key={item.conversationId}><input type="checkbox" checked={selected.includes(item.conversationId)} onChange={()=>toggle(item.conversationId)}/><div><strong>{item.conversationTitle||'未命名会话'}</strong><p>{item.summary?.summary||item.subtitle||'尚无摘要'}</p><small>{item.messageCount} 条归档消息 · 水位 {item.watermarkSequence} · {item.lastMessageAt||'时间未知'}</small></div><Pill tone={item.newMessageCount?'amber':'green'}>{item.newMessageCount?`${item.newMessageCount} 条新增`:'已追平'}</Pill></label>)}{!filtered.length&&<Empty title="没有符合条件的会话" body="调整增量或日期筛选条件。"/>}</div></section>
+      <aside className="card summary-impact"><div className="card-head"><div><span className="eyebrow">调用影响</span><h2>本批计划</h2></div><Pill tone={settings.cloudModelEnabled?'amber':'neutral'}>{settings.cloudModelEnabled?'模型已启用':'模型关闭'}</Pill></div>{plan?<><div className="contract-stats"><span><strong>{plan.conversationCount}</strong> 会话</span><span><strong>{plan.items.reduce((n:number,x:Json)=>n+x.pendingMessageCount,0)}</strong> 消息</span><span><strong>{plan.estimatedModelCalls}</strong> 预计调用</span></div><div className="plan-items">{plan.items.map((x:Json)=><div key={x.conversationId}><span>{x.conversationTitle}</span><strong>{x.pendingMessageCount} 条 · {x.estimatedModelCalls} 次{x.invalidationReason?' · 重建':''}</strong></div>)}</div></>:<Empty title="尚未预览" body="先选择会话，再检查消息数量、重建状态和预计模型调用量。"/>}<label className="check-row"><input type="checkbox" checked={force} onChange={e=>{setForce(e.target.checked);setPlan(null)}}/><div><strong>强制从头重建</strong><p>忽略当前水位并创建新摘要版本；高影响操作。</p></div></label><label className="check-row"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/><div><strong>确认外部数据边界</strong><p>本批所选消息正文可能发送到已配置的模型服务。</p></div></label>{task&&<div className="summary-task"><div><strong>{task.phase}</strong><span>{task.progress}%</span></div><div className="progress"><i style={{width:`${task.progress}%`}}/></div><p>完成 {task.completedCount||0} · 失败 {task.failedCount||0} · 其余继续</p>{task.failures?.length>0&&<button className="warning full" onClick={retryFailures}>重新选择失败项</button>}</div>}</aside></div>
+  </>;
+}
+
+function Reports({notify}:{notify:(x:string)=>void}) {
+  const today=new Date().toLocaleDateString('sv-SE'); const [periodType,setPeriodType]=useState('daily'); const [anchorDate,setAnchorDate]=useState(today); const [items,setItems]=useState<Json[]>([]); const [selected,setSelected]=useState<Json|null>(null);
+  const refresh=()=>api('/api/v1/reports').then((data)=>{setItems(data);setSelected((old:Json|null)=>old?data.find((x:Json)=>x.id===old.id)||data[0]||null:data[0]||null)});useEffect(()=>{refresh()},[]);
+  const generate=async()=>{try{const report=await api('/api/v1/reports',{method:'POST',body:JSON.stringify({periodType,anchorDate})});setSelected(report);await refresh();notify(`${periodType==='daily'?'日报':'周报'}已生成，未发生额外模型调用`)}catch(e:any){notify(e.message)}};
+  const exportReport=async()=>{if(!selected)return;try{const result=await api(`/api/v1/reports/${encodeURIComponent(selected.id)}/export`,{method:'POST',body:'{}'});notify(`已导出：${result.markdownPath}`)}catch(e:any){notify(e.message)}};
+  return <><PageTitle eyebrow="附加工具 · 确定性聚合" title="日报与周报" description="从可选增量摘要聚合，不额外调用模型，也不进入候选消息包或 StudentTrack 业务链。" action={<button className="primary" onClick={generate}>生成报表</button>}/><div className="report-controls card"><label>周期<select value={periodType} onChange={e=>setPeriodType(e.target.value)}><option value="daily">日报</option><option value="weekly">周报（周一开始）</option></select></label><label>锚点日期<input type="date" value={anchorDate} onChange={e=>setAnchorDate(e.target.value)}/></label><div><strong>数据口径</strong><p>只纳入消息时间落在周期内的增量摘要版本。</p></div></div><div className="report-layout"><section className="card report-list"><div className="card-head"><div><span className="eyebrow">历史报表</span><h2>{items.length} 份</h2></div></div>{items.map(item=><button className={selected?.id===item.id?'selected':''} key={item.id} onClick={()=>setSelected(item)}><div><strong>{item.title}</strong><small>{item.summaryIds.length} 个摘要版本 · {new Date(item.createdAt).toLocaleString()}</small></div><Pill tone="blue">{item.periodType==='daily'?'日报':'周报'}</Pill></button>)}{!items.length&&<Empty title="还没有报表" body="先完成至少一轮增量摘要，再生成日报或周报。"/>}</section><section className="card report-preview"><div className="card-head"><div><span className="eyebrow">Markdown 预览</span><h2>{selected?.title||'选择报表'}</h2></div><button className="secondary" disabled={!selected} onClick={exportReport}>导出 Markdown + JSON</button></div>{selected?<pre>{selected.contentMarkdown}</pre>:<Empty title="没有可预览内容" body="左侧选择或生成一份报表。"/>}</section></div></>;
 }
 
 function Extract({ notify }: { notify: (x: string) => void }) {
@@ -181,19 +216,19 @@ function ExportPage({notify}:{notify:(x:string)=>void}) {
 
 function Settings({notify}:{notify:(x:string)=>void}) {
   const [data,setData]=useState<Json|null>(null); const [apiKey,setApiKey]=useState(''); const [deleteConfirmation,setDeleteConfirmation]=useState(''); useEffect(()=>{api('/api/v1/settings').then(setData)},[]); if(!data)return<Loading/>; const model=data.model; const privacy=data.privacy;
-  const change=(group:string,key:string,value:any)=>setData({...data,[group]:{...data[group],[key]:value}}); const save=async()=>{try{const result=await api('/api/v1/settings',{method:'POST',body:JSON.stringify({...model,...privacy})});if(apiKey){await api('/api/v1/settings/model-key',{method:'POST',body:JSON.stringify({apiKey})});setApiKey('');setData({...data,keychainConfigured:true})}notify(result.purged?`设置已保存，并清理 ${result.purged} 条过期终态候选`:'设置已保存在 WCC 本机数据库')}catch(e:any){notify(e.message)}};
+  const change=(group:string,key:string,value:any)=>setData({...data,[group]:{...data[group],[key]:value}}); const save=async()=>{try{await api('/api/v1/settings',{method:'POST',body:JSON.stringify({...model,...privacy})});if(apiKey){await api('/api/v1/settings/model-key',{method:'POST',body:JSON.stringify({apiKey})});setApiKey('');setData({...data,keychainConfigured:true})}notify('设置已保存在 WCC 本机数据库')}catch(e:any){notify(e.message)}};
   const exportPrivate=async()=>{try{const result=await api('/api/v1/privacy/export',{method:'POST',body:'{}'});notify(`WCC 数据已导出：${result.path}`)}catch(e:any){notify(e.message)}};
-  const deletePrivate=async()=>{try{const result=await api('/api/v1/privacy/data',{method:'DELETE',body:JSON.stringify({confirmation:deleteConfirmation})});setDeleteConfirmation('');notify(`已删除 ${result.deleted.candidates} 条候选；归档和 Student Track 未变更`)}catch(e:any){notify(e.message)}};
+  const deletePrivate=async()=>{try{const result=await api('/api/v1/privacy/data',{method:'DELETE',body:JSON.stringify({confirmation:deleteConfirmation})});setDeleteConfirmation('');notify(`已删除 ${result.deleted.candidates} 条候选、${result.deleted.summaries} 个摘要版本和 ${result.deleted.reports} 份报表；归档和 Student Track 未变更`)}catch(e:any){notify(e.message)}};
   return <><PageTitle eyebrow="本机配置" title="设置与隐私" description="WCC 独立管理路径、保留策略与模型边界；密钥不进入配置导出。" action={<button className="primary" onClick={save}>保存设置</button>} />
-    <div className="settings-grid"><section className="card settings-card"><div className="card-head"><div><span className="eyebrow">模型</span><h2>OpenAI-compatible</h2></div><label className="switch"><input type="checkbox" checked={model.cloudModelEnabled} onChange={e=>change('model','cloudModelEnabled',e.target.checked)}/><i/></label></div>{model.cloudModelEnabled&&<div className="amber-banner slim"><span>!</span><div><strong>数据可能离开本机</strong><p>所选消息正文和证据可能发送到配置的模型服务。请先确认组织授权和数据处理边界。</p></div></div>}<label>服务地址<input value={model.baseUrl} onChange={e=>change('model','baseUrl',e.target.value)} placeholder="https://example.com/v1" /></label><label>模型名称<input value={model.model} onChange={e=>change('model','model',e.target.value)} placeholder="保持空白则不启用" /></label><label>API 密钥<input type="password" autoComplete="new-password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={data.keychainConfigured?'已存入 Keychain；留空保持不变':'仅写入 macOS Keychain'} /></label><div className="keychain-row"><div><strong>macOS Keychain</strong><p>密钥不会写入 WCC 数据库、日志或配置导出</p></div><Pill tone={data.keychainConfigured?'green':'neutral'}>{data.keychainConfigured?'已配置':'未配置'}</Pill></div></section>
-      <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">隐私</span><h2>保留与提示</h2></div><button className="secondary" onClick={exportPrivate}>导出 WCC 数据</button></div><label>候选与证据保留天数<input type="number" min="1" max="3650" value={privacy.retentionDays} onChange={e=>change('privacy','retentionDays',Number(e.target.value))}/><small>保存时仅清理超期的“已导出/已忽略”候选，不删除待复核内容。</small></label><label className="check-row"><input type="checkbox" checked={privacy.noticeRead} onChange={e=>change('privacy','noticeRead',e.target.checked)}/><div><strong>我已阅读使用须知</strong><p>这是风险提示记录，不代表获得平台授权或数据处理同意。</p></div></label><div className="path-box"><span>归档数据库</span><code>{data.paths.archiveDatabase}</code><span>Student Track 只读源</span><code>{data.paths.studentTrackDatabase}</code></div><div className="delete-zone"><div><strong>删除 WCC 复核数据</strong><p>输入 DELETE 后删除候选、映射与目录快照；保留消息归档和 Student Track。</p></div><input value={deleteConfirmation} onChange={e=>setDeleteConfirmation(e.target.value)} placeholder="DELETE"/><button className="warning" disabled={deleteConfirmation!=='DELETE'} onClick={deletePrivate}>删除复核数据</button></div></section>
+    <div className="settings-grid"><section className="card settings-card"><div className="card-head"><div><span className="eyebrow">附加工具模型</span><h2>OpenAI-compatible</h2></div><label className="switch"><input type="checkbox" checked={model.cloudModelEnabled} onChange={e=>change('model','cloudModelEnabled',e.target.checked)}/><i/></label></div>{model.cloudModelEnabled&&<div className="amber-banner slim"><span>!</span><div><strong>数据可能离开本机</strong><p>摘要所选消息正文可能发送到配置的模型服务；核心候选消息包生成不依赖该模型。</p></div></div>}<label>服务地址<input value={model.baseUrl} onChange={e=>change('model','baseUrl',e.target.value)} placeholder="https://example.com/v1" /></label><label>模型名称<input value={model.model} onChange={e=>change('model','model',e.target.value)} placeholder="保持空白则不启用" /></label><label>API 密钥<input type="password" autoComplete="new-password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={data.keychainConfigured?'已存入 Keychain；留空保持不变':'仅写入 macOS Keychain'} /></label><div className="keychain-row"><div><strong>macOS Keychain</strong><p>密钥不会写入 WCC 数据库、日志或配置导出</p></div><Pill tone={data.keychainConfigured?'green':'neutral'}>{data.keychainConfigured?'已配置':'未配置'}</Pill></div></section>
+      <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">隐私</span><h2>保留与提示</h2></div><button className="secondary" onClick={exportPrivate}>导出 WCC 数据</button></div><label>附加摘要数据保留天数<input type="number" min="1" max="3650" value={privacy.retentionDays} onChange={e=>change('privacy','retentionDays',Number(e.target.value))}/><small>保存时清理旧摘要版本和报表；每个会话的最新摘要水位会保留。</small></label><label className="check-row"><input type="checkbox" checked={privacy.noticeRead} onChange={e=>change('privacy','noticeRead',e.target.checked)}/><div><strong>我已阅读使用须知</strong><p>这是风险提示记录，不代表获得平台授权或数据处理同意。</p></div></label><div className="path-box"><span>归档数据库</span><code>{data.paths.archiveDatabase}</code></div><div className="delete-zone"><div><strong>删除附加工具数据</strong><p>输入 DELETE 后清理摘要、报表及过渡期兼容数据；保留原始消息归档和设置。</p></div><input value={deleteConfirmation} onChange={e=>setDeleteConfirmation(e.target.value)} placeholder="DELETE"/><button className="warning" disabled={deleteConfirmation!=='DELETE'} onClick={deletePrivate}>删除附加数据</button></div></section>
     </div>
   </>;
 }
 
-function About() { return <><PageTitle eyebrow="独立第三方工具" title="关于 WeComCatch" description="一个私有、本机运行的企微证据归档与人工复核工具。" />
+function About() { return <><PageTitle eyebrow="独立第三方工具" title="关于 WeComCatch" description="一个私有、本机运行的企业微信消息采集、整理与通用交付工具。" />
   <div className="about-hero card"><BrandMark/><div><h2>WeComCatch</h2><p>非腾讯或企业微信官方产品，不使用官方 Logo，也不暗示任何授权关系。</p></div><Pill tone="blue">Private · Local-first</Pill></div>
-  <div className="about-grid"><section className="card"><h2>使用边界</h2><ul><li>不提供自动发送消息或任何对外通讯能力。</li><li>企微窗口控制一次只允许一个 WCC 实例。</li><li>模型只生成候选，不确认学生身份，不写 Student Track。</li><li>Student Track SQLite 仅按最小目录字段只读访问。</li></ul></section><section className="card"><h2>公开发布前</h2><ul><li>完成源码、依赖和许可证审查。</li><li>完成商标、平台协议和隐私评估。</li><li>删除真实运行数据、诊断与本机配置。</li><li>当前不声明新的开源许可证。</li></ul></section></div>
+  <div className="about-grid"><section className="card"><h2>使用边界</h2><ul><li>不提供自动发送消息或任何对外通讯能力。</li><li>企微窗口控制一次只允许一个 WCC 实例。</li><li>核心交付只包含通用候选消息包，不做学生和教学业务判断。</li><li>摘要、日报和周报是可选附加工具，不进入消息包契约。</li></ul></section><section className="card"><h2>下游职责</h2><ul><li>StudentTrack 负责学生匹配和业务提取。</li><li>StudentTrack 负责证据校验与教师复核。</li><li>StudentTrack 负责沟通记录、画像、VPS 证据与 AI 反馈。</li><li>WCC 不写入 StudentTrack 数据库。</li></ul></section></div>
   <div className="amber-banner"><span>!</span><div><strong>第三方工具须知</strong><p>使用者应自行确认平台协议、组织授权和个人信息处理依据。“已阅读”仅记录提示状态。</p></div></div>
   </>; }
 

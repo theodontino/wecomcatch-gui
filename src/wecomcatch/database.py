@@ -1,10 +1,16 @@
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 
 from .paths import DATABASE_PATH, ensure_layout
+
+
+_INITIALIZATION_LOCK = threading.RLock()
+_INITIALIZED_DATABASES = set()
+_VIEW_SCHEMA_VERSION = "2026-07-22.1"
 
 
 SCHEMA = """
@@ -86,6 +92,11 @@ CREATE TABLE IF NOT EXISTS conversation_archive_log (
 );
 CREATE INDEX IF NOT EXISTS idx_archive_log_registry ON conversation_archive_log(registry_id);
 
+CREATE TABLE IF NOT EXISTS schema_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE VIEW IF NOT EXISTS conversation_archive_state AS
 SELECT
     a.registry_id,
@@ -149,53 +160,74 @@ def connect():
 
 
 def initialize() -> None:
-    with connect() as connection:
-        connection.executescript(SCHEMA)
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
-        if "sequence_order" not in columns:
-            connection.execute("ALTER TABLE messages ADD COLUMN sequence_order REAL")
-        if "source_row" not in columns:
-            connection.execute("ALTER TABLE messages ADD COLUMN source_row INTEGER")
-        if "time_context" not in columns:
-            connection.execute("ALTER TABLE messages ADD COLUMN time_context TEXT")
-        observation_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(conversation_observations)")
-        }
-        if "observed_message_at" not in observation_columns:
-            connection.execute(
-                "ALTER TABLE conversation_observations ADD COLUMN observed_message_at TEXT"
-            )
-        if "observed_time_precision" not in observation_columns:
-            connection.execute(
-                "ALTER TABLE conversation_observations ADD COLUMN observed_time_precision TEXT"
-            )
-        archive_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(conversation_archive_log)")
-        }
-        if "last_observed_message_at" not in archive_columns:
-            connection.execute(
-                "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_message_at TEXT"
-            )
-        if "last_observed_time_precision" not in archive_columns:
-            connection.execute(
-                "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_time_precision TEXT"
-            )
-        if "last_observed_subtitle" not in archive_columns:
-            connection.execute(
-                "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_subtitle TEXT"
-            )
-        _recreate_views(connection)
-        _backfill_archive_observation_baselines(connection)
-    migrate_schema()
+    database_key = str(DATABASE_PATH.resolve())
+    with _INITIALIZATION_LOCK:
+        if database_key in _INITIALIZED_DATABASES and DATABASE_PATH.exists():
+            # Legacy rows can still be added by repair/import code after process
+            # startup, so retain the idempotent data backfill without rerunning DDL.
+            with connect() as connection:
+                _backfill_archive_observation_baselines(connection)
+            return
+        with connect() as connection:
+            connection.executescript(SCHEMA)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
+            if "sequence_order" not in columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN sequence_order REAL")
+            if "source_row" not in columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN source_row INTEGER")
+            if "time_context" not in columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN time_context TEXT")
+            observation_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(conversation_observations)")
+            }
+            if "observed_message_at" not in observation_columns:
+                connection.execute(
+                    "ALTER TABLE conversation_observations ADD COLUMN observed_message_at TEXT"
+                )
+            if "observed_time_precision" not in observation_columns:
+                connection.execute(
+                    "ALTER TABLE conversation_observations ADD COLUMN observed_time_precision TEXT"
+                )
+            archive_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(conversation_archive_log)")
+            }
+            if "last_observed_message_at" not in archive_columns:
+                connection.execute(
+                    "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_message_at TEXT"
+                )
+            if "last_observed_time_precision" not in archive_columns:
+                connection.execute(
+                    "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_time_precision TEXT"
+                )
+            if "last_observed_subtitle" not in archive_columns:
+                connection.execute(
+                    "ALTER TABLE conversation_archive_log ADD COLUMN last_observed_subtitle TEXT"
+                )
+
+            # View replacement must be atomic. Otherwise a concurrent GUI request can
+            # observe the gap between DROP VIEW and CREATE VIEW.
+            connection.commit()
+            connection.execute("BEGIN IMMEDIATE")
+            view_version = connection.execute(
+                "SELECT value FROM schema_metadata WHERE key='view_schema_version'"
+            ).fetchone()
+            if view_version is None or view_version["value"] != _VIEW_SCHEMA_VERSION:
+                _recreate_views(connection)
+                connection.execute(
+                    """INSERT INTO schema_metadata (key, value) VALUES ('view_schema_version', ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (_VIEW_SCHEMA_VERSION,),
+                )
+            _backfill_archive_observation_baselines(connection)
+        migrate_schema()
+        _INITIALIZED_DATABASES.add(database_key)
 
 
 def _recreate_views(connection) -> None:
-    connection.executescript(
-        """
-        DROP VIEW IF EXISTS conversation_current_state;
-        DROP VIEW IF EXISTS conversation_archive_state;
-
-        CREATE VIEW conversation_archive_state AS
+    connection.execute("DROP VIEW IF EXISTS conversation_current_state")
+    connection.execute("DROP VIEW IF EXISTS conversation_archive_state")
+    connection.execute(
+        """CREATE VIEW conversation_archive_state AS
         SELECT
             a.registry_id,
             a.archive_status,
@@ -211,9 +243,10 @@ def _recreate_views(connection) -> None:
         WHERE a.id IN (
             SELECT MAX(a2.id) FROM conversation_archive_log a2
             GROUP BY a2.registry_id
-        );
-
-        CREATE VIEW conversation_current_state AS
+        )"""
+    )
+    connection.execute(
+        """CREATE VIEW conversation_current_state AS
         SELECT
             r.registry_id AS id,
             r.identity_hint,
@@ -241,8 +274,7 @@ def _recreate_views(connection) -> None:
             WHERE o2.registry_id = r.registry_id
             ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1
         )
-        LEFT JOIN conversation_archive_state s ON r.registry_id = s.registry_id;
-        """
+        LEFT JOIN conversation_archive_state s ON r.registry_id = s.registry_id"""
     )
 
 

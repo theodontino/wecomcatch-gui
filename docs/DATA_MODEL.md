@@ -59,22 +59,36 @@ messages inside one minute or a day-only label. Natural label aging such as
 `下午 2:00` becoming `昨天` does not count as a change when both resolve to the
 same calendar date.
 
-## GUI integration model
+## Candidate message package contract
 
-The independent GUI database contains no Student Track business records beyond
-the minimum selected directory snapshot:
+`wcc.candidate-message-package.v1` is generated from the archive without writing
+delivery state. Each package contains a source profile ID and archive-local
+watermark, conversation ID/title, Shanghai-time range, archive completeness,
+generic classification, stable fingerprint and the normalized source messages.
+It deliberately contains no student ID, lesson/session, communication record or
+other downstream business field.
 
-- `directory_snapshots`: versioned students, classes, semesters and class
-  sessions for one selected scope.
-- `contact_mappings`: one manually confirmed conversation-to-student relation,
-  including the confirmed title and snapshot version. A title change or a
-  student missing from the latest scope invalidates it.
-- `extraction_candidates`: candidate status, target student and session,
-  source message IDs, exact evidence quotes, model metadata and extraction
-  version.
+Messages are split when the Shanghai calendar day changes, the gap exceeds four
+hours, or a segment reaches 80 messages. Empty messages, system notices,
+non-text placeholders without a body and conservatively matched advertisements
+are omitted from packages but remain in the source archive.
+
+## Optional GUI data
+
+The independent GUI database stores settings and optional summary artifacts:
+
 - `settings`: non-secret model and privacy settings. API keys are never stored
   here.
+- `conversation_summary_versions`: immutable cumulative and delta summaries,
+  processed sequence range, source message IDs, evidence, chunk/cumulative
+  fingerprints, model metadata and previous version.
+- `summary_reports`: deterministic daily/weekly Markdown with Shanghai-time
+  boundaries, source summary IDs and a source fingerprint.
 
-Candidate statuses are `pending_mapping`, `pending_review`, `confirmed`,
-`exported`, and `ignored`. Confirmation requires a student, session, summary and
-grounded evidence. Batch status changes and JSON export are capped at 50 items.
+Legacy `directory_snapshots`, `contact_mappings` and `extraction_candidates`
+tables remain temporarily for migration compatibility, not as the current WCC
+product boundary. New downstream integrations must consume message packages.
+
+Summary selection is capped at 50 conversations. Initial and rebuild plans
+can use a user-selected start date; subsequent plans always continue after the
+stored watermark. Summary chunks do not cross an `Asia/Shanghai` calendar day.

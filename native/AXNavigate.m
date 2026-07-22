@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
+#include <math.h>
 
 static id AXAttribute(AXUIElementRef element, CFStringRef name) {
     CFTypeRef value = NULL;
@@ -307,6 +308,7 @@ int main(int argc, const char *argv[]) {
         NSInteger requestedRow = NSNotFound;
         BOOL listConversations = NO;
         BOOL listVisibleConversations = NO;
+        BOOL scanConversations = NO;
         BOOL scrollConversations = NO;
         BOOL getConversationScroll = NO;
         BOOL getWindowSize = NO;
@@ -314,6 +316,8 @@ int main(int argc, const char *argv[]) {
         double requestedConversationScroll = -1;
         double requestedWindowWidth = 0;
         double requestedWindowHeight = 0;
+        double scanSettleSeconds = 0.08;
+        NSInteger scanOverlapRows = 2;
         NSString *expectedTitle = nil;
         NSString *expectedSubtitle = nil;
         NSMutableArray<NSString *> *names = [NSMutableArray array];
@@ -325,6 +329,12 @@ int main(int argc, const char *argv[]) {
                 listConversations = YES;
             } else if ([argument isEqualToString:@"--list-visible-conversations"]) {
                 listVisibleConversations = YES;
+            } else if ([argument isEqualToString:@"--scan-conversations"]) {
+                scanConversations = YES;
+            } else if ([argument isEqualToString:@"--scan-settle-ms"] && index + 1 < argc) {
+                scanSettleSeconds = [[NSString stringWithUTF8String:argv[++index]] doubleValue] / 1000.0;
+            } else if ([argument isEqualToString:@"--scan-overlap-rows"] && index + 1 < argc) {
+                scanOverlapRows = [[NSString stringWithUTF8String:argv[++index]] integerValue];
             } else if ([argument isEqualToString:@"--scroll-conversations"] && index + 1 < argc) {
                 scrollConversations = YES;
                 requestedConversationScroll = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
@@ -344,7 +354,7 @@ int main(int argc, const char *argv[]) {
                 [names addObject:argument];
             }
         }
-        if (!listConversations && !listVisibleConversations
+        if (!listConversations && !listVisibleConversations && !scanConversations
             && !scrollConversations && !getConversationScroll
             && !getWindowSize && !setWindowSize
             && (requestedRow == NSNotFound || requestedRow < 0)) {
@@ -355,6 +365,12 @@ int main(int argc, const char *argv[]) {
         }
         if (setWindowSize && (requestedWindowWidth < 700 || requestedWindowHeight < 500)) {
             return Emit(@{ @"ok": @NO, @"error": @"Window size is below the safe minimum" }, 2);
+        }
+        if (scanConversations && (
+            scanSettleSeconds < 0.05 || scanSettleSeconds > 0.5
+            || scanOverlapRows < 1 || scanOverlapRows > 10
+        )) {
+            return Emit(@{ @"ok": @NO, @"error": @"Conversation scan tuning is outside safe bounds" }, 2);
         }
         if (!AXIsProcessTrusted()) {
             return Emit(@{ @"ok": @NO, @"error": @"Accessibility permission is not granted" }, 2);
@@ -458,13 +474,130 @@ int main(int argc, const char *argv[]) {
         for (id tableObject in tables) {
             AXUIElementRef table = (__bridge AXUIElementRef)tableObject;
             CGSize size = AXSize(table);
-            NSArray *rows = listVisibleConversations
+            NSArray *rows = (listVisibleConversations || scanConversations)
                 ? StrictVisibleConversationRows(table)
                 : ConversationRows(table);
             if (size.width >= 180 && size.width <= 400 && rows.count > conversationRows.count) {
                 conversationTable = table;
                 conversationRows = rows;
             }
+        }
+        if (scanConversations) {
+            if (!conversationTable) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @NO,
+                    @"error": @"Visible conversation table not found; keep the WeCom window open"
+                }, 2);
+            }
+            AXUIElementRef scrollBar = FindConversationScrollBar(root, 0);
+            if (!scrollBar) scrollBar = LeftmostVerticalScrollBar(root);
+            if (!scrollBar) {
+                CFRelease(appElement);
+                return Emit(@{ @"ok": @NO, @"error": @"Guarded conversation scrollbar not found" }, 2);
+            }
+            id previous = AXAttribute(scrollBar, kAXValueAttribute) ?: @0;
+            CGSize initialWindowSize = AXSize(mainWindow ?: appElement);
+            CGFloat initialTableWidth = AXSize(conversationTable).width;
+            id allRows = AXAttribute(conversationTable, kAXRowsAttribute);
+            if (![allRows isKindOfClass:[NSArray class]]) {
+                allRows = AXAttribute(conversationTable, kAXChildrenAttribute);
+            }
+            NSUInteger totalRowCount = [allRows isKindOfClass:[NSArray class]]
+                ? [allRows count]
+                : [StrictVisibleConversationRows(conversationTable) count];
+            NSMutableDictionary<NSString *, NSDictionary *> *rowsByIndex = [NSMutableDictionary dictionary];
+            NSInteger rounds = 0;
+            NSInteger stableRounds = 0;
+            double nextPosition = 1.0;
+            NSString *scanError = nil;
+            while (rounds < 500) {
+                AXError scrollResult = AXUIElementSetAttributeValue(
+                    scrollBar, kAXValueAttribute, (__bridge CFTypeRef)@(nextPosition)
+                );
+                if (scrollResult != kAXErrorSuccess) {
+                    scanError = @"Setting conversation scrollbar failed during scan";
+                    break;
+                }
+                [NSThread sleepForTimeInterval:scanSettleSeconds];
+                CGSize currentWindowSize = AXSize(mainWindow ?: appElement);
+                CGFloat currentTableWidth = AXSize(conversationTable).width;
+                if (fabs(currentWindowSize.width - initialWindowSize.width) > 2.0
+                    || fabs(currentWindowSize.height - initialWindowSize.height) > 2.0) {
+                    scanError = @"WeCom window size changed during full sidebar scan";
+                    break;
+                }
+                if (fabs(currentTableWidth - initialTableWidth) > 2.0) {
+                    scanError = @"WeCom sidebar width changed during full sidebar scan";
+                    break;
+                }
+                NSArray *visibleRows = StrictVisibleConversationRows(conversationTable);
+                if (visibleRows.count == 0) {
+                    scanError = @"Visible conversation rows disappeared during full sidebar scan";
+                    break;
+                }
+                NSInteger newRows = 0;
+                for (NSInteger index = 0; index < (NSInteger)visibleRows.count; index++) {
+                    AXUIElementRef row = (__bridge AXUIElementRef)visibleRows[index];
+                    CGSize size = AXSize(row);
+                    BOOL validRow = [AXRole(row) isEqualToString:(__bridge NSString *)kAXRowRole]
+                        && size.width >= 180 && size.width <= 400
+                        && size.height >= 50 && size.height <= 90;
+                    if (!validRow) continue;
+                    NSInteger rowIndex = ConversationRowIndex(conversationTable, row, index);
+                    NSString *key = [NSString stringWithFormat:@"%ld", (long)rowIndex];
+                    if (!rowsByIndex[key]) newRows += 1;
+                    rowsByIndex[key] = ConversationRowSummary(row, rowIndex);
+                }
+                double currentPosition = [AXAttribute(scrollBar, kAXValueAttribute) doubleValue];
+                if (newRows > 0) {
+                    stableRounds = 0;
+                } else if (currentPosition <= 0.02) {
+                    stableRounds += 1;
+                } else {
+                    stableRounds = 0;
+                }
+                rounds += 1;
+                if (stableRounds >= 3 && rounds > 3) break;
+                NSInteger advancingRows = MAX((NSInteger)visibleRows.count - scanOverlapRows, 1);
+                double denominator = MAX((NSInteger)totalRowCount - (NSInteger)visibleRows.count, 1);
+                double scrollStep = MIN(0.06, MAX(0.002, advancingRows / denominator));
+                nextPosition = MAX(0.0, currentPosition - scrollStep);
+            }
+            AXUIElementSetAttributeValue(
+                scrollBar, kAXValueAttribute, (__bridge CFTypeRef)previous
+            );
+            if (scanError) {
+                CFRelease(appElement);
+                return Emit(@{ @"ok": @NO, @"error": scanError }, 2);
+            }
+            NSArray *sortedKeys = [[rowsByIndex allKeys] sortedArrayUsingComparator:^NSComparisonResult(
+                NSString *left, NSString *right
+            ) {
+                NSInteger leftValue = [left integerValue];
+                NSInteger rightValue = [right integerValue];
+                if (leftValue < rightValue) return NSOrderedAscending;
+                if (leftValue > rightValue) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            NSMutableArray *summaries = [NSMutableArray arrayWithCapacity:sortedKeys.count];
+            for (NSString *key in sortedKeys) [summaries addObject:rowsByIndex[key]];
+            CFRelease(appElement);
+            return Emit(@{
+                @"ok": @YES,
+                @"action": @"scan_visible_conversations",
+                @"rows": summaries,
+                @"rounds": @(rounds),
+                @"total_row_count": @(totalRowCount),
+                @"previous_scroll_value": previous,
+                @"window_size": @{
+                    @"width": @(initialWindowSize.width), @"height": @(initialWindowSize.height)
+                },
+                @"conversation_table_width": @(initialTableWidth),
+                @"settle_ms": @(scanSettleSeconds * 1000.0),
+                @"overlap_rows": @(scanOverlapRows),
+                @"communication_action": @NO
+            }, 0);
         }
         if (listConversations || listVisibleConversations) {
             if (!conversationTable) {
