@@ -5,7 +5,7 @@ flowchart TD
     Start["sync-start"] --> Running{"已有同步任务运行?"}
     Running -->|是| Existing["返回现有任务状态，不重复启动"]
     Running -->|否| FullScan["从底部到顶部扫描可见会话行"]
-    FullScan --> Guard{"窗口尺寸稳定且覆盖率 ≥ 95%?"}
+    FullScan --> Guard{"窗口尺寸稳定且覆盖率 ≥ 50%?"}
     Guard -->|否| Abort["安全中止，不写入本轮扫描"]
     Guard -->|是| Observe["记录标题、预览、未读、原始时间标签"]
     Observe --> Resolve["按 Asia/Shanghai 解析 observed_message_at"]

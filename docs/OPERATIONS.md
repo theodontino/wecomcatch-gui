@@ -28,7 +28,7 @@ No configuration file is sourced as shell code.
 - Locking or sleeping the Mac can remove scrollbars and tables from the
   Accessibility tree. The batch stops after consecutive structural failures.
 - The full scan aborts without persisting when the window/sidebar size changes,
-  visible rows disappear, or raw row coverage falls below 95%.
+  visible rows disappear, or raw row coverage falls below 50%.
 - After unlocking, run `sync-start` again. The full scan is repeated and only
   unfinished targets from the previous sync are resumed.
 - A conversation absent from the latest full sidebar scan is not selected.
