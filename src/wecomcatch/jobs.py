@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import load_config
+from .control import update_inherited_lease_owner
 from .database import status as database_status
 from .paths import JOBS_DIR, PROJECT_ROOT, RUNS_DIR, ensure_layout
 
@@ -13,7 +14,12 @@ from .paths import JOBS_DIR, PROJECT_ROOT, RUNS_DIR, ensure_layout
 ACTIVE_JOB_PATH = JOBS_DIR / "active-archive-job.json"
 
 
-def start_archive_pending_job(limit: int = 0, conversation_ids=None, mode: str = "sync") -> dict:
+def start_archive_pending_job(
+    limit: int = 0,
+    conversation_ids=None,
+    mode: str = "sync",
+    control_lock_fd: int = None,
+) -> dict:
     if limit < 0:
         raise RuntimeError("limit must be zero or positive")
     ensure_layout()
@@ -46,7 +52,10 @@ def start_archive_pending_job(limit: int = 0, conversation_ids=None, mode: str =
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            pass_fds=(control_lock_fd,) if control_lock_fd is not None else (),
         )
+    if control_lock_fd is not None:
+        update_inherited_lease_owner(control_lock_fd, process.pid, PROJECT_ROOT.name)
     meta = {
         "job_id": job_id,
         "mode": mode,

@@ -9,6 +9,7 @@ from datetime import datetime
 from . import __version__
 from .accessibility import conversation_candidates_from_rows, inspect, inspect_conversations
 from .config import load_config
+from .control import WeComControlLease
 from .database import (
     detect_and_mark_stale,
     initialize,
@@ -124,44 +125,46 @@ def command_sync_start() -> int:
         print(json.dumps(current_job, ensure_ascii=False, indent=2))
         return 0
 
-    config = load_config()
-    scan = _run_full_sidebar_scan(config)
-    changes = detect_and_mark_stale(scan["scan_id"])
-    observed_ids = set(scan["observed_ids"])
-    retry_ids = [
-        conversation_id
-        for conversation_id in unfinished_target_ids()
-        if conversation_id in observed_ids
-    ]
-    target_ids = list(dict.fromkeys(
-        scan["new_registration_ids"]
-        + [item["id"] for item in changes["stale_conversations"]]
-        + retry_ids
-    ))
+    with WeComControlLease.acquire(PROJECT_ROOT.name) as control_lease:
+        config = load_config()
+        scan = _run_full_sidebar_scan(config)
+        changes = detect_and_mark_stale(scan["scan_id"])
+        observed_ids = set(scan["observed_ids"])
+        retry_ids = [
+            conversation_id
+            for conversation_id in unfinished_target_ids()
+            if conversation_id in observed_ids
+        ]
+        target_ids = list(dict.fromkeys(
+            scan["new_registration_ids"]
+            + [item["id"] for item in changes["stale_conversations"]]
+            + retry_ids
+        ))
 
-    result = {
-        "mode": "full_sidebar_absolute_time_sync",
-        "scan": {
-            key: value
-            for key, value in scan.items()
-            if key not in {"observed_ids", "new_registration_ids"}
-        },
-        "changes": changes,
-        "retry_ids": retry_ids,
-        "target_count": len(target_ids),
-        "safety_mode": "no_outbound_communication",
-    }
-    if target_ids:
-        result["job"] = start_archive_pending_job(
-            conversation_ids=target_ids,
-            mode="sync",
-        )
-    else:
-        result["job"] = {
-            "job_status": "idle",
-            "decision": "run_export_next",
-            "reason": "no_new_or_changed_conversations",
+        result = {
+            "mode": "full_sidebar_absolute_time_sync",
+            "scan": {
+                key: value
+                for key, value in scan.items()
+                if key not in {"observed_ids", "new_registration_ids"}
+            },
+            "changes": changes,
+            "retry_ids": retry_ids,
+            "target_count": len(target_ids),
+            "safety_mode": "no_outbound_communication",
         }
+        if target_ids:
+            result["job"] = start_archive_pending_job(
+                conversation_ids=target_ids,
+                mode="sync",
+                control_lock_fd=control_lease.descriptor,
+            )
+        else:
+            result["job"] = {
+                "job_status": "idle",
+                "decision": "run_export_next",
+                "reason": "no_new_or_changed_conversations",
+            }
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

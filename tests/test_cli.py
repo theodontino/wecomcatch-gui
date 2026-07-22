@@ -9,6 +9,16 @@ from unittest.mock import call, patch
 from wecomcatch import cli
 
 
+class FakeControlLease:
+    descriptor = 91
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+
 class CliSyncTest(unittest.TestCase):
     def test_doctor_reports_process_probe_failure(self):
         process_result = CompletedProcess(
@@ -158,6 +168,7 @@ class CliSyncTest(unittest.TestCase):
             "stale_conversations": [{"id": "changed-chat"}],
         }
         with patch.object(cli, "archive_job_status", return_value={"job_status": "exited"}), \
+             patch.object(cli.WeComControlLease, "acquire", return_value=FakeControlLease()), \
              patch.object(cli, "load_config", return_value={"application_names": ["WeCom"]}), \
              patch.object(cli, "_run_full_sidebar_scan", return_value=scan_result) as full_scan, \
              patch.object(cli, "detect_and_mark_stale", return_value=changes) as detect, \
@@ -172,6 +183,7 @@ class CliSyncTest(unittest.TestCase):
         start.assert_called_once_with(
             conversation_ids=["new-chat", "changed-chat", "retry-chat"],
             mode="sync",
+            control_lock_fd=91,
         )
 
     def test_sync_start_does_not_scan_while_job_is_running(self):
@@ -197,6 +209,7 @@ class CliSyncTest(unittest.TestCase):
             "report_path": "scan.json",
         }
         with patch.object(cli, "archive_job_status", return_value={"job_status": "exited"}), \
+             patch.object(cli.WeComControlLease, "acquire", return_value=FakeControlLease()), \
              patch.object(cli, "load_config", return_value={"application_names": ["WeCom"]}), \
              patch.object(cli, "_run_full_sidebar_scan", return_value=scan_result), \
              patch.object(cli, "detect_and_mark_stale", return_value={
