@@ -157,11 +157,13 @@ class JobMonitorTest(unittest.TestCase):
              patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
              patch.object(jobs, "_pid_running", return_value=False), \
              patch.object(jobs.subprocess, "Popen", return_value=process), \
+             patch.object(jobs, "update_inherited_lease_owner") as update_owner, \
              patch.object(jobs, "archive_job_status", return_value={"job_status": "running"}):
             result = jobs.start_archive_pending_job(
                 0,
                 conversation_ids=["ax-a", "ax-b"],
                 mode="sync",
+                control_lock_fd=91,
             )
             meta = jobs._read_json(jobs.ACTIVE_JOB_PATH)
             target_payload = jobs._read_json(Path(meta["target_file"]))
@@ -172,6 +174,7 @@ class JobMonitorTest(unittest.TestCase):
         self.assertEqual(2, meta["target_count"])
         self.assertEqual("sync", meta["mode"])
         self.assertEqual(["ax-a", "ax-b"], target_payload["conversation_ids"])
+        update_owner.assert_called_once_with(91, 456, jobs.PROJECT_ROOT.name)
 
     def test_unfinished_target_ids_excludes_completed_tasks(self):
         with tempfile.TemporaryDirectory() as directory, \
