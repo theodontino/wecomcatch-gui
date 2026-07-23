@@ -7,6 +7,13 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from .keychain import ModelKeychain
+from .openai_compat import (
+    EXTRACTION_SCHEMA,
+    SUMMARY_SCHEMA,
+    load_api_secret,
+    request_headers,
+    structured_payload_variants,
+)
 
 
 SYSTEM_PROMPT = """You summarize supplied WeCom messages into one factual candidate.
@@ -52,45 +59,64 @@ def run_openai_compatible_extraction(
     _validate_base_url(base_url)
     if not model:
         raise RuntimeError("model name is not configured")
-    secret = (keychain or ModelKeychain()).load()
+    secret = load_api_secret(keychain or ModelKeychain(), base_url)
     message_text = "\n".join(
         f"[{item['id']}] {item.get('content') or ''}" for item in messages
     )
     payload = {
         "model": model,
         "temperature": 0,
-        "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": message_text},
         ],
     }
     last_error = None
-    for _attempt in range(2):
-        try:
-            request = Request(
-                base_url + "/chat/completions",
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {secret}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            with urlopen(request, timeout=60) as response:
-                body = json.loads(response.read().decode("utf-8"))
-            content = body["choices"][0]["message"]["content"]
-            candidate = json.loads(content)
-            summary = str(candidate.get("summary") or "").strip()
-            if not summary:
-                raise ValueError("model returned an empty summary")
-            confidence = candidate.get("confidence")
-            if confidence not in {"high", "medium", "low"}:
-                raise ValueError("model returned an invalid confidence")
-            evidence = validate_grounded_evidence(messages, candidate.get("evidence") or [])
-            return {"summary": summary, "confidence": confidence, "evidence": evidence}
-        except (HTTPError, URLError, socket.timeout, KeyError, TypeError, json.JSONDecodeError, ValueError) as error:
-            last_error = error
+    payloads = structured_payload_variants(
+        payload,
+        "wecomcatch_extraction",
+        EXTRACTION_SCHEMA,
+        settings.get("reasoningEffort", "none"),
+    )
+    stop_fallbacks = False
+    for request_payload in payloads:
+        for attempt in range(2):
+            try:
+                request = Request(
+                    base_url + "/chat/completions",
+                    data=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+                    headers=request_headers(secret),
+                    method="POST",
+                )
+                with urlopen(request, timeout=60) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+                content = body["choices"][0]["message"]["content"]
+                candidate = json.loads(content)
+                summary = str(candidate.get("summary") or "").strip()
+                if not summary:
+                    raise ValueError("model returned an empty summary")
+                confidence = candidate.get("confidence")
+                if confidence not in {"high", "medium", "low"}:
+                    raise ValueError("model returned an invalid confidence")
+                evidence = validate_grounded_evidence(
+                    messages, candidate.get("evidence") or []
+                )
+                return {"summary": summary, "confidence": confidence, "evidence": evidence}
+            except HTTPError as error:
+                last_error = error
+                if error.code not in {400, 422}:
+                    stop_fallbacks = True
+                break
+            except (URLError, socket.timeout) as error:
+                last_error = error
+                stop_fallbacks = True
+                break
+            except (KeyError, TypeError, json.JSONDecodeError, ValueError) as error:
+                last_error = error
+                if attempt == 1:
+                    stop_fallbacks = True
+        if stop_fallbacks:
+            break
     raise RuntimeError("model extraction failed after one retry") from last_error
 
 
@@ -110,14 +136,13 @@ def run_openai_compatible_summary(
     _validate_base_url(base_url)
     if not model:
         raise RuntimeError("model name is not configured")
-    secret = (keychain or ModelKeychain()).load()
+    secret = load_api_secret(keychain or ModelKeychain(), base_url)
     message_text = "\n".join(
         f"[{item['id']}] {item.get('content') or ''}" for item in messages
     )
     payload = {
         "model": model,
         "temperature": 0,
-        "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
             {"role": "user", "content": (
@@ -128,34 +153,51 @@ def run_openai_compatible_summary(
         ],
     }
     last_error = None
-    for _attempt in range(2):
-        try:
-            request = Request(
-                base_url + "/chat/completions",
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {secret}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            with urlopen(request, timeout=60) as response:
-                body = json.loads(response.read().decode("utf-8"))
-            content = body["choices"][0]["message"]["content"]
-            result = json.loads(content)
-            summary = str(result.get("summary") or "").strip()
-            delta_summary = str(result.get("deltaSummary") or "").strip()
-            if not summary or not delta_summary:
-                raise ValueError("model returned an empty incremental summary")
-            evidence = validate_grounded_evidence(messages, result.get("evidence") or [])
-            return {
-                "summary": summary, "deltaSummary": delta_summary, "evidence": evidence,
-            }
-        except (
-            HTTPError, URLError, socket.timeout, KeyError, TypeError,
-            json.JSONDecodeError, ValueError,
-        ) as error:
-            last_error = error
+    payloads = structured_payload_variants(
+        payload,
+        "wecomcatch_incremental_summary",
+        SUMMARY_SCHEMA,
+        settings.get("reasoningEffort", "none"),
+    )
+    stop_fallbacks = False
+    for request_payload in payloads:
+        for attempt in range(2):
+            try:
+                request = Request(
+                    base_url + "/chat/completions",
+                    data=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+                    headers=request_headers(secret),
+                    method="POST",
+                )
+                with urlopen(request, timeout=60) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+                content = body["choices"][0]["message"]["content"]
+                result = json.loads(content)
+                summary = str(result.get("summary") or "").strip()
+                delta_summary = str(result.get("deltaSummary") or "").strip()
+                if not summary or not delta_summary:
+                    raise ValueError("model returned an empty incremental summary")
+                evidence = validate_grounded_evidence(
+                    messages, result.get("evidence") or []
+                )
+                return {
+                    "summary": summary, "deltaSummary": delta_summary, "evidence": evidence,
+                }
+            except HTTPError as error:
+                last_error = error
+                if error.code not in {400, 422}:
+                    stop_fallbacks = True
+                break
+            except (URLError, socket.timeout) as error:
+                last_error = error
+                stop_fallbacks = True
+                break
+            except (KeyError, TypeError, json.JSONDecodeError, ValueError) as error:
+                last_error = error
+                if attempt == 1:
+                    stop_fallbacks = True
+        if stop_fallbacks:
+            break
     raise RuntimeError("incremental summary failed after one retry") from last_error
 
 

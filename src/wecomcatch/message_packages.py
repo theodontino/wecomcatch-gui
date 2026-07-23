@@ -50,7 +50,7 @@ def list_candidate_message_packages(
     initialize_archive()
     bounded_limit = max(1, min(int(limit), 250))
     bounded_watermark = max(0, int(after_watermark))
-    source = _source_profile()
+    source = source_profile()
     parameters = [bounded_watermark]
     conversation_clause = ""
     if conversation_id:
@@ -146,7 +146,7 @@ def list_candidate_message_packages(
     }
 
 
-def _source_profile() -> dict:
+def source_profile() -> dict:
     configured = load_config().get("source_profile") or {}
     return {
         "id": str(configured.get("id") or "wecom-local"),
@@ -154,6 +154,66 @@ def _source_profile() -> dict:
         "type": "wecom-accessibility",
         "accountLabel": str(configured.get("account_label") or "default"),
     }
+
+
+def load_archived_message_package(message_ids: list[str], conversation_id: str) -> dict:
+    """Rebuild one previously saved package for an explicit user retry."""
+    normalized_ids = list(dict.fromkeys(str(item) for item in message_ids if item))
+    if not normalized_ids:
+        raise ValueError("message package has no source messages")
+    placeholders = ",".join("?" for _item in normalized_ids)
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            f"""SELECT m.rowid AS source_watermark, m.id, m.conversation_id,
+                       m.sent_at, m.time_context, m.sender, m.direction,
+                       m.message_type, m.content, m.confidence, m.sequence_order,
+                       m.created_at
+                FROM messages m
+                WHERE m.id IN ({placeholders})""",
+            normalized_ids,
+        ).fetchall()
+        state = connection.execute(
+            """SELECT id, title, archive_status, message_count
+               FROM conversation_current_state WHERE id=?""",
+            (conversation_id,),
+        ).fetchone()
+    if len(rows) != len(normalized_ids):
+        raise ValueError("one or more source messages are no longer available")
+    if any(row["conversation_id"] != conversation_id for row in rows):
+        raise ValueError("source messages do not belong to the saved conversation")
+    state_payload = dict(state) if state else {}
+    messages = []
+    for row in rows:
+        item = dict(row)
+        item["conversation_title"] = state_payload.get("title") or ""
+        item["archive_status"] = state_payload.get("archive_status") or "pending"
+        item["message_count"] = state_payload.get("message_count") or 0
+        messages.append(item)
+    messages.sort(key=lambda item: (
+        item.get("sequence_order") if item.get("sequence_order") is not None else float("inf"),
+        item.get("created_at") or "",
+        item["source_watermark"],
+    ))
+    return _package(messages, source_profile())
+
+
+def count_candidate_message_packages(after_watermark: int) -> int:
+    """Count the remaining package backlog without changing the saved cursor."""
+    cursor = max(0, int(after_watermark))
+    total = 0
+    for _page in range(1000):
+        result = list_candidate_message_packages(
+            after_watermark=cursor,
+            limit=250,
+            include_low_value=True,
+        )
+        total += len(result["packages"])
+        next_cursor = int(result["nextWatermark"])
+        if not result["hasMore"] or next_cursor <= cursor:
+            break
+        cursor = next_cursor
+    return total
 
 
 def _basic_filter_reason(message: dict) -> Optional[str]:

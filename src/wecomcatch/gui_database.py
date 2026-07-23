@@ -154,6 +154,19 @@ CREATE TABLE IF NOT EXISTS triage_student_links (
     PRIMARY KEY (segment_id, student_id)
 );
 
+CREATE TABLE IF NOT EXISTS triage_unmatched_names (
+    segment_id TEXT NOT NULL REFERENCES triage_segments(id) ON DELETE CASCADE,
+    student_name TEXT NOT NULL,
+    PRIMARY KEY (segment_id, student_name)
+);
+
+CREATE TABLE IF NOT EXISTS retired_student_identities (
+    student_name TEXT PRIMARY KEY,
+    last_message_at TEXT NOT NULL,
+    threshold_months INTEGER NOT NULL,
+    archived_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS source_identity_mappings (
     source_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -177,6 +190,12 @@ CREATE TABLE IF NOT EXISTS delivery_ledger (
     remote_status TEXT,
     last_error TEXT,
     delivered_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS triage_source_watermarks (
+    source_id TEXT PRIMARY KEY,
+    source_watermark INTEGER NOT NULL,
     updated_at TEXT NOT NULL
 );
 """
@@ -473,6 +492,43 @@ def load_settings() -> dict:
     return {row["key"]: json.loads(row["value_json"]) for row in rows}
 
 
+def get_triage_watermark(source_id: str) -> int:
+    """Return the durable cursor, backfilled from segments created before cursors."""
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT source_watermark FROM triage_source_watermarks WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+        if row is not None:
+            return int(row["source_watermark"])
+        legacy = connection.execute(
+            "SELECT MAX(source_watermark) AS source_watermark "
+            "FROM triage_segments WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+    return int(legacy["source_watermark"] or 0)
+
+
+def save_triage_watermark(source_id: str, source_watermark: int) -> int:
+    initialize_gui_database()
+    bounded = max(0, int(source_watermark))
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO triage_source_watermarks
+               (source_id, source_watermark, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(source_id) DO UPDATE SET
+                 source_watermark=MAX(source_watermark, excluded.source_watermark),
+                 updated_at=excluded.updated_at""",
+            (source_id, bounded, utc_now()),
+        )
+        row = connection.execute(
+            "SELECT source_watermark FROM triage_source_watermarks WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+    return int(row["source_watermark"])
+
+
 def save_conversation_summary(payload: dict) -> dict:
     initialize_gui_database()
     summary_id = payload.get("id") or f"summary-{uuid.uuid4()}"
@@ -688,7 +744,10 @@ def delete_review_data() -> dict:
         connection.execute("DELETE FROM contact_mappings")
         connection.execute("DELETE FROM delivery_ledger")
         connection.execute("DELETE FROM triage_student_links")
+        connection.execute("DELETE FROM triage_unmatched_names")
+        connection.execute("DELETE FROM retired_student_identities")
         connection.execute("DELETE FROM triage_segments")
+        connection.execute("DELETE FROM triage_source_watermarks")
         connection.execute("DELETE FROM source_identity_mappings")
         connection.execute("DELETE FROM directory_snapshots")
     return counts
@@ -706,8 +765,25 @@ def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
         exact_students[name] for name in result.get("studentNames") or []
         if name in exact_students
     ]
-    if decision == "student_related":
-        status = "ready_delivery" if linked else "pending_alignment"
+    unmatched_names = list(dict.fromkeys(
+        str(name).strip() for name in result.get("unmatchedStudentNames") or []
+        if str(name).strip()
+    ))
+    with connect_gui() as connection:
+        retired_names = {
+            row[0] for row in connection.execute(
+                "SELECT student_name FROM retired_student_identities"
+            ).fetchall()
+        }
+    if result.get("archiveAsPastStudent"):
+        status = "retired_archived"
+    elif decision == "student_related":
+        if linked:
+            status = "ready_delivery"
+        elif unmatched_names and all(name in retired_names for name in unmatched_names):
+            status = "retired_archived"
+        else:
+            status = "pending_alignment"
     elif decision == "other_important":
         status = "other_review"
     elif decision == "low_value":
@@ -743,6 +819,7 @@ def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
             ),
         )
         connection.execute("DELETE FROM triage_student_links WHERE segment_id=?", (package["id"],))
+        connection.execute("DELETE FROM triage_unmatched_names WHERE segment_id=?", (package["id"],))
         for student in linked:
             connection.execute(
                 """INSERT INTO triage_student_links
@@ -752,6 +829,12 @@ def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
                     package["id"], student["id"], student.get("studentId") or "",
                     student["name"], student.get("classId"),
                 ),
+            )
+        for name in unmatched_names:
+            connection.execute(
+                """INSERT INTO triage_unmatched_names (segment_id, student_name)
+                   VALUES (?, ?)""",
+                (package["id"], name),
             )
     return get_triage_segment(package["id"])
 
@@ -795,6 +878,13 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
                 "SELECT * FROM triage_student_links WHERE segment_id=? ORDER BY student_name",
                 (item["id"],),
             ).fetchall()
+            unmatched_names = [
+                name_row["student_name"] for name_row in connection.execute(
+                    """SELECT student_name FROM triage_unmatched_names
+                       WHERE segment_id=? ORDER BY student_name""",
+                    (item["id"],),
+                ).fetchall()
+            ]
             output.append({
                 "id": item["id"], "sourceId": item["source_id"],
                 "sourceWatermark": item["source_watermark"],
@@ -812,9 +902,88 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
                     "name": link["student_name"], "classId": link["class_id"],
                     "matchMethod": link["match_method"], "matchStatus": link["match_status"],
                 } for link in links],
+                "unmatchedStudentNames": unmatched_names,
                 "createdAt": item["created_at"], "updatedAt": item["updated_at"],
             })
     return output
+
+
+def list_retired_student_identities() -> list:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            """SELECT student_name, last_message_at, threshold_months, archived_at
+               FROM retired_student_identities ORDER BY archived_at DESC"""
+        ).fetchall()
+    return [{
+        "studentName": row["student_name"],
+        "lastMessageAt": row["last_message_at"],
+        "thresholdMonths": row["threshold_months"],
+        "archivedAt": row["archived_at"],
+    } for row in rows]
+
+
+def archive_retired_student_identities(items: list, threshold_months: int) -> dict:
+    initialize_gui_database()
+    now = utc_now()
+    names = list(dict.fromkeys(str(item["studentName"]).strip() for item in items))
+    last_by_name = {
+        str(item["studentName"]).strip(): str(item["lastMessageAt"])
+        for item in items
+    }
+    with connect_gui() as connection:
+        for name in names:
+            connection.execute(
+                """INSERT INTO retired_student_identities
+                   (student_name, last_message_at, threshold_months, archived_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(student_name) DO UPDATE SET
+                     last_message_at=excluded.last_message_at,
+                     threshold_months=excluded.threshold_months,
+                     archived_at=excluded.archived_at""",
+                (name, last_by_name[name], threshold_months, now),
+            )
+        if names:
+            placeholders = ",".join("?" for _item in names)
+            segment_rows = connection.execute(
+                f"""SELECT DISTINCT segment_id FROM triage_unmatched_names
+                    WHERE student_name IN ({placeholders})""",
+                names,
+            ).fetchall()
+            segment_ids = [row["segment_id"] for row in segment_rows]
+            if segment_ids:
+                segment_placeholders = ",".join("?" for _item in segment_ids)
+                rows = connection.execute(
+                    f"""SELECT id, reason_codes_json FROM triage_segments
+                        WHERE id IN ({segment_placeholders})""",
+                    segment_ids,
+                ).fetchall()
+                for row in rows:
+                    reasons = json.loads(row["reason_codes_json"])
+                    if "past_student_archived" not in reasons:
+                        reasons.append("past_student_archived")
+                    connection.execute(
+                        """UPDATE triage_segments
+                           SET status='retired_archived', reason_codes_json=?, updated_at=?
+                           WHERE id=?""",
+                        (json.dumps(reasons, ensure_ascii=False), now, row["id"]),
+                    )
+    return {"archivedNames": len(names), "studentNames": names}
+
+
+def retired_names_in_package(package: dict) -> list:
+    initialize_gui_database()
+    text = "\n".join([
+        package.get("conversation", {}).get("title") or "",
+        *[item.get("content") or "" for item in package.get("messages") or []],
+    ])
+    with connect_gui() as connection:
+        names = [
+            row["student_name"] for row in connection.execute(
+                "SELECT student_name FROM retired_student_identities"
+            ).fetchall()
+        ]
+    return [name for name in names if name and name in text]
 
 
 def align_triage_segment(
@@ -901,6 +1070,50 @@ def remembered_student_ids(
             or (row["identity_kind"] == "sender" and row["identity_key"] in senders)
         )
     ]
+
+
+def save_source_identity_mapping(
+    source_id: str,
+    conversation_id: str,
+    conversation_title: str,
+    student: dict,
+    snapshot_version: str,
+) -> dict:
+    """Remember one exact roster identity without changing archived segment state."""
+    get_directory_snapshot(snapshot_version)
+    now = utc_now()
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO source_identity_mappings
+               (source_id, conversation_id, identity_kind, identity_key,
+                conversation_title, student_id, student_business_id, student_name,
+                snapshot_version, confirmed_at, status)
+               VALUES (?, ?, 'conversation', ?, ?, ?, ?, ?, ?, ?, 'valid')
+               ON CONFLICT(source_id, conversation_id, identity_kind, identity_key) DO UPDATE SET
+                 conversation_title=excluded.conversation_title,
+                 student_id=excluded.student_id,
+                 student_business_id=excluded.student_business_id,
+                 student_name=excluded.student_name,
+                 snapshot_version=excluded.snapshot_version,
+                 confirmed_at=excluded.confirmed_at,
+                 status='valid'""",
+            (
+                source_id, conversation_id, conversation_id, conversation_title,
+                student["id"], student.get("studentId") or "", student["name"],
+                snapshot_version, now,
+            ),
+        )
+    return {
+        "sourceId": source_id,
+        "conversationId": conversation_id,
+        "conversationTitle": conversation_title,
+        "studentId": student["id"],
+        "studentBusinessId": student.get("studentId") or "",
+        "studentName": student["name"],
+        "snapshotVersion": snapshot_version,
+        "confirmedAt": now,
+        "status": "valid",
+    }
 
 
 def record_delivery(segment_id: str, batch_id: str, status: str, remote_status: str = "", error: str = "") -> dict:
