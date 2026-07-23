@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -22,21 +24,27 @@ from .gui_database import (
     create_candidate,
     delete_review_data,
     get_summary_report,
+    get_triage_segment,
+    get_triage_watermark,
     align_triage_segment,
+    archive_retired_student_identities,
     get_directory_snapshot,
     initialize_gui_database,
     list_candidates,
     list_conversation_summaries,
     list_directory_snapshots,
     list_mappings,
+    list_retired_student_identities,
     list_summary_reports,
     list_triage_segments,
     load_settings,
     purge_terminal_candidates,
     save_directory_snapshot,
     save_mapping,
+    save_source_identity_mapping,
     save_setting,
     save_triage_segment,
+    save_triage_watermark,
     remembered_student_ids,
     update_candidate_status,
 )
@@ -44,7 +52,13 @@ from .gui_tasks import TASKS
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
 from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
-from .message_packages import list_candidate_message_packages
+from .message_packages import (
+    count_candidate_message_packages,
+    list_candidate_message_packages,
+    load_archived_message_package,
+    source_profile,
+)
+from .openai_compat import authentication_required
 from .paths import DATABASE_PATH, EXPORTS_DIR, PROJECT_ROOT, STUDENT_TRACK_DATABASE_PATH
 from .summary_service import (
     export_summary_report,
@@ -52,7 +66,7 @@ from .summary_service import (
     incremental_summary_plan,
     list_summary_targets,
 )
-from .triage import exact_name_candidates, run_semantic_triage
+from .triage import exact_name_candidates, roster_whitelist_gate, run_semantic_triage
 
 
 ALLOWED_ORIGIN = "http://127.0.0.1:3210"
@@ -113,6 +127,7 @@ class SettingsRequest(BaseModel):
     provider: str = "openai-compatible"
     baseUrl: str = ""
     model: str = ""
+    reasoningEffort: str = "none"
     retentionDays: int = Field(default=90, ge=1, le=3650)
     noticeRead: bool = False
 
@@ -152,8 +167,23 @@ class ReportRequest(BaseModel):
 
 class TriageRequest(BaseModel):
     packageIds: list[str] = Field(default_factory=list, max_length=100)
-    afterWatermark: int = 0
+    afterWatermark: Optional[int] = Field(default=None, ge=0)
     limit: int = Field(default=100, ge=1, le=100)
+
+
+class RetiredArchiveRequest(BaseModel):
+    studentNames: list[str] = Field(min_length=1, max_length=500)
+    thresholdMonths: int = Field(default=6)
+
+
+class TriageArchivePolicyRequest(BaseModel):
+    thresholdMonths: int = Field(default=6)
+
+
+class RosterPolicyRequest(BaseModel):
+    enabled: bool = True
+    refreshIntervalHours: int = Field(default=24, ge=1, le=168)
+    bindingMode: str = "suggest"
 
 
 class TriageAlignmentRequest(BaseModel):
@@ -172,6 +202,7 @@ class ModelProfileRequest(BaseModel):
     location: str = "cloud"
     enabled: bool = True
     timeoutSeconds: int = Field(default=60, ge=5, le=120)
+    reasoningEffort: str = "none"
     apiKey: str = Field(default="", max_length=4096)
 
 
@@ -200,6 +231,27 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version="1.0.0", docs_url=None, redoc_url=None)
     csrf_token = secrets.token_urlsafe(32)
+    roster_refresh_task = None
+
+    async def periodic_roster_refresh():
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await asyncio.to_thread(_refresh_roster_if_due, False)
+            except (RuntimeError, ValueError, sqlite3.Error):
+                # Status is persisted by the refresh helper and shown in the GUI.
+                pass
+
+    if not allow_test_client:
+        @app.on_event("startup")
+        async def start_roster_refresh_worker():
+            nonlocal roster_refresh_task
+            roster_refresh_task = asyncio.create_task(periodic_roster_refresh())
+
+        @app.on_event("shutdown")
+        async def stop_roster_refresh_worker():
+            if roster_refresh_task is not None:
+                roster_refresh_task.cancel()
 
     @app.middleware("http")
     async def local_security(request: Request, call_next):
@@ -347,6 +399,44 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         except (sqlite3.Error, ValueError) as error:
             raise HTTPException(400, str(error)) from error
 
+    @app.get("/api/v1/directory/refresh-status")
+    def directory_refresh_status():
+        return _roster_refresh_status()
+
+    @app.post("/api/v1/directory/refresh")
+    def refresh_directory():
+        try:
+            return _refresh_roster_if_due(True)
+        except (sqlite3.Error, RuntimeError, ValueError) as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/v1/directory/binding-suggestions/{suggestion_id}/accept")
+    def accept_binding_suggestion(suggestion_id: str):
+        stored = load_settings()
+        suggestions = stored.get("rosterBindingSuggestions") or []
+        suggestion = next(
+            (item for item in suggestions if item.get("id") == suggestion_id),
+            None,
+        )
+        if suggestion is None or suggestion.get("status") != "pending":
+            raise HTTPException(404, "binding suggestion is no longer pending")
+        try:
+            snapshot = get_directory_snapshot(suggestion["snapshotVersion"])
+            student = next(
+                item for item in snapshot.get("students") or []
+                if item.get("id") == suggestion["studentId"]
+            )
+            mapping = save_source_identity_mapping(
+                suggestion["sourceId"], suggestion["conversationId"],
+                suggestion["conversationTitle"], student, snapshot["version"],
+            )
+            suggestion["status"] = "accepted"
+            suggestion["resolvedAt"] = datetime.now(timezone.utc).isoformat()
+            save_setting("rosterBindingSuggestions", suggestions)
+            return {"suggestion": suggestion, "mapping": mapping}
+        except (StopIteration, ValueError) as error:
+            raise HTTPException(409, "student is no longer in the current roster") from error
+
     @app.get("/api/v1/mappings")
     def mappings():
         titles = {item["id"]: item.get("title") or "" for item in conversations(250, 0)}
@@ -367,6 +457,77 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def triage_segments(status: str = ""):
         return list_triage_segments(status)
 
+    @app.get("/api/v1/triage/progress")
+    def triage_progress():
+        source_id = source_profile()["id"]
+        segments = [
+            item for item in list_triage_segments()
+            if item["sourceId"] == source_id
+        ]
+        remaining = count_candidate_message_packages(get_triage_watermark(source_id))
+        failures = [
+            item for item in segments
+            if any(str(reason).startswith("model_failed") for reason in item["reasonCodes"])
+        ]
+        return {
+            "sourceId": source_id,
+            "total": len(segments) + remaining,
+            "processed": len(segments),
+            "remaining": remaining,
+            "failed": len(failures),
+            "baselineSecondsPerItem": 3.0,
+            "archiveThresholdMonths": _triage_archive_threshold(),
+        }
+
+    @app.post("/api/v1/triage/archive-policy")
+    def save_triage_archive_policy(request: TriageArchivePolicyRequest):
+        if request.thresholdMonths not in {3, 6}:
+            raise HTTPException(400, "thresholdMonths must be 3 or 6")
+        value = {"thresholdMonths": request.thresholdMonths}
+        save_setting("triageArchivePolicy", value)
+        return value
+
+    @app.get("/api/v1/triage/retired-eligibility")
+    def retired_eligibility(thresholdMonths: int = 6):
+        if thresholdMonths not in {3, 6}:
+            raise HTTPException(400, "thresholdMonths must be 3 or 6")
+        try:
+            return {
+                "thresholdMonths": thresholdMonths,
+                "items": _retired_identity_eligibility(thresholdMonths),
+                "archived": list_retired_student_identities(),
+            }
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/v1/triage/archive-retired")
+    def archive_retired(request: RetiredArchiveRequest):
+        if request.thresholdMonths not in {3, 6}:
+            raise HTTPException(400, "thresholdMonths must be 3 or 6")
+        try:
+            eligibility = {
+                item["studentName"]: item
+                for item in _retired_identity_eligibility(request.thresholdMonths)
+            }
+            names = list(dict.fromkeys(
+                name.strip() for name in request.studentNames if name.strip()
+            ))
+            invalid = [
+                name for name in names
+                if name not in eligibility or not eligibility[name]["eligible"]
+            ]
+            if invalid:
+                raise ValueError(
+                    "archive conditions are not satisfied: " + "、".join(invalid[:8])
+                )
+            result = archive_retired_student_identities(
+                [eligibility[name] for name in names],
+                request.thresholdMonths,
+            )
+            return {**result, "thresholdMonths": request.thresholdMonths}
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(409, str(error)) from error
+
     @app.post("/api/v1/triage/run")
     def run_triage(request: TriageRequest):
         stored = load_settings()
@@ -380,8 +541,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             snapshot = _directory_provider().snapshot()
             save_directory_snapshot(snapshot)
+            source_id = source_profile()["id"]
+            start_watermark = (
+                request.afterWatermark
+                if request.afterWatermark is not None
+                else get_triage_watermark(source_id)
+            )
             package_result = list_candidate_message_packages(
-                request.afterWatermark, request.limit, include_low_value=True
+                start_watermark, request.limit, include_low_value=True
             )
             requested = set(request.packageIds)
             packages = [
@@ -396,12 +563,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     [item.get("sender") or "" for item in package.get("messages") or []],
                 )
                 candidates = exact_name_candidates(package, snapshot, remembered)
-                result = run_semantic_triage(profile, package, candidates["students"])
+                result = (
+                    roster_whitelist_gate(package, candidates)
+                    or run_semantic_triage(profile, package, candidates["students"])
+                )
                 result["ambiguousNames"] = candidates["ambiguousNames"]
                 output.append(save_triage_segment(package, result, snapshot))
+            next_watermark = save_triage_watermark(
+                source_id, package_result["nextWatermark"]
+            )
             return {
                 "processed": len(output), "segments": output,
-                "nextWatermark": package_result["nextWatermark"],
+                "startWatermark": start_watermark,
+                "nextWatermark": next_watermark,
+                "hasMore": package_result["hasMore"],
                 "directoryVersion": snapshot["version"],
             }
         except (RuntimeError, ValueError, sqlite3.Error) as error:
@@ -416,6 +591,40 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             )
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/triage/{segment_id}/retry")
+    def retry_triage_segment(segment_id: str):
+        stored = load_settings()
+        profiles = _model_profiles(stored)
+        assignments = stored.get("modelAssignments") or {}
+        profile = next((
+            item for item in profiles if item.get("id") == assignments.get("triageProfileId")
+        ), None)
+        if profile is None:
+            raise HTTPException(409, "a semantic triage model profile must be selected")
+        try:
+            segment = get_triage_segment(segment_id)
+            if segment["status"] != "needs_triage":
+                raise ValueError("only unresolved triage segments can be retried")
+            package = load_archived_message_package(
+                segment["messageIds"], segment["conversationId"]
+            )
+            snapshot = _directory_provider().snapshot()
+            save_directory_snapshot(snapshot)
+            remembered = remembered_student_ids(
+                package["sourceId"], package["conversation"]["id"],
+                package["conversation"].get("title") or "",
+                [item.get("sender") or "" for item in package.get("messages") or []],
+            )
+            candidates = exact_name_candidates(package, snapshot, remembered)
+            result = (
+                roster_whitelist_gate(package, candidates)
+                or run_semantic_triage(profile, package, candidates["students"])
+            )
+            result["ambiguousNames"] = candidates["ambiguousNames"]
+            return save_triage_segment(package, result, snapshot)
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/{segment_id}/deliver")
     def deliver_segment(segment_id: str):
@@ -540,7 +749,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(409, "cloud model is disabled")
         if not request.acknowledgeExternalData:
             raise HTTPException(400, "external data boundary acknowledgement is required")
-        if not ModelKeychain().exists():
+        if authentication_required(model_settings.get("baseUrl")) and not ModelKeychain().exists():
             raise HTTPException(409, "model key is not configured")
         try:
             oversized = []
@@ -595,18 +804,23 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def settings():
         stored = load_settings()
         return {
-            "model": stored.get("model", {
+            "model": {
                 "cloudModelEnabled": False,
                 "provider": "openai-compatible",
                 "baseUrl": "",
                 "model": "",
-            }),
+                "reasoningEffort": "none",
+                **(stored.get("model") or {}),
+            },
             "privacy": stored.get("privacy", {"retentionDays": 90, "noticeRead": False}),
             "paths": {
                 "archiveDatabase": str(DATABASE_PATH),
                 "studentTrackDatabase": str(STUDENT_TRACK_DATABASE_PATH),
             },
             "keychainConfigured": ModelKeychain().exists(),
+            "modelAuthenticationRequired": authentication_required(
+                (stored.get("model") or {}).get("baseUrl")
+            ),
             "modelProfiles": [
                 {**profile, "keychainConfigured": ModelKeychain(profile["id"]).exists()}
                 for profile in _model_profiles(stored)
@@ -619,6 +833,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 **stored.get("studentTrack", {"enabled": False, "baseUrl": "http://127.0.0.1:3000"}),
                 "tokenConfigured": ModelKeychain("student-track-integration").exists(),
             },
+            "rosterPolicy": _roster_policy(stored),
         }
 
     @app.post("/api/v1/settings/model-profiles")
@@ -627,6 +842,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         profiles = stored.get("modelProfiles") or []
         if request.location not in {"local", "cloud"}:
             raise HTTPException(400, "model location must be local or cloud")
+        if request.reasoningEffort not in {"auto", "none", "low", "medium", "high"}:
+            raise HTTPException(400, "unsupported reasoning effort")
         profile = request.model_dump(exclude={"apiKey"})
         profiles = [item for item in profiles if item.get("id") != request.id] + [profile]
         save_setting("modelProfiles", profiles)
@@ -671,13 +888,24 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             ModelKeychain("student-track-integration").save(request.token)
         return {**value, "tokenConfigured": ModelKeychain("student-track-integration").exists()}
 
+    @app.post("/api/v1/settings/roster-policy")
+    def save_roster_policy(request: RosterPolicyRequest):
+        if request.bindingMode not in {"suggest", "auto_exact"}:
+            raise HTTPException(400, "bindingMode must be suggest or auto_exact")
+        value = request.model_dump()
+        save_setting("rosterPolicy", value)
+        return value
+
     @app.post("/api/v1/settings")
     def update_settings(request: SettingsRequest):
+        if request.reasoningEffort not in {"auto", "none", "low", "medium", "high"}:
+            raise HTTPException(400, "unsupported reasoning effort")
         model = {
             "cloudModelEnabled": request.cloudModelEnabled,
             "provider": request.provider,
             "baseUrl": request.baseUrl.strip(),
             "model": request.model.strip(),
+            "reasoningEffort": request.reasoningEffort,
         }
         if request.cloudModelEnabled and (not model["baseUrl"] or not model["model"]):
             raise HTTPException(400, "cloud model requires a base URL and model name")
@@ -767,6 +995,304 @@ def _conversation_title(conversation_id: str) -> str:
     return row[0] or ""
 
 
+def _triage_archive_threshold() -> int:
+    value = (load_settings().get("triageArchivePolicy") or {}).get(
+        "thresholdMonths", 6
+    )
+    return int(value) if int(value) in {3, 6} else 6
+
+
+def _deterministic_past_archive(
+    package: dict,
+    candidates: dict,
+    threshold_months: int,
+) -> Optional[dict]:
+    if candidates.get("students") or candidates.get("ambiguousNames"):
+        return None
+    occurred = _parse_datetime(package.get("timeRange", {}).get("end"))
+    if not occurred or occurred > _months_ago(threshold_months):
+        return None
+    return {
+        "decision": "low_value",
+        "studentNames": [],
+        "unmatchedStudentNames": [],
+        "relevantMessageIds": [
+            item["id"] for item in package.get("messages") or []
+        ],
+        "reasonCodes": ["past_message_without_current_student"],
+        "classifier": "deterministic-past-archive-v1",
+        "modelProfileId": None,
+        "modelName": None,
+        "archiveAsPastStudent": True,
+    }
+
+
+def _months_ago(months: int) -> datetime:
+    now = datetime.now(timezone.utc)
+    month_index = now.year * 12 + now.month - months
+    year, zero_based_month = divmod(month_index - 1, 12)
+    return now.replace(
+        year=year,
+        month=zero_based_month + 1,
+        day=min(now.day, 28),
+    )
+
+
+def _retired_identity_eligibility(threshold_months: int) -> list:
+    snapshot = _directory_provider().snapshot()
+    directory_names = {
+        str(item.get("name") or "").strip()
+        for item in snapshot.get("students") or []
+        if str(item.get("name") or "").strip()
+    }
+    segments = [
+        item for item in list_triage_segments()
+        if item.get("unmatchedStudentNames")
+    ]
+    names = sorted({
+        name
+        for item in segments
+        for name in item.get("unmatchedStudentNames") or []
+        if name
+    })
+    if not names:
+        return []
+    last_by_name = {}
+    segment_count = {name: 0 for name in names}
+    for item in segments:
+        for name in item.get("unmatchedStudentNames") or []:
+            segment_count[name] = segment_count.get(name, 0) + 1
+            parsed = _parse_datetime(item.get("timeEnd"))
+            if parsed and parsed > last_by_name.get(
+                name, datetime.min.replace(tzinfo=timezone.utc)
+            ):
+                last_by_name[name] = parsed
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        rows = connection.execute(
+            """SELECT content, sent_at, created_at
+               FROM messages WHERE content IS NOT NULL AND content != ''"""
+        ).fetchall()
+    for content, sent_at, created_at in rows:
+        matching = [name for name in names if name in str(content)]
+        if not matching:
+            continue
+        occurred = _parse_datetime(sent_at or created_at)
+        if not occurred:
+            continue
+        for name in matching:
+            if occurred > last_by_name.get(
+                name, datetime.min.replace(tzinfo=timezone.utc)
+            ):
+                last_by_name[name] = occurred
+    cutoff = _months_ago(threshold_months)
+    output = []
+    for name in names:
+        last_at = last_by_name.get(name)
+        in_directory = name in directory_names
+        eligible = bool(last_at and last_at <= cutoff and not in_directory)
+        reason = "eligible" if eligible else (
+            "in_current_directory" if in_directory
+            else "recent_activity" if last_at
+            else "last_activity_unknown"
+        )
+        output.append({
+            "studentName": name,
+            "lastMessageAt": last_at.isoformat() if last_at else "",
+            "segmentCount": segment_count.get(name, 0),
+            "inCurrentDirectory": in_directory,
+            "eligible": eligible,
+            "reason": reason,
+        })
+    return sorted(
+        output,
+        key=lambda item: (
+            not item["eligible"], item["lastMessageAt"], item["studentName"]
+        ),
+    )
+
+
+def _parse_datetime(value: str) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _roster_policy(stored: dict = None) -> dict:
+    stored = stored or load_settings()
+    return {
+        "enabled": True,
+        "refreshIntervalHours": 24,
+        "bindingMode": "suggest",
+        **(stored.get("rosterPolicy") or {}),
+    }
+
+
+def _roster_refresh_status() -> dict:
+    stored = load_settings()
+    state = stored.get("rosterRefreshState") or {}
+    suggestions = stored.get("rosterBindingSuggestions") or []
+    return {
+        "policy": _roster_policy(stored),
+        "lastAttemptAt": state.get("lastAttemptAt"),
+        "lastSuccessfulAt": state.get("lastSuccessfulAt"),
+        "lastDirectoryVersion": state.get("lastDirectoryVersion"),
+        "lastError": state.get("lastError") or "",
+        "studentCount": int(state.get("studentCount") or 0),
+        "newStudentCount": int(state.get("newStudentCount") or 0),
+        "pendingSuggestionCount": sum(
+            item.get("status") == "pending" for item in suggestions
+        ),
+        "suggestions": suggestions,
+    }
+
+
+def _refresh_roster_if_due(force: bool = False) -> dict:
+    stored = load_settings()
+    policy = _roster_policy(stored)
+    state = stored.get("rosterRefreshState") or {}
+    now = datetime.now(timezone.utc)
+    if not force and not policy["enabled"]:
+        return {**_roster_refresh_status(), "refreshed": False, "reason": "disabled"}
+    last_success = _parse_datetime(state.get("lastSuccessfulAt") or "")
+    due_at = (
+        last_success + timedelta(hours=int(policy["refreshIntervalHours"]))
+        if last_success else None
+    )
+    if not force and due_at and now < due_at:
+        return {
+            **_roster_refresh_status(),
+            "refreshed": False,
+            "reason": "not_due",
+            "nextRefreshAt": due_at.isoformat(),
+        }
+
+    previous = None
+    snapshots = list_directory_snapshots()
+    if snapshots:
+        try:
+            previous = get_directory_snapshot(snapshots[0]["version"])
+        except ValueError:
+            previous = None
+    attempt_at = now.isoformat()
+    try:
+        current = _directory_provider().snapshot()
+        save_directory_snapshot(current)
+        changes = _reconcile_roster_bindings(
+            previous, current, policy["bindingMode"], include_all=force
+        )
+        state = {
+            "lastAttemptAt": attempt_at,
+            "lastSuccessfulAt": datetime.now(timezone.utc).isoformat(),
+            "lastDirectoryVersion": current["version"],
+            "lastError": "",
+            "studentCount": len(current.get("students") or []),
+            "newStudentCount": changes["newStudentCount"],
+        }
+        save_setting("rosterRefreshState", state)
+        return {
+            **_roster_refresh_status(),
+            **changes,
+            "refreshed": True,
+            "directoryVersion": current["version"],
+        }
+    except (sqlite3.Error, RuntimeError, ValueError) as error:
+        save_setting("rosterRefreshState", {
+            **state,
+            "lastAttemptAt": attempt_at,
+            "lastError": str(error),
+        })
+        raise
+
+
+def _reconcile_roster_bindings(
+    previous: Optional[dict],
+    current: dict,
+    binding_mode: str,
+    include_all: bool = False,
+) -> dict:
+    previous_ids = {
+        str(item.get("id") or "") for item in (previous or {}).get("students") or []
+    }
+    current_students = current.get("students") or []
+    newly_added = [
+        item for item in current_students
+        if include_all or str(item.get("id") or "") not in previous_ids
+    ]
+    name_counts = {}
+    for item in current_students:
+        name = str(item.get("name") or "").strip()
+        if name:
+            name_counts[name] = name_counts.get(name, 0) + 1
+
+    archived = [
+        item for item in list_triage_segments()
+        if item["status"] in {"archived_only", "retired_archived"}
+    ]
+    stored = load_settings()
+    existing = stored.get("rosterBindingSuggestions") or []
+    existing_by_id = {item["id"]: item for item in existing}
+    created = []
+    automatic = []
+    source_id = source_profile()["id"]
+    for student in newly_added:
+        name = str(student.get("name") or "").strip()
+        if not name or name_counts.get(name) != 1:
+            continue
+        for segment in archived:
+            title_match = name in (segment.get("conversationTitle") or "")
+            historical_match = name in (segment.get("unmatchedStudentNames") or [])
+            if not title_match and not historical_match:
+                continue
+            digest = hashlib.sha256(
+                f"{segment['sourceId']}:{segment['conversationId']}:{student['id']}".encode()
+            ).hexdigest()[:20]
+            suggestion_id = f"roster-bind-{digest}"
+            if suggestion_id in existing_by_id:
+                continue
+            suggestion = {
+                "id": suggestion_id,
+                "status": "pending",
+                "sourceId": segment.get("sourceId") or source_id,
+                "conversationId": segment["conversationId"],
+                "conversationTitle": segment["conversationTitle"],
+                "studentId": student["id"],
+                "studentBusinessId": student.get("studentId") or "",
+                "studentName": name,
+                "snapshotVersion": current["version"],
+                "reason": (
+                    "exact_name_in_conversation_title"
+                    if title_match else "exact_archived_identity_name"
+                ),
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+            }
+            if binding_mode == "auto_exact" and title_match:
+                save_source_identity_mapping(
+                    suggestion["sourceId"], suggestion["conversationId"],
+                    suggestion["conversationTitle"], student, current["version"],
+                )
+                suggestion["status"] = "auto_bound"
+                suggestion["resolvedAt"] = datetime.now(timezone.utc).isoformat()
+                automatic.append(suggestion)
+            else:
+                created.append(suggestion)
+            existing.append(suggestion)
+            existing_by_id[suggestion_id] = suggestion
+    save_setting("rosterBindingSuggestions", existing[-1000:])
+    return {
+        "newStudentCount": sum(
+            str(item.get("id") or "") not in previous_ids for item in current_students
+        ),
+        "suggestionsCreated": len(created),
+        "automaticBindingsCreated": len(automatic),
+    }
+
+
 def _directory_provider():
     stored = load_settings().get("studentTrack") or {}
     if stored.get("enabled"):
@@ -804,4 +1330,5 @@ def _model_profiles(stored: dict) -> list:
         "baseUrl": legacy.get("baseUrl"), "model": legacy.get("model"),
         "location": "cloud", "enabled": bool(legacy.get("cloudModelEnabled")),
         "timeoutSeconds": 60,
+        "reasoningEffort": legacy.get("reasoningEffort") or "none",
     }]

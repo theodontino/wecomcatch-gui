@@ -65,6 +65,11 @@ class ModelExtractionTest(unittest.TestCase):
             )
         self.assertEqual("high", result["confidence"])
         self.assertEqual(2, urlopen.call_count)
+        first_payload = json.loads(urlopen.call_args_list[0].args[0].data)
+        second_payload = json.loads(urlopen.call_args_list[1].args[0].data)
+        self.assertEqual(
+            first_payload["response_format"], second_payload["response_format"]
+        )
 
     def test_incremental_summary_requires_exact_new_message_evidence(self):
         keychain = Mock()

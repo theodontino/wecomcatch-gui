@@ -9,6 +9,54 @@ from wecomcatch import gui_database
 
 
 class GuiDatabaseTest(unittest.TestCase):
+    def test_unmatched_past_student_can_be_archived_as_a_retired_identity(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            snapshot = {
+                "version": "snapshot-retired", "source": "test", "scope": {},
+                "classes": [], "semesters": [], "sessions": [], "students": [],
+            }
+            package = {
+                "id": "pkg-retired-1", "sourceId": "source-1", "sourceWatermark": 1,
+                "conversation": {"id": "chat-1", "title": "教师工作台"},
+                "timeRange": {
+                    "start": "2025-01-01T09:00:00+08:00",
+                    "end": "2025-01-01T09:01:00+08:00",
+                },
+                "messages": [{"id": "message-1"}],
+                "fingerprint": "sha256:retired-1",
+            }
+            result = {
+                "decision": "student_related", "studentNames": [],
+                "unmatchedStudentNames": ["旧学生"],
+                "relevantMessageIds": ["message-1"],
+                "reasonCodes": ["name_not_in_directory"],
+                "classifier": "test", "modelProfileId": "local", "modelName": "small",
+            }
+            first = gui_database.save_triage_segment(package, result, snapshot)
+            self.assertEqual("pending_alignment", first["status"])
+            self.assertEqual(["旧学生"], first["unmatchedStudentNames"])
+
+            gui_database.archive_retired_student_identities([{
+                "studentName": "旧学生",
+                "lastMessageAt": "2025-01-01T09:01:00+08:00",
+            }], 6)
+            self.assertEqual(
+                "retired_archived",
+                gui_database.get_triage_segment("pkg-retired-1")["status"],
+            )
+            second = gui_database.save_triage_segment({
+                **package,
+                "id": "pkg-retired-2",
+                "sourceWatermark": 2,
+                "messages": [{"id": "message-2"}],
+                "fingerprint": "sha256:retired-2",
+            }, {
+                **result,
+                "relevantMessageIds": ["message-2"],
+            }, snapshot)
+            self.assertEqual("retired_archived", second["status"])
+
     def test_schema_initialization_is_safe_under_parallel_gui_requests(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
@@ -42,6 +90,30 @@ class GuiDatabaseTest(unittest.TestCase):
             self.assertEqual("student_out_of_scope", mappings[0]["status"])
             with self.assertRaisesRegex(ValueError, "50"):
                 gui_database.update_candidate_status([str(i) for i in range(51)], "ignored")
+
+    def test_roster_suggestion_mapping_is_remembered_without_unarchiving_segment(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            snapshot = {
+                "version": "snapshot-new-roster", "source": "test", "scope": {},
+                "classes": [], "semesters": [], "sessions": [],
+                "students": [{
+                    "id": "student-1", "studentId": "S001",
+                    "name": "张三", "classId": "class-1",
+                }],
+            }
+            gui_database.save_directory_snapshot(snapshot)
+            mapping = gui_database.save_source_identity_mapping(
+                "source-1", "chat-1", "张三家长",
+                snapshot["students"][0], snapshot["version"],
+            )
+            self.assertEqual("张三", mapping["studentName"])
+            self.assertEqual(
+                ["student-1"],
+                gui_database.remembered_student_ids(
+                    "source-1", "chat-1", "张三家长"
+                ),
+            )
 
     def test_confirmation_requires_mapping_session_summary_and_evidence(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -131,6 +203,7 @@ class GuiDatabaseTest(unittest.TestCase):
                 "summary": "待删除候选",
             })
             gui_database.save_setting("privacy", {"retentionDays": 90})
+            gui_database.save_triage_watermark("source-1", 42)
 
             self.assertEqual(
                 {
@@ -145,6 +218,15 @@ class GuiDatabaseTest(unittest.TestCase):
             self.assertEqual(
                 {"retentionDays": 90}, gui_database.load_settings()["privacy"]
             )
+            self.assertEqual(0, gui_database.get_triage_watermark("source-1"))
+
+    def test_triage_watermark_is_durable_and_monotonic(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            self.assertEqual(0, gui_database.get_triage_watermark("source-1"))
+            self.assertEqual(120, gui_database.save_triage_watermark("source-1", 120))
+            self.assertEqual(120, gui_database.save_triage_watermark("source-1", 80))
+            self.assertEqual(120, gui_database.get_triage_watermark("source-1"))
 
 
 if __name__ == "__main__":

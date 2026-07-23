@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type Json = Record<string, any>;
 type Page = "overview" | "sync" | "conversations" | "packages" | "pipeline" | "summaries" | "reports" | "settings" | "about";
@@ -146,25 +146,548 @@ function MessagePackages() {
   const [data,setData]=useState<Json|null>(null);
   useEffect(()=>{api('/api/v1/message-packages?limit=100&includeLowValue=true').then(setData)},[]);
   if(!data)return<Loading/>;
-  return <><PageTitle eyebrow="WCC 切段输出" title="待初筛消息包" description="按会话和上海时区切段，只做确定性清洗；不再使用数值价值分，语义判断在处理流水线完成。" />
-    <div className="amber-banner slim"><span>→</span><div><strong>等待轻量模型分流</strong><p>有正文的系统通知也会保留。模型只判断学生相关、其他重要、低价值或不确定，不提取 StudentTrack 业务字段。</p></div></div>
-    <div className="batch-bar"><span>全部片段等待语义初筛</span><span>契约 {data.contractVersion} · 水位 {data.nextWatermark} · 返回 {data.packages.length} 包</span></div>
+  return <><PageTitle eyebrow="WCC 切段输出" title="待初筛消息包" description="按会话和上海时区切段，只做确定性清洗；进入处理流水线后先执行 ST 花名册白名单。" />
+    <div className="amber-banner slim"><span>→</span><div><strong>先花名册门控，再轻量模型分流</strong><p>没有当前在册姓名或确认映射的片段直接归档；命中花名册后，模型只判断是否值得交给 ST，不提取业务字段。</p></div></div>
+    <div className="batch-bar"><span>等待花名册白名单初筛</span><span>契约 {data.contractVersion} · 水位 {data.nextWatermark} · 返回 {data.packages.length} 包</span></div>
     <div className="package-list">{data.packages.map((item:Json)=><article className="card package-card" key={item.id}><div className="card-head"><div><span className="eyebrow">{item.conversation.title}</span><h2>{item.messages.length} 条消息 · {item.timeRange.start?.slice(0,16).replace('T',' ')||'时间未知'}</h2></div><Pill tone="neutral">待初筛</Pill></div><div className="package-meta"><code>{item.id}</code><span>{item.classification.classifier}</span><span>{item.completeness.archiveStatus}</span></div><details><summary>查看原文与消息 ID</summary><div className="package-messages">{item.messages.map((message:Json)=><div key={message.id}><span>{message.sender||message.direction||'未知'} · {message.sentAt||message.timeContext||'时间未知'}</span><p>{message.content}</p><code>{message.id}</code></div>)}</div></details></article>)}{!data.packages.length&&<Empty title="当前没有待初筛消息包" body="完成同步后，新增消息段会显示在这里。"/>}</div>
   </>;
 }
 
-function Pipeline({notify}:{notify:(x:string)=>void}) {
-  const [items,setItems]=useState<Json[]>([]); const [directory,setDirectory]=useState<Json|null>(null); const [status,setStatus]=useState(''); const [alignments,setAlignments]=useState<Record<string,string>>({}); const [remember,setRemember]=useState<Record<string,boolean>>({}); const [running,setRunning]=useState(false);
-  const refresh=()=>Promise.all([api(`/api/v1/triage${status?`?status=${status}`:''}`),api('/api/v1/directory')]).then(([segments,roster])=>{setItems(segments);setDirectory(roster)}).catch((e)=>notify(e.message));
-  useEffect(()=>{refresh()},[status]);
-  const run=async()=>{setRunning(true);try{const result=await api('/api/v1/triage/run',{method:'POST',body:JSON.stringify({limit:100})});notify(`完成 ${result.processed} 个消息段的语义初筛`);refresh()}catch(e:any){notify(e.message)}finally{setRunning(false)}};
-  const align=async(item:Json)=>{const studentId=alignments[item.id];if(!studentId||!directory?.version)return notify('请选择学生');try{await api(`/api/v1/triage/${encodeURIComponent(item.id)}/align`,{method:'POST',body:JSON.stringify({studentIds:[studentId],snapshotVersion:directory.version,rememberSource:Boolean(remember[item.id]),identityKind:'conversation'})});notify(remember[item.id]?'姓名关系已确认并记住私聊来源':'当前消息段已完成姓名对齐');refresh()}catch(e:any){notify(e.message)}};
-  const deliver=async(item:Json)=>{try{const result=await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`,{method:'POST',body:'{}'});notify(result.status==='no_value'?'ST 未提取到长期事实':`已进入 ST 复核：${result.drafts?.length||0} 项`);refresh()}catch(e:any){notify(e.message)}};
-  const labels:Record<string,string>={pending_alignment:'待对齐',ready_delivery:'可交付 ST',other_review:'其他重要信息',needs_triage:'待人工分流',delivered:'已交付',archived_only:'仅归档'};
-  return <><PageTitle eyebrow="一页完成核心工作流" title="语义初筛 → 姓名对齐 → StudentTrack 复核" description="WCC 只做语义减负和唯一精确姓名对齐；ST 接手业务提取、课次选择和教师复核。" action={<button className="primary" disabled={running} onClick={run}>{running?'初筛运行中…':'处理新增消息'}</button>}/>
-    <div className="workflow-map card"><div className="workflow-stage passive"><strong>01 轻量 LLM 初筛</strong><p>学生相关 / 其他重要 / 低价值 / 不确定</p></div><span className="flow-arrow">→</span><div className="workflow-stage passive"><strong>02 唯一姓名对齐</strong><p>精确姓名自动绑定；重名和别名转人工</p></div><span className="flow-arrow">→</span><div className="workflow-stage passive"><strong>03 ST 自动提取</strong><p>沟通事实与证据进入教师复核，不直接入库</p></div></div>
-    <div className="batch-bar"><label>查看<select value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(labels).map(([value,label])=><option value={value} key={value}>{label}</option>)}</select></label><span>{items.length} 个消息段 · 未对齐内容不会发送给 ST</span></div>
-    <div className="review-list">{items.map(item=><article className="card review-card" key={item.id}><div className="review-main"><div className="review-meta"><Pill tone={item.status==='ready_delivery'?'green':item.status==='pending_alignment'||item.status==='needs_triage'?'amber':'blue'}>{labels[item.status]||item.status}</Pill><strong>{item.conversationTitle||'未命名会话'}</strong><span>{item.messageIds.length} 条消息</span><span>{item.semesterId?'已建议学期':'学期待 ST 复核'}</span></div><p className="review-summary">{item.decision} · {(item.reasonCodes||[]).join('、')||'没有附加原因'}</p><div className="review-meta">{item.students?.map((student:Json)=><Pill tone="green" key={student.id}>{student.name} · {student.studentId}</Pill>)}</div>{item.status==='pending_alignment'&&<div className="mapping-builder"><select value={alignments[item.id]||''} onChange={e=>setAlignments({...alignments,[item.id]:e.target.value})}><option value="">选择唯一学生…</option>{directory?.students?.map((student:Json)=><option key={student.id} value={student.id}>{student.name} · {student.studentId}</option>)}</select><label className="check-row"><input type="checkbox" checked={Boolean(remember[item.id])} onChange={e=>setRemember({...remember,[item.id]:e.target.checked})}/><span>这是私聊，记住会话关系</span></label><button className="secondary" onClick={()=>align(item)}>确认对齐</button></div>}</div>{item.status==='ready_delivery'&&<button className="primary" onClick={()=>deliver(item)}>交给 ST</button>}</article>)}{!items.length&&<Empty title="当前队列为空" body="配置初筛模型和 StudentTrack 接口后，点击“处理新增消息”。"/>}</div>
+type PipelineView = "triage" | "align" | "deliver" | "history";
+
+const pipelineStatusLabels: Record<string, string> = {
+  pending_alignment: "待姓名对齐",
+  ready_delivery: "可交付 ST",
+  other_review: "其他重要信息",
+  needs_triage: "模型未判定",
+  delivered: "已交付",
+  archived_only: "仅归档",
+  retired_archived: "过去学生 · 停止追踪",
+};
+
+const reasonLabels: Record<string, string> = {
+  student_specific_fact: "学生具体信息",
+  student_academic_update: "学习进展",
+  student_attendance: "出勤与请假",
+  student_assignment: "作业与任务",
+  operational_notice: "运营通知",
+  system_notice: "系统通知",
+  advertising: "推广信息",
+  generic_acknowledgement: "简单确认",
+  empty_or_attachment: "无正文或附件",
+  ambiguous_context: "上下文不足",
+  name_not_in_directory: "姓名不在当前目录",
+  past_student_archived: "过去学生已归档",
+  past_message_without_current_student: "过期且无当前在库学生",
+  not_in_current_roster: "未命中当前 ST 花名册，已直接归档",
+};
+
+function readableReasons(item: Json) {
+  const reasons = (item.reasonCodes || []).map((reason: string) => {
+    if (reason === "model_failed:ValueError") return "旧版姓名校验失败";
+    if (reason === "model_failed:JSONDecodeError" || reason === "model_failed:invalid_json") return "模型返回了非法 JSON";
+    if (reason === "model_failed:timeout") return "模型调用超时";
+    if (reason === "model_failed:connection") return "无法连接模型服务";
+    if (reason.startsWith("model_failed:http_")) return `模型服务 HTTP ${reason.slice(18)}`;
+    if (reason === "model_failed:invalid_message_reference") return "模型引用了无效消息";
+    if (reason === "model_failed:missing_evidence") return "模型没有返回证据消息";
+    if (reason === "model_failed:invalid_output") return "模型输出未通过校验";
+    if (reason.startsWith("model_failed")) return "模型调用失败";
+    return reasonLabels[reason] || "模型语义判断";
+  });
+  return [...new Set(reasons)].slice(0, 3);
+}
+
+function formatDuration(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "不到 1 分钟";
+  if (seconds < 60) return `约 ${Math.ceil(seconds)} 秒`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `约 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return `约 ${hours} 小时${rest ? ` ${rest} 分钟` : ""}`;
+}
+
+function Pipeline({ notify }: { notify: (x: string) => void }) {
+  const [items, setItems] = useState<Json[]>([]);
+  const [directory, setDirectory] = useState<Json | null>(null);
+  const [view, setView] = useState<PipelineView>("align");
+  const [historyStatus, setHistoryStatus] = useState("");
+  const [alignments, setAlignments] = useState<Record<string, string>>({});
+  const [remember, setRemember] = useState<Record<string, boolean>>({});
+  const [running, setRunning] = useState(false);
+  const [runProgress, setRunProgress] = useState<Json | null>(null);
+  const [pipelineStats, setPipelineStats] = useState<Json | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [selectedDeliveries, setSelectedDeliveries] = useState<string[]>([]);
+  const [deliveryProgress, setDeliveryProgress] = useState<Json | null>(null);
+  const [retrying, setRetrying] = useState("");
+  const [selectedRetries, setSelectedRetries] = useState<string[]>([]);
+  const [retryProgress, setRetryProgress] = useState<Json | null>(null);
+  const [archiveMonths, setArchiveMonths] = useState(6);
+  const [retiredData, setRetiredData] = useState<Json>({ items: [], archived: [] });
+  const [archivingRetired, setArchivingRetired] = useState(false);
+  const [rosterStatus, setRosterStatus] = useState<Json | null>(null);
+  const [scanningRoster, setScanningRoster] = useState(false);
+  const stopRequested = useRef(false);
+
+  const refresh = () => Promise.all([
+    api("/api/v1/triage"),
+    api("/api/v1/directory"),
+    api("/api/v1/triage/progress"),
+    api(`/api/v1/triage/retired-eligibility?thresholdMonths=${archiveMonths}`),
+    api("/api/v1/directory/refresh-status"),
+  ]).then(([segments, roster, progress, retired, rosterRefresh]) => {
+    setItems(segments);
+    setDirectory(roster);
+    setPipelineStats(progress);
+    setArchiveMonths(progress.archiveThresholdMonths || 6);
+    setRetiredData(retired);
+    setRosterStatus(rosterRefresh);
+    setHasMore(progress.remaining > 0);
+    return segments;
+  }).catch((error) => {
+    notify(error.message);
+    return [];
+  });
+
+  useEffect(() => { refresh(); }, []);
+  useEffect(() => {
+    api(`/api/v1/triage/retired-eligibility?thresholdMonths=${archiveMonths}`)
+      .then(setRetiredData)
+      .catch((error) => notify(error.message));
+  }, [archiveMonths]);
+
+  const counts = useMemo(() => items.reduce((result: Record<string, number>, item) => {
+    result[item.status] = (result[item.status] || 0) + 1;
+    return result;
+  }, {}), [items]);
+  const attentionCount = (counts.pending_alignment || 0) + (counts.needs_triage || 0);
+  const deliverableCount = counts.ready_delivery || 0;
+  const suggestedView: PipelineView = attentionCount ? "align" : deliverableCount ? "deliver" : "triage";
+
+  useEffect(() => {
+    if (!items.length) return;
+    setView((current) => current === "align" && !attentionCount ? suggestedView : current);
+  }, [items.length, attentionCount, suggestedView]);
+
+  const runTriage = async () => {
+    const latestStats = pipelineStats || await api("/api/v1/triage/progress");
+    if (!latestStats.remaining) return notify("当前归档已经全部完成初筛");
+    const target = Math.min(100, latestStats.remaining);
+    const chunkSize = 5;
+    const startedAt = Date.now();
+    stopRequested.current = false;
+    setRunning(true);
+    setView("triage");
+    setRunProgress({
+      completed: 0,
+      target,
+      phase: "准备模型与学生目录",
+      percent: latestStats.total ? Math.round((latestStats.processed / latestStats.total) * 100) : 0,
+      overallProcessed: latestStats.processed,
+      overallTotal: latestStats.total,
+      remaining: latestStats.remaining,
+      etaSeconds: latestStats.remaining * latestStats.baselineSecondsPerItem,
+    });
+    let completed = 0;
+    let more = true;
+    try {
+      while (completed < target && more && !stopRequested.current) {
+        setRunProgress({
+          completed,
+          target,
+          phase: completed ? "继续读取增量消息并进行语义初筛" : "读取增量消息并进行语义初筛",
+          percent: latestStats.total ? Math.round(((latestStats.processed + completed) / latestStats.total) * 100) : 0,
+        });
+        const result = await api("/api/v1/triage/run", {
+          method: "POST",
+          body: JSON.stringify({ limit: Math.min(chunkSize, target - completed) }),
+        });
+        completed += result.processed || 0;
+        more = Boolean(result.hasMore);
+        setHasMore(more);
+        const secondsPerItem = completed
+          ? (Date.now() - startedAt) / 1000 / completed
+          : latestStats.baselineSecondsPerItem;
+        const overallProcessed = latestStats.processed + completed;
+        const remaining = Math.max(0, latestStats.remaining - completed);
+        setPipelineStats({ ...latestStats, processed: overallProcessed, remaining });
+        setRunProgress({
+          completed,
+          target,
+          phase: more ? "本批结果已保存" : "已追平当前归档",
+          percent: latestStats.total ? Math.round((overallProcessed / latestStats.total) * 100) : 100,
+          overallProcessed,
+          overallTotal: latestStats.total,
+          remaining,
+          etaSeconds: remaining * secondsPerItem,
+          secondsPerItem,
+        });
+        if (!result.processed) break;
+      }
+      const latest = await refresh();
+      const unresolved = latest.filter((item: Json) =>
+        item.status === "pending_alignment" || item.status === "needs_triage"
+      ).length;
+      notify(stopRequested.current
+        ? `已在安全检查点停止，本次完成 ${completed} 个消息段`
+        : `初筛完成 ${completed} 个消息段${more ? "，仍有后续增量" : "，已追平归档"}`);
+      if (unresolved) setView("align");
+      else if (latest.some((item: Json) => item.status === "ready_delivery")) setView("deliver");
+    } catch (error: any) {
+      setRunProgress((old: Json) => ({ ...old, phase: `已停止：${error.message}`, failed: true }));
+      notify(error.message);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const align = async (item: Json) => {
+    const studentId = alignments[item.id];
+    if (!studentId || !directory?.version) return notify("请先选择学生");
+    try {
+      await api(`/api/v1/triage/${encodeURIComponent(item.id)}/align`, {
+        method: "POST",
+        body: JSON.stringify({
+          studentIds: [studentId],
+          snapshotVersion: directory.version,
+          rememberSource: Boolean(remember[item.id]),
+          identityKind: "conversation",
+        }),
+      });
+      notify(remember[item.id] ? "已确认姓名并记住这个私聊会话" : "当前消息段已完成姓名对齐");
+      refresh();
+    } catch (error: any) {
+      notify(error.message);
+    }
+  };
+
+  const retryTriage = async (item: Json) => {
+    setRetrying(item.id);
+    try {
+      const result = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/retry`, {
+        method: "POST",
+        body: "{}",
+      });
+      await refresh();
+      notify(result.status === "needs_triage"
+        ? "模型仍无法稳定判定，项目继续安全保留"
+        : `重新初筛完成：${pipelineStatusLabels[result.status] || result.status}`);
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setRetrying("");
+    }
+  };
+
+  const retrySelected = async () => {
+    if (!selectedRetries.length) return notify("请先勾选要重新初筛的项目");
+    const selected = items.filter((item) => selectedRetries.includes(item.id)).slice(0, 50);
+    setRetryProgress({ completed: 0, total: selected.length, resolved: 0, failed: 0 });
+    let resolved = 0;
+    let failed = 0;
+    for (let index = 0; index < selected.length; index += 1) {
+      try {
+        const result = await api(`/api/v1/triage/${encodeURIComponent(selected[index].id)}/retry`, {
+          method: "POST",
+          body: "{}",
+        });
+        if (result.status !== "needs_triage") resolved += 1;
+      } catch {
+        failed += 1;
+      }
+      setRetryProgress({ completed: index + 1, total: selected.length, resolved, failed });
+    }
+    setSelectedRetries([]);
+    await refresh();
+    notify(`批量重试完成：${resolved} 项已重新分类${failed ? `，${failed} 项调用失败` : ""}`);
+  };
+
+  const archiveEligibleRetired = async () => {
+    const eligible = (retiredData.items || []).filter((item: Json) => item.eligible);
+    if (!eligible.length) return notify("当前没有同时满足时间和目录条件的过去学生");
+    setArchivingRetired(true);
+    try {
+      const result = await api("/api/v1/triage/archive-retired", {
+        method: "POST",
+        body: JSON.stringify({
+          studentNames: eligible.map((item: Json) => item.studentName),
+          thresholdMonths: archiveMonths,
+        }),
+      });
+      await refresh();
+      notify(`已归档 ${result.archivedNames} 名过去学生；历史原文仍保留`);
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setArchivingRetired(false);
+    }
+  };
+
+  const changeArchiveMonths = async (months: number) => {
+    try {
+      await api("/api/v1/triage/archive-policy", {
+        method: "POST",
+        body: JSON.stringify({ thresholdMonths: months }),
+      });
+      setArchiveMonths(months);
+      setPipelineStats((old: Json) => old ? { ...old, archiveThresholdMonths: months } : old);
+      notify(`旧消息程序初筛阈值已改为 ${months} 个月`);
+    } catch (error: any) {
+      notify(error.message);
+    }
+  };
+
+  const scanRoster = async () => {
+    setScanningRoster(true);
+    try {
+      const result = await api("/api/v1/directory/refresh", {
+        method: "POST",
+        body: "{}",
+      });
+      await refresh();
+      notify(`花名册扫描完成：${result.studentCount} 名在册学生，新增 ${result.newStudentCount} 名，生成 ${result.suggestionsCreated || 0} 条绑定建议${result.automaticBindingsCreated ? `，自动绑定 ${result.automaticBindingsCreated} 条` : ""}`);
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setScanningRoster(false);
+    }
+  };
+
+  const acceptRosterSuggestion = async (suggestion: Json) => {
+    try {
+      await api(`/api/v1/directory/binding-suggestions/${encodeURIComponent(suggestion.id)}/accept`, {
+        method: "POST",
+        body: "{}",
+      });
+      await refresh();
+      notify(`已将“${suggestion.conversationTitle}”绑定到 ${suggestion.studentName}`);
+    } catch (error: any) {
+      notify(error.message);
+    }
+  };
+
+  const deliverOne = async (item: Json, quiet = false) => {
+    const result = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (!quiet) {
+      notify(result.status === "no_value"
+        ? "ST 未提取到需要长期保留的事实"
+        : `已进入 ST 教师复核：${result.drafts?.length || 0} 项`);
+      refresh();
+    }
+    return result;
+  };
+
+  const deliverSelected = async () => {
+    if (!selectedDeliveries.length) return notify("请先勾选要交付的消息段");
+    const selected = items.filter((item) => selectedDeliveries.includes(item.id));
+    setDeliveryProgress({ completed: 0, total: selected.length, failed: 0 });
+    let failed = 0;
+    for (let index = 0; index < selected.length; index += 1) {
+      try {
+        await deliverOne(selected[index], true);
+      } catch {
+        failed += 1;
+      }
+      setDeliveryProgress({ completed: index + 1, total: selected.length, failed });
+    }
+    setSelectedDeliveries([]);
+    await refresh();
+    notify(`交付完成 ${selected.length - failed} 项${failed ? `，失败 ${failed} 项` : ""}`);
+  };
+
+  const visibleItems = useMemo(() => {
+    if (view === "align") {
+      return items.filter((item) =>
+        item.status === "pending_alignment" || item.status === "needs_triage"
+      );
+    }
+    if (view === "deliver") return items.filter((item) => item.status === "ready_delivery");
+    if (view === "history") {
+      return historyStatus ? items.filter((item) => item.status === historyStatus) : items;
+    }
+    return [];
+  }, [items, view, historyStatus]);
+
+  const viewTitle = view === "align" ? "需要你确认"
+    : view === "deliver" ? "等待交给 StudentTrack"
+      : view === "history" ? "全部处理记录" : "运行语义初筛";
+  const viewHelp = view === "align"
+    ? "这里只显示无法自动完成的项目。姓名明确时确认学生；模型失败项保留在此，不会自动发给 ST。"
+    : view === "deliver"
+      ? "这些消息段已经完成唯一姓名对齐。可逐项交付，也可勾选后批量交给 ST 生成教师复核草稿。"
+      : view === "history"
+        ? "历史记录用于追溯，不要求逐项操作。"
+        : "初筛只做四类分流，不生成 StudentTrack 业务记录。你可以运行一批，也可以停在当前检查点。";
+
+  return <>
+    <PageTitle
+      eyebrow="工作台"
+      title="今天从哪里开始？"
+      description="三个步骤彼此独立。先选你现在想做的事情，页面下方只显示对应操作。"
+      action={<Pill tone={attentionCount ? "amber" : deliverableCount ? "green" : "blue"}>
+        {attentionCount ? `建议先处理 ${attentionCount} 个待确认项`
+          : deliverableCount ? `下一步：交付 ${deliverableCount} 项`
+            : "下一步：检查新增消息"}
+      </Pill>}
+    />
+
+    <section className="pipeline-actions">
+      <button className={`pipeline-action ${view === "triage" ? "active" : ""}`} onClick={() => setView("triage")}>
+        <span className="pipeline-action-number">01</span>
+        <div className="pipeline-action-icon">⌁</div>
+        <div><strong>筛选新增消息</strong><p>先过 ST 花名册白名单，再调用轻量模型。</p></div>
+        <span className="pipeline-action-count">{pipelineStats ? `${pipelineStats.processed} / ${pipelineStats.total} 已处理` : `${items.length} 已处理`}</span>
+        <b>{view === "triage" ? "正在查看" : "打开"} →</b>
+      </button>
+      <button className={`pipeline-action ${view === "align" ? "active" : ""}`} onClick={() => setView("align")}>
+        <span className="pipeline-action-number">02</span>
+        <div className="pipeline-action-icon amber">◎</div>
+        <div><strong>处理未自动完成的项目</strong><p>确认重名、无匹配或模型未判定的内容。</p></div>
+        <span className={`pipeline-action-count ${attentionCount ? "attention" : ""}`}>{attentionCount} 待处理</span>
+        <b>{view === "align" ? "正在查看" : "打开"} →</b>
+      </button>
+      <button className={`pipeline-action ${view === "deliver" ? "active" : ""}`} onClick={() => setView("deliver")}>
+        <span className="pipeline-action-number">03</span>
+        <div className="pipeline-action-icon green">⇥</div>
+        <div><strong>交给 StudentTrack 复核</strong><p>仅交付已对齐内容，由 ST 提取业务事实。</p></div>
+        <span className="pipeline-action-count">{deliverableCount} 可交付</span>
+        <b>{view === "deliver" ? "正在查看" : "打开"} →</b>
+      </button>
+    </section>
+
+    <section className="pipeline-workspace card">
+      <div className="pipeline-workspace-head">
+        <div><span className="eyebrow">{view === suggestedView ? "推荐下一步" : "独立步骤"}</span><h2>{viewTitle}</h2><p>{viewHelp}</p></div>
+        <button className="text-button" onClick={() => setView(view === "history" ? suggestedView : "history")}>
+          {view === "history" ? "返回推荐步骤" : "查看全部记录"}
+        </button>
+      </div>
+
+      {view === "triage" && <div className="roster-gate">
+        <div>
+          <span className="eyebrow">Student Track 白名单</span>
+          <h3>只筛选当前花名册学生</h3>
+          <p>唯一姓名或已确认映射命中花名册后才调用轻量模型；未命中的消息段直接归档，不消耗模型调用。重名仍进入人工确认。</p>
+        </div>
+        <div className="roster-gate-stats">
+          <span><small>当前花名册</small><strong>{rosterStatus?.studentCount || directory?.students?.length || 0}</strong></span>
+          <span><small>待确认建议</small><strong>{rosterStatus?.pendingSuggestionCount || 0}</strong></span>
+          <span><small>最近扫描</small><strong>{rosterStatus?.lastSuccessfulAt ? new Date(rosterStatus.lastSuccessfulAt).toLocaleString() : "尚未扫描"}</strong></span>
+        </div>
+        <button className="secondary" disabled={scanningRoster} onClick={scanRoster}>{scanningRoster ? "正在读取 ST 花名册…" : "立即扫描花名册"}</button>
+        {rosterStatus?.lastError && <div className="inline-note warning-note">上次自动扫描失败：{rosterStatus.lastError}</div>}
+        {(rosterStatus?.suggestions || []).filter((item: Json) => item.status === "pending").slice(0, 10).map((suggestion: Json) =>
+          <div className="roster-suggestion" key={suggestion.id}>
+            <div><strong>{suggestion.conversationTitle}</strong><p>历史归档身份与新增学生“{suggestion.studentName} · {suggestion.studentBusinessId}”精确同名</p></div>
+            <button className="warning" onClick={() => acceptRosterSuggestion(suggestion)}>确认绑定</button>
+          </div>
+        )}
+      </div>}
+
+      {view === "triage" && <div className="triage-runner">
+        <div className="runner-copy">
+          <span className="runner-kicker">每批最多处理 100 个消息段</span>
+          <h3>{running ? "正在处理增量消息" : runProgress ? runProgress.phase : "准备运行一批语义初筛"}</h3>
+          <p>程序先执行花名册白名单：没有唯一在册姓名、已确认映射或重名候选的消息段直接归档，不调用模型；命中后才进入 LLM。系统每 5 项保存一次检查点。</p>
+          <div className="button-row">
+            <button className="primary" disabled={running} onClick={runTriage}>{hasMore ? "继续下一批" : "开始处理新增消息"}</button>
+            {running && <button className="warning" onClick={() => { stopRequested.current = true; }}>完成当前小批后停止</button>}
+          </div>
+        </div>
+        <div className={`runner-progress ${runProgress?.failed ? "failed" : ""}`}>
+          <div className="triage-stat-grid">
+            <span><small>总量</small><strong>{runProgress?.overallTotal ?? pipelineStats?.total ?? "—"}</strong></span>
+            <span><small>已处理</small><strong>{runProgress?.overallProcessed ?? pipelineStats?.processed ?? "—"}</strong></span>
+            <span><small>剩余</small><strong>{runProgress?.remaining ?? pipelineStats?.remaining ?? "—"}</strong></span>
+            <span><small>预计时间</small><strong className="eta">{formatDuration(runProgress?.etaSeconds ?? ((pipelineStats?.remaining || 0) * (pipelineStats?.baselineSecondsPerItem || 3)))}</strong></span>
+          </div>
+          <div className="runner-progress-top"><strong>{runProgress?.phase || "等待启动"}</strong><span>{runProgress?.percent ?? (pipelineStats?.total ? Math.round((pipelineStats.processed / pipelineStats.total) * 100) : 0)}%</span></div>
+          <div className="progress large"><i style={{ width: `${runProgress?.percent ?? (pipelineStats?.total ? Math.round((pipelineStats.processed / pipelineStats.total) * 100) : 0)}%` }} /></div>
+          <div className="runner-progress-meta"><span>本批完成 <b>{runProgress?.completed || 0}</b> / {runProgress?.target || Math.min(100, pipelineStats?.remaining || 100)}</span><span>{runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
+        </div>
+      </div>}
+
+      {view === "align" && visibleItems.some((item) => item.status === "needs_triage") && <div className="queue-toolbar">
+        <label><input type="checkbox" checked={selectedRetries.length > 0 && selectedRetries.length === Math.min(50, visibleItems.filter((item) => item.status === "needs_triage").length)} onChange={() => setSelectedRetries(selectedRetries.length ? [] : visibleItems.filter((item) => item.status === "needs_triage").slice(0, 50).map((item) => item.id))} />已选 {selectedRetries.length} / 50 个待重试项</label>
+        <div className="queue-toolbar-actions">
+          {retryProgress && <span>重试 {retryProgress.completed}/{retryProgress.total} · 已重新分类 {retryProgress.resolved}{retryProgress.failed ? ` · 调用失败 ${retryProgress.failed}` : ""}</span>}
+          <button className="warning" disabled={!selectedRetries.length || Boolean(retryProgress && retryProgress.completed < retryProgress.total)} onClick={retrySelected}>批量重新初筛</button>
+        </div>
+      </div>}
+
+      {view === "align" && <div className="retired-policy">
+        <div>
+          <span className="eyebrow">过去学生清理</span>
+          <h3>归档已停止追踪的学生</h3>
+          <p>只处理“最后一次相关对话早于阈值”且“姓名不在当前 Student Track 目录”的身份。历史消息保留，之后同名内容自动归档。</p>
+        </div>
+        <label>程序初筛与停止追踪阈值<select value={archiveMonths} onChange={(event) => changeArchiveMonths(Number(event.target.value))}><option value={6}>6 个月未联系</option><option value={3}>3 个月未联系</option></select></label>
+        <div className="retired-policy-stats">
+          <span><strong>{(retiredData.items || []).filter((item: Json) => item.eligible).length}</strong> 符合条件</span>
+          <span><strong>{(retiredData.archived || []).length}</strong> 已停止追踪</span>
+        </div>
+        <button className="warning" disabled={archivingRetired || !(retiredData.items || []).some((item: Json) => item.eligible)} onClick={archiveEligibleRetired}>{archivingRetired ? "正在归档…" : "统一归档符合条件的学生"}</button>
+        {(retiredData.items || []).some((item: Json) => item.eligible) && <div className="retired-preview">将归档：{(retiredData.items || []).filter((item: Json) => item.eligible).slice(0, 16).map((item: Json) => `${item.studentName}（最后 ${new Date(item.lastMessageAt).toLocaleDateString()}）`).join("、")}{(retiredData.items || []).filter((item: Json) => item.eligible).length > 16 ? "…" : ""}</div>}
+      </div>}
+
+      {view === "deliver" && visibleItems.length > 0 && <div className="queue-toolbar">
+        <label><input type="checkbox" checked={selectedDeliveries.length === visibleItems.length} onChange={() => setSelectedDeliveries(selectedDeliveries.length ? [] : visibleItems.slice(0, 50).map((item) => item.id))} />已选 {selectedDeliveries.length} / 50</label>
+        <div className="queue-toolbar-actions">
+          {deliveryProgress && <span>交付 {deliveryProgress.completed}/{deliveryProgress.total}{deliveryProgress.failed ? ` · ${deliveryProgress.failed} 失败` : ""}</span>}
+          <button className="primary" disabled={!selectedDeliveries.length || Boolean(deliveryProgress && deliveryProgress.completed < deliveryProgress.total)} onClick={deliverSelected}>批量交给 ST</button>
+        </div>
+      </div>}
+
+      {view === "history" && <div className="queue-toolbar">
+        <label>状态<select value={historyStatus} onChange={(event) => setHistoryStatus(event.target.value)}><option value="">全部记录</option>{Object.entries(pipelineStatusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <span>{visibleItems.length} 个消息段</span>
+      </div>}
+
+      {view !== "triage" && <div className="pipeline-queue">
+        {visibleItems.map((item) => {
+          const selected = selectedDeliveries.includes(item.id);
+          const retrySelected = selectedRetries.includes(item.id);
+          const reasons = readableReasons(item);
+          return <article className={`pipeline-item ${selected || retrySelected ? "selected" : ""}`} key={item.id}>
+            {view === "deliver" && <input type="checkbox" checked={selected} onChange={() => setSelectedDeliveries((old) => old.includes(item.id) ? old.filter((id) => id !== item.id) : old.length < 50 ? [...old, item.id] : old)} />}
+            {view === "align" && item.status === "needs_triage" && <input type="checkbox" checked={retrySelected} onChange={() => setSelectedRetries((old) => old.includes(item.id) ? old.filter((id) => id !== item.id) : old.length < 50 ? [...old, item.id] : old)} />}
+            <div className="pipeline-item-main">
+              <div className="review-meta">
+                <Pill tone={item.status === "ready_delivery" ? "green" : item.status === "pending_alignment" || item.status === "needs_triage" ? "amber" : "blue"}>{pipelineStatusLabels[item.status] || item.status}</Pill>
+                <strong>{item.conversationTitle || "未命名会话"}</strong>
+                <span>{item.messageIds.length} 条消息</span>
+                <span>{item.semesterId ? "已建议学期" : "课次与学期由 ST 复核"}</span>
+              </div>
+              <p className="pipeline-item-reason">{reasons.join(" · ") || "没有附加判断依据"}</p>
+              <div className="review-meta">{item.students?.map((student: Json) => <Pill tone="green" key={student.id}>{student.name} · {student.studentId}</Pill>)}</div>
+              {item.unmatchedStudentNames?.length > 0 && <div className="review-meta unmatched-names"><span>未入库姓名</span>{item.unmatchedStudentNames.map((name: string) => <Pill tone="amber" key={name}>{name}</Pill>)}</div>}
+              {item.status === "pending_alignment" && <div className="pipeline-align">
+                <select value={alignments[item.id] || ""} onChange={(event) => setAlignments({ ...alignments, [item.id]: event.target.value })}>
+                  <option value="">选择唯一学生…</option>
+                  {directory?.students?.map((student: Json) => <option key={student.id} value={student.id}>{student.name} · {student.studentId}</option>)}
+                </select>
+                <label><input type="checkbox" checked={Boolean(remember[item.id])} onChange={(event) => setRemember({ ...remember, [item.id]: event.target.checked })} />记住这个私聊会话</label>
+                <button className="secondary" onClick={() => align(item)}>确认姓名</button>
+              </div>}
+              {item.status === "needs_triage" && <div className="retry-row">
+                <div className="inline-note">模型未能稳定判定，这项已安全保留且不会交付。可以只重试这一项，不影响其他结果。</div>
+                <button className="warning" disabled={retrying === item.id} onClick={() => retryTriage(item)}>{retrying === item.id ? "重新初筛中…" : "重新初筛这一项"}</button>
+              </div>}
+            </div>
+            {view === "deliver" && <button className="secondary" onClick={() => deliverOne(item)}>单独交付</button>}
+          </article>;
+        })}
+        {!visibleItems.length && <Empty
+          title={view === "align" ? "没有需要人工确认的项目" : view === "deliver" ? "当前没有可交付项目" : "没有符合条件的记录"}
+          body={view === "align" ? "姓名明确的消息段会自动进入可交付队列。" : view === "deliver" ? "先运行初筛，并完成必要的姓名对齐。" : "尝试切换状态筛选。"}
+        />}
+      </div>}
+    </section>
   </>;
 }
 
@@ -184,14 +707,14 @@ function Mappings({ notify }: { notify: (x: string) => void }) {
 
 function Summaries({ notify }: { notify: (x: string) => void }) {
   const [targets,setTargets]=useState<Json[]>([]); const [settings,setSettings]=useState<Json>({}); const [selected,setSelected]=useState<string[]>([]); const [query,setQuery]=useState(''); const [scope,setScope]=useState('new'); const [fromDate,setFromDate]=useState(''); const [toDate,setToDate]=useState(''); const [force,setForce]=useState(false); const [ack,setAck]=useState(false); const [plan,setPlan]=useState<Json|null>(null); const [task,setTask]=useState<Json|null>(null);
-  const refresh=()=>Promise.all([api('/api/v1/summaries/targets?limit=500'),api('/api/v1/settings'),api('/api/v1/overview')]).then(([t,s,o])=>{setTargets(t);setSettings({...s.model,keychainConfigured:s.keychainConfigured});const running=(o.tasks||[]).find((x:Json)=>x.command==='summarize-batch'&&x.status==='running');if(running)setTask(running)});
+  const refresh=()=>Promise.all([api('/api/v1/summaries/targets?limit=500'),api('/api/v1/settings'),api('/api/v1/overview')]).then(([t,s,o])=>{setTargets(t);setSettings({...s.model,keychainConfigured:s.keychainConfigured,authenticationRequired:s.modelAuthenticationRequired});const running=(o.tasks||[]).find((x:Json)=>x.command==='summarize-batch'&&x.status==='running');if(running)setTask(running)});
   useEffect(()=>{refresh();const source=new EventSource('/api/v1/events');source.addEventListener('task',(event)=>{const next=JSON.parse((event as MessageEvent).data);if(next.command==='summarize-batch'){setTask(next);if(next.status!=='running')refresh()}});return()=>source.close()},[]);
   const filtered=targets.filter(item=>{const hay=`${item.conversationTitle} ${item.subtitle||''}`.toLowerCase();const day=(item.lastMessageAt||'').slice(0,10);return hay.includes(query.toLowerCase())&&(scope!=='new'||item.newMessageCount>0)&&(!fromDate||day>=fromDate)&&(!toDate||day<=toDate)});
   const visibleTargets=filtered.slice(0,100);
   const toggle=(id:string)=>setSelected(old=>old.includes(id)?old.filter(x=>x!==id):old.length>=50?(notify('每批最多 50 个会话'),old):[...old,id]);
   const selectVisible=()=>setSelected(filtered.slice(0,50).map(x=>x.conversationId));
   const preview=async()=>{if(!selected.length)return notify('请先选择会话');try{setPlan(await api('/api/v1/summaries/plan',{method:'POST',body:JSON.stringify({conversationIds:selected,force,startDate:fromDate})}))}catch(e:any){notify(e.message)}};
-  const start=async()=>{if(!selected.length)return notify('请先选择会话');if(!settings.cloudModelEnabled||!settings.keychainConfigured)return notify('请先在设置中启用模型并配置 Keychain 密钥');if(!ack)return notify('请确认本批消息正文的数据边界');try{const next=await api('/api/v1/summaries/batch',{method:'POST',body:JSON.stringify({conversationIds:selected,force,startDate:fromDate,acknowledgeExternalData:ack})});setTask(next);notify(`已启动 ${selected.length} 个会话的增量摘要`)}catch(e:any){notify(e.message)}};
+  const start=async()=>{if(!selected.length)return notify('请先选择会话');if(!settings.cloudModelEnabled)return notify('请先在设置中启用模型');if(settings.authenticationRequired&&!settings.keychainConfigured)return notify('远端模型需要先配置 Keychain 密钥');if(!ack)return notify('请确认本批消息正文的数据边界');try{const next=await api('/api/v1/summaries/batch',{method:'POST',body:JSON.stringify({conversationIds:selected,force,startDate:fromDate,acknowledgeExternalData:ack})});setTask(next);notify(`已启动 ${selected.length} 个会话的增量摘要`)}catch(e:any){notify(e.message)}};
   const retryFailures=()=>{const ids=(task?.failures||[]).map((x:Json)=>x.conversationId).slice(0,50);setSelected(ids);setPlan(null);notify(`已重新选择 ${ids.length} 个失败会话`)};
   const selectedMessages=targets.filter(x=>selected.includes(x.conversationId)).reduce((sum,x)=>sum+(x.newMessageCount||0),0);
   return <><PageTitle eyebrow="附加工具 · 不进入交付契约" title="批量增量摘要" description="可选地按会话水位摘要新增消息；它不参与候选消息包筛选，也不承担 StudentTrack 业务提取。" action={<div className="button-row"><button className="secondary" onClick={preview}>影响预览</button><button className="warning" disabled={task?.status==='running'} onClick={start}>{task?.status==='running'?'摘要运行中…':'启动所选摘要'}</button></div>} />
@@ -211,7 +734,7 @@ function Reports({notify}:{notify:(x:string)=>void}) {
 
 function Extract({ notify }: { notify: (x: string) => void }) {
   const [conversations,setConversations]=useState<Json[]>([]); const [mappings,setMappings]=useState<Json[]>([]); const [modelSettings,setModelSettings]=useState<Json>({cloudModelEnabled:false}); const [conversationId,setConversationId]=useState(''); const [messages,setMessages]=useState<Json[]>([]); const [selected,setSelected]=useState<string[]>([]); const [summary,setSummary]=useState(''); const [sessionCode,setSessionCode]=useState(''); const [directory,setDirectory]=useState<Json|null>(null); const [runningModel,setRunningModel]=useState(false);
-  useEffect(()=>{ Promise.all([api('/api/v1/conversations?limit=250'),api('/api/v1/mappings'),api('/api/v1/settings')]).then(([c,m,s])=>{setConversations(c);setMappings(m);setModelSettings({...s.model,keychainConfigured:s.keychainConfigured});}); },[]);
+  useEffect(()=>{ Promise.all([api('/api/v1/conversations?limit=250'),api('/api/v1/mappings'),api('/api/v1/settings')]).then(([c,m,s])=>{setConversations(c);setMappings(m);setModelSettings({...s.model,keychainConfigured:s.keychainConfigured,authenticationRequired:s.modelAuthenticationRequired});}); },[]);
   const choose=async(id:string)=>{ setConversationId(id); setSelected([]); setMessages(id ? await api(`/api/v1/conversations/${encodeURIComponent(id)}/messages?limit=200`) : []); const mapping=mappings.find(x=>x.conversationId===id); if(mapping) { const snap=await api(`/api/v1/directory?classId=`); setDirectory(snap); } };
   const mapping=mappings.find(x=>x.conversationId===conversationId && x.status==='valid'); const conversation=conversations.find(x=>x.id===conversationId);
   const create=async()=>{ if(!mapping) return notify('请先完成人工联系人映射'); if(!conversation) return notify('请选择会话'); if(!selected.length||!summary.trim()||!sessionCode) return notify('请选择证据、课次并填写事实摘要'); const evidence=messages.filter(m=>selected.includes(m.id)).map(m=>({messageId:m.id,quote:m.content.slice(0,160)})); try{await api('/api/v1/candidates',{method:'POST',body:JSON.stringify({conversationId,conversationTitle:conversation.title,studentId:mapping.studentId,studentBusinessId:mapping.studentBusinessId,studentName:mapping.studentName,sessionCode,occurredAt:messages.find(m=>m.id===selected.at(-1))?.sent_at,summary,evidence,sourceMessageIds:selected,confidence:'high',snapshotVersion:mapping.snapshotVersion,modelProvider:'deterministic',modelName:'evidence-composer',modelVersion:'local',extractionVersion:'1'})}); setSummary('');setSelected([]);notify('候选已进入待复核队列');}catch(e:any){notify(e.message)}};
@@ -219,7 +742,7 @@ function Extract({ notify }: { notify: (x: string) => void }) {
   return <><PageTitle eyebrow="候选生成" title="模型提取" description="确定性证据编排默认可用；已配置的云端模型仅在你显式启动时调用。" />
     <div className="amber-banner slim"><span>i</span><div><strong>证据优先</strong><p>摘要必须能由所选消息直接支持。启用云端模型前，请先在设置中阅读数据边界。</p></div></div>
     <div className="extract-grid"><div className="card"><div className="card-head"><div><span className="eyebrow">1 · 范围</span><h2>选择会话与证据</h2></div>{mapping ? <Pill tone="green">已映射 {mapping.studentName}</Pill> : <Pill tone="amber">待映射</Pill>}</div><label>会话<select value={conversationId} onChange={(e)=>choose(e.target.value)}><option value="">选择已归档会话…</option>{conversations.map(c=><option value={c.id} key={c.id}>{c.title}</option>)}</select></label><div className="evidence-picker">{messages.map(m=><label className={selected.includes(m.id)?'checked':''} key={m.id}><input type="checkbox" checked={selected.includes(m.id)} onChange={()=>setSelected(old=>old.includes(m.id)?old.filter(x=>x!==m.id):[...old,m.id])}/><div><span>{m.sender||'未知'} · {m.sent_at||m.time_context||'时间未知'}</span><p>{m.content}</p></div></label>)}</div></div>
-      <div className="card candidate-composer"><div className="card-head"><div><span className="eyebrow">2 · 候选</span><h2>编排事实摘要</h2></div><Pill tone="blue">{selected.length} 条证据</Pill></div><label>课次代码<input value={sessionCode} onChange={(e)=>setSessionCode(e.target.value)} placeholder="例如 2026-S1-C01-08" list="session-codes" /></label><datalist id="session-codes">{directory?.sessions?.map((s:Json)=><option key={s.id} value={s.code}>{s.date}</option>)}</datalist><label>事实摘要<textarea rows={9} value={summary} onChange={(e)=>setSummary(e.target.value)} placeholder="只写证据中明确出现的事实，不推断学生身份或未表达的意图。" /></label><div className="impact-box"><span>✦</span><p>{modelSettings.cloudModelEnabled?'手动候选不调用网络；模型按钮会将所选正文发送到已配置服务。':'云端模型已关闭；下方只能创建本机手动候选。'}</p></div><div className="button-stack"><button className="primary full" onClick={create}>生成手动候选</button><button className="warning full" disabled={!modelSettings.cloudModelEnabled||!modelSettings.keychainConfigured||runningModel} onClick={runModel}>{runningModel?'模型提取与证据校验中…':'使用已配置模型'}</button></div></div></div>
+      <div className="card candidate-composer"><div className="card-head"><div><span className="eyebrow">2 · 候选</span><h2>编排事实摘要</h2></div><Pill tone="blue">{selected.length} 条证据</Pill></div><label>课次代码<input value={sessionCode} onChange={(e)=>setSessionCode(e.target.value)} placeholder="例如 2026-S1-C01-08" list="session-codes" /></label><datalist id="session-codes">{directory?.sessions?.map((s:Json)=><option key={s.id} value={s.code}>{s.date}</option>)}</datalist><label>事实摘要<textarea rows={9} value={summary} onChange={(e)=>setSummary(e.target.value)} placeholder="只写证据中明确出现的事实，不推断学生身份或未表达的意图。" /></label><div className="impact-box"><span>✦</span><p>{modelSettings.cloudModelEnabled?'手动候选不调用模型；模型按钮会将所选正文发送到已配置服务。':'模型已关闭；下方只能创建本机手动候选。'}</p></div><div className="button-stack"><button className="primary full" onClick={create}>生成手动候选</button><button className="warning full" disabled={!modelSettings.cloudModelEnabled||(modelSettings.authenticationRequired&&!modelSettings.keychainConfigured)||runningModel} onClick={runModel}>{runningModel?'模型提取与证据校验中…':'使用已配置模型'}</button></div></div></div>
   </>;
 }
 
@@ -241,19 +764,21 @@ function ExportPage({notify}:{notify:(x:string)=>void}) {
 }
 
 function Settings({notify}:{notify:(x:string)=>void}) {
-  const [data,setData]=useState<Json|null>(null); const [apiKey,setApiKey]=useState(''); const [profileKey,setProfileKey]=useState(''); const [integrationToken,setIntegrationToken]=useState(''); const [deleteConfirmation,setDeleteConfirmation]=useState(''); const [profile,setProfile]=useState<Json>({id:'triage-local',name:'轻量初筛',baseUrl:'http://127.0.0.1:11434/v1',model:'',location:'local',enabled:true,timeoutSeconds:60}); useEffect(()=>{api('/api/v1/settings').then(setData)},[]); if(!data)return<Loading/>; const model=data.model; const privacy=data.privacy; const policy=data.conversationPolicy; const studentTrack=data.studentTrack;
+  const [data,setData]=useState<Json|null>(null); const [apiKey,setApiKey]=useState(''); const [profileKey,setProfileKey]=useState(''); const [integrationToken,setIntegrationToken]=useState(''); const [deleteConfirmation,setDeleteConfirmation]=useState(''); const [profile,setProfile]=useState<Json>({id:'triage-local',name:'轻量初筛',baseUrl:'http://127.0.0.1:1234/v1',model:'',location:'local',enabled:true,timeoutSeconds:60,reasoningEffort:'none'}); useEffect(()=>{api('/api/v1/settings').then(setData)},[]); if(!data)return<Loading/>; const model=data.model; const privacy=data.privacy; const policy=data.conversationPolicy; const studentTrack=data.studentTrack; const rosterPolicy=data.rosterPolicy;
   const change=(group:string,key:string,value:any)=>setData({...data,[group]:{...data[group],[key]:value}}); const save=async()=>{try{await api('/api/v1/settings',{method:'POST',body:JSON.stringify({...model,...privacy})});if(apiKey){await api('/api/v1/settings/model-key',{method:'POST',body:JSON.stringify({apiKey})});setApiKey('');setData({...data,keychainConfigured:true})}notify('设置已保存在 WCC 本机数据库')}catch(e:any){notify(e.message)}};
   const exportPrivate=async()=>{try{const result=await api('/api/v1/privacy/export',{method:'POST',body:'{}'});notify(`WCC 数据已导出：${result.path}`)}catch(e:any){notify(e.message)}};
   const deletePrivate=async()=>{try{const result=await api('/api/v1/privacy/data',{method:'DELETE',body:JSON.stringify({confirmation:deleteConfirmation})});setDeleteConfirmation('');notify(`已删除 ${result.deleted.candidates} 条候选、${result.deleted.summaries} 个摘要版本和 ${result.deleted.reports} 份报表；归档和 Student Track 未变更`)}catch(e:any){notify(e.message)}};
-  const saveProfile=async()=>{try{const saved=await api('/api/v1/settings/model-profiles',{method:'POST',body:JSON.stringify({...profile,apiKey:profileKey})});const profiles=[...(data.modelProfiles||[]).filter((x:Json)=>x.id!==saved.id),saved];await api('/api/v1/settings/model-assignments',{method:'POST',body:JSON.stringify({...(data.modelAssignments||{}),triageProfileId:saved.id})});setData({...data,modelProfiles:profiles,modelAssignments:{...(data.modelAssignments||{}),triageProfileId:saved.id}});setProfileKey('');notify('初筛模型配置已保存到独立 Keychain 项')}catch(e:any){notify(e.message)}};
+  const saveProfile=async()=>{try{const saved=await api('/api/v1/settings/model-profiles',{method:'POST',body:JSON.stringify({...profile,apiKey:profileKey})});const profiles=[...(data.modelProfiles||[]).filter((x:Json)=>x.id!==saved.id),saved];await api('/api/v1/settings/model-assignments',{method:'POST',body:JSON.stringify({...(data.modelAssignments||{}),triageProfileId:saved.id})});setData({...data,modelProfiles:profiles,modelAssignments:{...(data.modelAssignments||{}),triageProfileId:saved.id}});setProfileKey('');notify('初筛模型配置已保存；本机服务可以不填 API 密钥')}catch(e:any){notify(e.message)}};
   const savePolicy=async()=>{try{const saved=await api('/api/v1/settings/conversation-policy',{method:'POST',body:JSON.stringify(policy)});setData({...data,conversationPolicy:{enabled:saved.enabled,mode:saved.mode,allowConversationIds:saved.allow_conversation_ids,denyConversationIds:saved.deny_conversation_ids,includeTitlePatterns:saved.include_title_patterns,excludeTitlePatterns:saved.exclude_title_patterns,excludeSubtitlePatterns:saved.exclude_subtitle_patterns}});notify('会话范围将在下次扫描前生效')}catch(e:any){notify(e.message)}};
   const saveStudentTrack=async()=>{try{const saved=await api('/api/v1/settings/student-track',{method:'POST',body:JSON.stringify({...studentTrack,token:integrationToken})});setData({...data,studentTrack:saved});setIntegrationToken('');notify('StudentTrack 本机 API 已配置')}catch(e:any){notify(e.message)}};
+  const saveRosterPolicy=async()=>{try{const saved=await api('/api/v1/settings/roster-policy',{method:'POST',body:JSON.stringify(rosterPolicy)});setData({...data,rosterPolicy:saved});notify('花名册白名单与刷新策略已保存')}catch(e:any){notify(e.message)}};
   const lines=(value:string[])=>value.join('\n'); const parseLines=(value:string)=>value.split('\n').map(x=>x.trim()).filter(Boolean);
   return <><PageTitle eyebrow="本机配置" title="设置与隐私" description="WCC 独立管理路径、保留策略与模型边界；密钥不进入配置导出。" action={<button className="primary" onClick={save}>保存设置</button>} />
-    <div className="settings-grid"><section className="card settings-card"><div className="card-head"><div><span className="eyebrow">附加工具模型</span><h2>OpenAI-compatible</h2></div><label className="switch"><input type="checkbox" checked={model.cloudModelEnabled} onChange={e=>change('model','cloudModelEnabled',e.target.checked)}/><i/></label></div>{model.cloudModelEnabled&&<div className="amber-banner slim"><span>!</span><div><strong>数据可能离开本机</strong><p>摘要所选消息正文可能发送到配置的模型服务；核心候选消息包生成不依赖该模型。</p></div></div>}<label>服务地址<input value={model.baseUrl} onChange={e=>change('model','baseUrl',e.target.value)} placeholder="https://example.com/v1" /></label><label>模型名称<input value={model.model} onChange={e=>change('model','model',e.target.value)} placeholder="保持空白则不启用" /></label><label>API 密钥<input type="password" autoComplete="new-password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={data.keychainConfigured?'已存入 Keychain；留空保持不变':'仅写入 macOS Keychain'} /></label><div className="keychain-row"><div><strong>macOS Keychain</strong><p>密钥不会写入 WCC 数据库、日志或配置导出</p></div><Pill tone={data.keychainConfigured?'green':'neutral'}>{data.keychainConfigured?'已配置':'未配置'}</Pill></div></section>
-      <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">主链模型</span><h2>多个 LLM 配置</h2></div><Pill tone="blue">{data.modelProfiles?.length||0} 个</Pill></div><label>配置 ID<input value={profile.id} onChange={e=>setProfile({...profile,id:e.target.value})}/></label><label>显示名称<input value={profile.name} onChange={e=>setProfile({...profile,name:e.target.value})}/></label><label>服务地址<input value={profile.baseUrl} onChange={e=>setProfile({...profile,baseUrl:e.target.value})}/></label><label>模型名称<input value={profile.model} onChange={e=>setProfile({...profile,model:e.target.value})}/></label><label>运行位置<select value={profile.location} onChange={e=>setProfile({...profile,location:e.target.value})}><option value="local">本机模型</option><option value="cloud">云端模型</option></select></label><label>独立 API 密钥<input type="password" value={profileKey} onChange={e=>setProfileKey(e.target.value)} placeholder="仅进入该配置的 Keychain 项"/></label><button className="primary" onClick={saveProfile}>保存并设为初筛模型</button>{(data.modelProfiles||[]).map((item:Json)=><div className="keychain-row" key={item.id}><div><strong>{item.name}</strong><p>{item.model} · {item.location==='local'?'本机':'云端'}</p></div><Pill tone={data.modelAssignments?.triageProfileId===item.id?'green':'neutral'}>{data.modelAssignments?.triageProfileId===item.id?'初筛使用':'已保存'}</Pill></div>)}</section>
+    <div className="settings-grid"><section className="card settings-card"><div className="card-head"><div><span className="eyebrow">附加工具模型</span><h2>OpenAI-compatible</h2></div><label className="switch"><input type="checkbox" checked={model.cloudModelEnabled} onChange={e=>change('model','cloudModelEnabled',e.target.checked)}/><i/></label></div>{model.cloudModelEnabled&&<div className="amber-banner slim"><span>!</span><div><strong>数据可能离开本机</strong><p>摘要所选消息正文可能发送到配置的模型服务；核心候选消息包生成不依赖该模型。</p></div></div>}<label>服务地址<input value={model.baseUrl} onChange={e=>change('model','baseUrl',e.target.value)} placeholder="https://example.com/v1" /></label><label>模型名称<input value={model.model} onChange={e=>change('model','model',e.target.value)} placeholder="保持空白则不启用" /></label><label>推理模式<select value={model.reasoningEffort||'none'} onChange={e=>change('model','reasoningEffort',e.target.value)}><option value="none">关闭（初筛推荐）</option><option value="auto">由模型决定</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label><label>API 密钥<input type="password" autoComplete="new-password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={data.keychainConfigured?'已存入 Keychain；留空保持不变':'本机无鉴权服务可留空'} /></label><div className="keychain-row"><div><strong>macOS Keychain</strong><p>远端模型必须配置密钥；本机回环地址允许无密钥</p></div><Pill tone={data.keychainConfigured?'green':'neutral'}>{data.keychainConfigured?'已配置':'本机免密'}</Pill></div></section>
+      <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">主链模型</span><h2>多个 LLM 配置</h2></div><Pill tone="blue">{data.modelProfiles?.length||0} 个</Pill></div><label>配置 ID<input value={profile.id} onChange={e=>setProfile({...profile,id:e.target.value})}/></label><label>显示名称<input value={profile.name} onChange={e=>setProfile({...profile,name:e.target.value})}/></label><label>服务地址<input value={profile.baseUrl} onChange={e=>setProfile({...profile,baseUrl:e.target.value})}/></label><label>模型名称<input value={profile.model} onChange={e=>setProfile({...profile,model:e.target.value})}/></label><label>运行位置<select value={profile.location} onChange={e=>setProfile({...profile,location:e.target.value})}><option value="local">本机模型</option><option value="cloud">云端模型</option></select></label><label>推理模式<select value={profile.reasoningEffort||'none'} onChange={e=>setProfile({...profile,reasoningEffort:e.target.value})}><option value="none">关闭（初筛推荐）</option><option value="auto">由模型决定</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label><label>独立 API 密钥<input type="password" value={profileKey} onChange={e=>setProfileKey(e.target.value)} placeholder={profile.location==='local'?'本机无鉴权服务可留空':'仅进入该配置的 Keychain 项'}/></label><button className="primary" onClick={saveProfile}>保存并设为初筛模型</button>{(data.modelProfiles||[]).map((item:Json)=><div className="keychain-row" key={item.id}><div><strong>{item.name}</strong><p>{item.model} · {item.location==='local'?'本机':'云端'} · 推理{item.reasoningEffort==='none'?'关闭':item.reasoningEffort||'自动'}</p></div><Pill tone={data.modelAssignments?.triageProfileId===item.id?'green':'neutral'}>{data.modelAssignments?.triageProfileId===item.id?'初筛使用':'已保存'}</Pill></div>)}</section>
       <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">扫描提速</span><h2>会话黑白名单</h2></div><button className="secondary" onClick={savePolicy}>保存范围</button></div><label className="check-row"><input type="checkbox" checked={policy.enabled} onChange={e=>setData({...data,conversationPolicy:{...policy,enabled:e.target.checked}})}/><div><strong>启用会话范围控制</strong><p>在打开会话和滚动消息前过滤。</p></div></label><label>模式<select value={policy.mode} onChange={e=>setData({...data,conversationPolicy:{...policy,mode:e.target.value}})}><option value="all_except_denylist">全部采集，排除黑名单</option><option value="allowlist_only">仅采集白名单</option></select></label><label>白名单会话 ID（每行一个）<textarea rows={4} value={lines(policy.allowConversationIds)} onChange={e=>setData({...data,conversationPolicy:{...policy,allowConversationIds:parseLines(e.target.value)}})}/></label><label>黑名单会话 ID（每行一个）<textarea rows={4} value={lines(policy.denyConversationIds)} onChange={e=>setData({...data,conversationPolicy:{...policy,denyConversationIds:parseLines(e.target.value)}})}/></label><label>标题排除正则（每行一个）<textarea rows={3} value={lines(policy.excludeTitlePatterns)} onChange={e=>setData({...data,conversationPolicy:{...policy,excludeTitlePatterns:parseLines(e.target.value)}})}/></label></section>
       <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">下游接口</span><h2>StudentTrack API</h2></div><Pill tone={studentTrack.enabled&&studentTrack.tokenConfigured?'green':'neutral'}>{studentTrack.enabled&&studentTrack.tokenConfigured?'已连接':'未配置'}</Pill></div><label className="check-row"><input type="checkbox" checked={studentTrack.enabled} onChange={e=>setData({...data,studentTrack:{...studentTrack,enabled:e.target.checked}})}/><div><strong>使用版本化 API</strong><p>WCC 不直接写入 StudentTrack 数据库。</p></div></label><label>本机地址<input value={studentTrack.baseUrl} onChange={e=>setData({...data,studentTrack:{...studentTrack,baseUrl:e.target.value}})}/></label><label>集成 Token<input type="password" value={integrationToken} onChange={e=>setIntegrationToken(e.target.value)} placeholder={studentTrack.tokenConfigured?'已存入 Keychain；留空保持':'与 ST 的 WECOMCATCH_API_TOKEN 一致'}/></label><button className="primary" onClick={saveStudentTrack}>保存 StudentTrack 接口</button></section>
+      <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">处理范围</span><h2>ST 花名册白名单</h2></div><button className="secondary" onClick={saveRosterPolicy}>保存策略</button></div><label className="check-row"><input type="checkbox" checked={rosterPolicy.enabled} onChange={e=>setData({...data,rosterPolicy:{...rosterPolicy,enabled:e.target.checked}})}/><div><strong>定期刷新花名册</strong><p>只读获取当前在册学生；无花名册命中的消息不调用模型。</p></div></label><label>自动刷新间隔<select value={rosterPolicy.refreshIntervalHours} onChange={e=>setData({...data,rosterPolicy:{...rosterPolicy,refreshIntervalHours:Number(e.target.value)}})}><option value={6}>每 6 小时</option><option value={12}>每 12 小时</option><option value={24}>每天</option><option value={72}>每 3 天</option><option value={168}>每周</option></select></label><label>历史身份重新出现时<select value={rosterPolicy.bindingMode} onChange={e=>setData({...data,rosterPolicy:{...rosterPolicy,bindingMode:e.target.value}})}><option value="suggest">生成建议，人工确认（推荐）</option><option value="auto_exact">唯一姓名且会话标题精确命中时自动绑定</option></select><small>重名永远不会自动绑定；自动绑定只写 WCC 本地映射。</small></label></section>
       <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">隐私</span><h2>保留与提示</h2></div><button className="secondary" onClick={exportPrivate}>导出 WCC 数据</button></div><label>附加摘要数据保留天数<input type="number" min="1" max="3650" value={privacy.retentionDays} onChange={e=>change('privacy','retentionDays',Number(e.target.value))}/><small>保存时清理旧摘要版本和报表；每个会话的最新摘要水位会保留。</small></label><label className="check-row"><input type="checkbox" checked={privacy.noticeRead} onChange={e=>change('privacy','noticeRead',e.target.checked)}/><div><strong>我已阅读使用须知</strong><p>这是风险提示记录，不代表获得平台授权或数据处理同意。</p></div></label><div className="path-box"><span>归档数据库</span><code>{data.paths.archiveDatabase}</code></div><div className="delete-zone"><div><strong>删除附加工具数据</strong><p>输入 DELETE 后清理摘要、报表及过渡期兼容数据；保留原始消息归档和设置。</p></div><input value={deleteConfirmation} onChange={e=>setDeleteConfirmation(e.target.value)} placeholder="DELETE"/><button className="warning" disabled={deleteConfirmation!=='DELETE'} onClick={deletePrivate}>删除附加数据</button></div></section>
     </div>
   </>;

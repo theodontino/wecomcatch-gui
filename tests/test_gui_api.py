@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -85,8 +85,123 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(1, response.json()["deleted"]["candidates"])
         self.assertEqual([], gui_database.list_candidates())
 
+    def test_loopback_summary_model_does_not_require_keychain_secret(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        model = {
+            "cloudModelEnabled": True,
+            "baseUrl": "http://127.0.0.1:1234/v1",
+            "model": "local-model",
+        }
+        plan = {"estimatedChunkCount": 1}
+        task = {"id": "task-local-summary", "status": "running"}
+        with patch.object(gui_api, "load_settings", return_value={"model": model}), \
+             patch.object(gui_api, "incremental_summary_plan", return_value=plan), \
+             patch.object(gui_api.TASKS, "start_summary_task", return_value=task):
+            response = self.client.post(
+                "/api/v1/summaries/batch",
+                headers=headers,
+                json={
+                    "conversationIds": ["chat-1"],
+                    "acknowledgeExternalData": True,
+                },
+            )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("task-local-summary", response.json()["id"])
+
+    def test_triage_run_accepts_limit_and_after_watermark(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        directory = Mock()
+        directory.snapshot.return_value = {"version": "directory-v1", "students": []}
+        package_result = {
+            "packages": [],
+            "nextWatermark": 42,
+            "hasMore": False,
+        }
+        settings = {
+            "modelProfiles": [{"id": "local-triage", "model": "test-model"}],
+            "modelAssignments": {"triageProfileId": "local-triage"},
+        }
+        with patch.object(gui_api, "load_settings", return_value=settings), \
+             patch.object(gui_api, "_directory_provider", return_value=directory), \
+             patch.object(gui_api, "save_directory_snapshot"), \
+             patch.object(gui_api, "source_profile", return_value={"id": "source-1"}), \
+             patch.object(gui_api, "list_candidate_message_packages",
+                          return_value=package_result) as list_packages, \
+             patch.object(gui_api, "save_triage_watermark", return_value=42):
+            response = self.client.post(
+                "/api/v1/triage/run",
+                headers=headers,
+                json={"afterWatermark": 17, "limit": 5},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(17, response.json()["startWatermark"])
+        list_packages.assert_called_once_with(17, 5, include_low_value=True)
+
 
 class MessagePackageApiTest(unittest.TestCase):
+    def test_new_roster_student_creates_archived_identity_binding_suggestion(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            previous = {
+                "version": "directory-old", "source": "test", "scope": {},
+                "classes": [], "semesters": [], "sessions": [], "students": [],
+            }
+            current = {
+                **previous,
+                "version": "directory-new",
+                "students": [{
+                    "id": "student-1", "studentId": "S001",
+                    "name": "张三", "classId": "class-1",
+                }],
+            }
+            gui_database.save_directory_snapshot(current)
+            gui_database.save_triage_segment({
+                "id": "package-1", "sourceId": "source-1", "sourceWatermark": 1,
+                "conversation": {"id": "chat-1", "title": "张三家长"},
+                "timeRange": {"start": "2026-01-01", "end": "2026-01-01"},
+                "messages": [{"id": "message-1"}],
+                "fingerprint": "sha256:roster-suggestion",
+            }, {
+                "decision": "low_value",
+                "studentNames": [],
+                "relevantMessageIds": ["message-1"],
+                "reasonCodes": ["not_in_current_roster"],
+                "classifier": "roster-whitelist-v1",
+            }, previous)
+
+            result = gui_api._reconcile_roster_bindings(
+                previous, current, "suggest"
+            )
+            self.assertEqual(1, result["newStudentCount"])
+            self.assertEqual(1, result["suggestionsCreated"])
+            suggestion = gui_database.load_settings()["rosterBindingSuggestions"][0]
+            self.assertEqual("张三", suggestion["studentName"])
+            self.assertEqual("pending", suggestion["status"])
+
+    def test_old_unmatched_package_is_archived_before_model_triage(self):
+        package = {
+            "timeRange": {"end": "2020-01-01T09:00:00+08:00"},
+            "messages": [{"id": "message-old"}],
+        }
+        result = gui_api._deterministic_past_archive(
+            package,
+            {"students": [], "ambiguousNames": []},
+            6,
+        )
+        self.assertTrue(result["archiveAsPastStudent"])
+        self.assertEqual(
+            ["past_message_without_current_student"],
+            result["reasonCodes"],
+        )
+        self.assertIsNone(gui_api._deterministic_past_archive(
+            package,
+            {"students": [{"id": "current"}], "ambiguousNames": []},
+            6,
+        ))
+
     def test_returns_generic_versioned_packages_without_student_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
