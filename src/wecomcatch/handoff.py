@@ -19,7 +19,6 @@ from .gui_database import get_triage_segment, list_triage_segments, record_deliv
 from .message_packages import load_archived_message_package
 from .paths import STUDENT_TRACK_EXCHANGE_ROOT
 
-
 CONTRACT_VERSION = "wcc.student-track-file.v1"
 RECEIPT_VERSION = "student-track.wecom-receipt.v1"
 MAX_MESSAGES = 80
@@ -36,9 +35,7 @@ def build_handoff_package(segment_id: str) -> dict:
     segment = get_triage_segment(segment_id)
     if segment["status"] not in {"ready_delivery", "delivery_failed", "handoff_published"}:
         raise HandoffError("invalid_state", "only ready segments can be published")
-    archived = load_archived_message_package(
-        segment["messageIds"], segment["conversationId"]
-    )
+    archived = load_archived_message_package(segment["messageIds"], segment["conversationId"])
     package = {
         "contractVersion": CONTRACT_VERSION,
         "packageId": segment["id"],
@@ -80,7 +77,9 @@ def validate_handoff_package(package: dict) -> None:
     ids = [item.get("id") for item in messages if isinstance(item, dict)]
     if len(ids) != len(messages) or len(set(ids)) != len(ids):
         raise HandoffError("invalid_package", "message IDs must be unique")
-    if any(not isinstance(item.get("content"), str) or not item["content"].strip() for item in messages):
+    if any(
+        not isinstance(item.get("content"), str) or not item["content"].strip() for item in messages
+    ):
         raise HandoffError("invalid_package", "message content cannot be empty")
 
 
@@ -100,7 +99,9 @@ def publish_segment(segment_id: str, root: Path | None = None) -> dict:
         if marker_path.exists():
             recorded_digest = marker_path.read_text(encoding="ascii").strip()
             if recorded_digest != existing_digest:
-                raise HandoffError("package_conflict", "published package was modified after completion")
+                raise HandoffError(
+                    "package_conflict", "published package was modified after completion"
+                )
         if existing_digest != digest:
             # producedAt is not package identity. A previously published package
             # remains immutable and is returned as a duplicate if its evidence
@@ -137,12 +138,95 @@ def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
     }
 
 
+def replay_publish_delivered(root: Path | None = None, limit: int = 0) -> dict:
+    """One-shot backfill: re-publish `delivered` segments to the file handoff.
+
+    Used to migrate segments that were delivered via the legacy Student Track
+    HTTP API before the local file handoff existed. ST's DraftRecord layer
+    deduplicates on (batchId, studentId, messageIds), so re-publishing the
+    same `triage_segments.id` does not create duplicate drafts. The triage
+    status is left untouched; only files under the exchange root are written.
+    """
+    root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
+    eligible = [item for item in list_triage_segments(status="delivered")]
+    if limit:
+        eligible = eligible[:limit]
+    published, duplicates, failed = 0, 0, []
+    for segment in eligible:
+        try:
+            package = _build_replay_package(segment)
+            source_id = package["source"]["id"]
+            directory = root / "v1" / "packages" / source_id
+            package_path = directory / f"{package['packageId']}.json"
+            marker_path = directory / f"{package['packageId']}.sha256"
+            raw = _canonical_json(package)
+            digest = hashlib.sha256(raw).hexdigest()
+            if package_path.exists():
+                existing_digest = hashlib.sha256(package_path.read_bytes()).hexdigest()
+                if existing_digest != digest:
+                    existing = json.loads(package_path.read_text(encoding="utf-8"))
+                    if _semantic_identity(existing) != _semantic_identity(package):
+                        raise HandoffError(
+                            "package_conflict", "package ID already has different evidence"
+                        )
+                if not marker_path.exists():
+                    _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
+                duplicates += 1
+                continue
+            _atomic_write(package_path, raw)
+            _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
+            published += 1
+        except (OSError, ValueError, KeyError, HandoffError) as error:
+            failed.append(
+                {"packageId": segment["id"], "code": getattr(error, "code", "internal_error")}
+            )
+    return {
+        "root": str(root),
+        "scanned": len(eligible),
+        "published": published,
+        "duplicates": duplicates,
+        "failed": failed,
+    }
+
+
+def _build_replay_package(segment: dict) -> dict:
+    """Mirror build_handoff_package but accept `delivered` segments."""
+    if segment["status"] != "delivered":
+        raise HandoffError("invalid_state", "replay only applies to delivered segments")
+    archived = load_archived_message_package(segment["messageIds"], segment["conversationId"])
+    package = {
+        "contractVersion": CONTRACT_VERSION,
+        "packageId": segment["id"],
+        "producedAt": datetime.now(timezone.utc).isoformat(),
+        "producer": {"name": "wecomcatch", "version": __version__},
+        "source": {
+            "id": segment["sourceId"],
+            "watermark": int(segment["sourceWatermark"]),
+        },
+        "conversation": archived["conversation"],
+        "timeRange": archived["timeRange"],
+        "completeness": archived["completeness"],
+        "classification": {
+            "worthProcessing": segment["decision"] == "student_related",
+            "decision": segment["decision"],
+            "reasons": segment.get("reasonCodes") or ["semantic_triage_confirmed"],
+            "classifier": segment.get("classifier") or "semantic-triage-v3",
+        },
+        "messages": archived["messages"],
+        "sourceFingerprint": archived["fingerprint"],
+    }
+    validate_handoff_package(package)
+    return package
+
+
 def handoff_overview(root: Path | None = None) -> dict:
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
     packages = []
     package_root = root / "v1" / "packages"
     if package_root.exists():
-        for marker in sorted(package_root.glob("*/*.sha256"), key=lambda path: path.stat().st_mtime, reverse=True):
+        for marker in sorted(
+            package_root.glob("*/*.sha256"), key=lambda path: path.stat().st_mtime, reverse=True
+        ):
             package_path = marker.with_suffix(".json")
             if not package_path.is_file():
                 continue
@@ -152,18 +236,36 @@ def handoff_overview(root: Path | None = None) -> dict:
             except (OSError, ValueError, HandoffError):
                 continue
             receipts = _read_receipts(root, package["source"]["id"], package["packageId"])
-            packages.append({
-                "packageId": package["packageId"],
-                "sourceId": package["source"]["id"],
-                "conversationTitle": package["conversation"].get("title") or "未命名会话",
-                "messageCount": len(package["messages"]),
-                "producedAt": package["producedAt"],
-                "receipt": receipts[-1] if receipts else None,
-            })
+            packages.append(
+                {
+                    "packageId": package["packageId"],
+                    "sourceId": package["source"]["id"],
+                    "conversationTitle": package["conversation"].get("title") or "未命名会话",
+                    "messageCount": len(package["messages"]),
+                    "producedAt": package["producedAt"],
+                    "receipt": receipts[-1] if receipts else None,
+                }
+            )
+    ready_items = list_triage_segments(status="ready_delivery")
+    ready_summary = []
+    for item in ready_items:
+        ready_summary.append(
+            {
+                "id": item["id"],
+                "sourceId": item["sourceId"],
+                "conversationTitle": item["conversationTitle"],
+                "messageCount": len(item.get("messageIds") or []),
+                "decision": item.get("decision"),
+                "reasonCodes": item.get("reasonCodes") or [],
+                "students": item.get("students") or [],
+                "updatedAt": item["updatedAt"],
+            }
+        )
     return {
         "root": str(root),
-        "readyCount": len(list_triage_segments(status="ready_delivery")),
+        "readyCount": len(ready_items),
         "publishedCount": len(packages),
+        "readyItems": ready_summary[:200],
         "packages": packages[:200],
     }
 
@@ -202,9 +304,10 @@ def _publish_result(package: dict, digest: str, status: str, root: Path) -> dict
 
 
 def _canonical_json(payload: dict) -> bytes:
-    return (json.dumps(
-        payload, ensure_ascii=False, indent=2, sort_keys=True, separators=(",", ": ")
-    ) + "\n").encode("utf-8")
+    return (
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, separators=(",", ": "))
+        + "\n"
+    ).encode("utf-8")
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:

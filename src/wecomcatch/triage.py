@@ -21,7 +21,6 @@ from .openai_compat import (
     structured_payload_variants,
 )
 
-
 TRIAGE_VERSION = "semantic-feedback-triage-v3"
 ROSTER_GATE_VERSION = "roster-whitelist-v1"
 DECISIONS = {"student_related", "other_important", "low_value", "uncertain"}
@@ -52,7 +51,9 @@ reasonCodes must use only the schema values.
 Do not summarize, infer lessons, or create Student Track business records."""
 
 
-def exact_name_candidates(package: dict, directory: dict, remembered_student_ids: list = None) -> dict:
+def exact_name_candidates(
+    package: dict, directory: dict, remembered_student_ids: list = None
+) -> dict:
     """Return only exact, unique roster names; duplicate names remain ambiguous."""
     remembered_student_ids = set(remembered_student_ids or [])
     students = directory.get("students") or []
@@ -89,9 +90,7 @@ def roster_whitelist_gate(package: dict, candidates: dict) -> dict | None:
         "studentNames": [],
         "unmatchedStudentNames": [],
         "relevantMessageIds": [
-            str(item.get("id") or "")
-            for item in package.get("messages") or []
-            if item.get("id")
+            str(item.get("id") or "") for item in package.get("messages") or [] if item.get("id")
         ],
         "reasonCodes": ["not_in_current_roster"],
         "classifier": ROSTER_GATE_VERSION,
@@ -112,14 +111,16 @@ def message_reference_map(package: dict) -> dict[str, str]:
 
 def _corrective_payload(request_payload: dict) -> dict:
     corrected = deepcopy(request_payload)
-    corrected["messages"] = list(corrected.get("messages") or []) + [{
-        "role": "user",
-        "content": (
-            "The previous response failed validation. Return one complete JSON object only. "
-            "Copy relevantMessageIds exclusively from the supplied short references "
-            "(M001, M002, ...); do not output or invent any other identifier."
-        ),
-    }]
+    corrected["messages"] = list(corrected.get("messages") or []) + [
+        {
+            "role": "user",
+            "content": (
+                "The previous response failed validation. Return one complete JSON object only. "
+                "Copy relevantMessageIds exclusively from the supplied short references "
+                "(M001, M002, ...); do not output or invent any other identifier."
+            ),
+        }
+    ]
     return corrected
 
 
@@ -131,22 +132,26 @@ def run_semantic_triage(
 ) -> dict:
     if not profile.get("enabled", True):
         return _uncertain("model_disabled")
-    if not str(profile.get("baseUrl") or "").rstrip("/") or not str(profile.get("model") or "").strip():
+    if (
+        not str(profile.get("baseUrl") or "").rstrip("/")
+        or not str(profile.get("model") or "").strip()
+    ):
         return _uncertain("model_not_configured")
     roster = [
         {
-            "id": item.get("id"), "name": item.get("name"),
-            "studentId": item.get("studentId"), "classId": item.get("classId"),
+            "id": item.get("id"),
+            "name": item.get("name"),
+            "studentId": item.get("studentId"),
+            "classId": item.get("classId"),
         }
         for item in roster_candidates
     ]
     references = message_reference_map(package)
-    messages_by_id = {
-        str(item.get("id") or ""): item for item in package.get("messages") or []
-    }
+    messages_by_id = {str(item.get("id") or ""): item for item in package.get("messages") or []}
     messages = [
         {
-            "id": reference, "sender": messages_by_id[message_id].get("sender"),
+            "id": reference,
+            "sender": messages_by_id[message_id].get("sender"),
             "sentAt": messages_by_id[message_id].get("sentAt"),
             "content": messages_by_id[message_id].get("content"),
         }
@@ -187,11 +192,17 @@ def run_semantic_triage(
             "max_tokens": output_budget,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps({
-                    "conversation": package.get("conversation"),
-                    "rosterCandidates": roster,
-                    "messages": messages,
-                }, ensure_ascii=False)},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "conversation": package.get("conversation"),
+                            "rosterCandidates": roster,
+                            "messages": messages,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
             ],
         }
         payloads = structured_payload_variants(
@@ -204,8 +215,7 @@ def run_semantic_triage(
             for attempt in range(2):
                 try:
                     outgoing = (
-                        request_payload if attempt == 0
-                        else _corrective_payload(request_payload)
+                        request_payload if attempt == 0 else _corrective_payload(request_payload)
                     )
                     request = Request(
                         base_url + "/chat/completions",
@@ -263,11 +273,13 @@ def validate_triage_result(
         if references is not None
         else {str(item.get("id") or "") for item in package.get("messages") or []}
     )
-    names = list(dict.fromkeys(str(item).strip() for item in raw.get("studentNames") or [] if str(item).strip()))
+    names = list(
+        dict.fromkeys(
+            str(item).strip() for item in raw.get("studentNames") or [] if str(item).strip()
+        )
+    )
     raw_message_ids = [
-        str(item).strip()
-        for item in raw.get("relevantMessageIds") or []
-        if str(item).strip()
+        str(item).strip() for item in raw.get("relevantMessageIds") or [] if str(item).strip()
     ]
     if len(raw_message_ids) != len(set(raw_message_ids)):
         raise ValueError("model returned duplicate message references")
@@ -285,16 +297,10 @@ def validate_triage_result(
         reason_codes.append("name_not_in_directory")
     feedback_use = feedback_use_from_reason_codes(reason_codes, decision)
     if decision == "student_related":
-        category_codes = [
-            code for code in CATEGORY_REASON_CODES.values() if code in reason_codes
-        ]
-        priority_codes = [
-            code for code in PRIORITY_REASON_CODES.values() if code in reason_codes
-        ]
+        category_codes = [code for code in CATEGORY_REASON_CODES.values() if code in reason_codes]
+        priority_codes = [code for code in PRIORITY_REASON_CODES.values() if code in reason_codes]
         if len(category_codes) != 1 or len(priority_codes) != 1 or feedback_use is None:
-            raise ValueError(
-                "student-related triage requires one feedback category and priority"
-            )
+            raise ValueError("student-related triage requires one feedback category and priority")
     return {
         "decision": decision,
         "studentNames": names,
@@ -310,9 +316,13 @@ def validate_triage_result(
 
 def _uncertain(reason: str) -> dict:
     return {
-        "decision": "uncertain", "studentNames": [], "relevantMessageIds": [],
-        "reasonCodes": [reason], "classifier": TRIAGE_VERSION,
-        "modelProfileId": None, "modelName": None,
+        "decision": "uncertain",
+        "studentNames": [],
+        "relevantMessageIds": [],
+        "reasonCodes": [reason],
+        "classifier": TRIAGE_VERSION,
+        "modelProfileId": None,
+        "modelName": None,
     }
 
 

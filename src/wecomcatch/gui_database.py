@@ -10,7 +10,6 @@ from typing import Optional
 
 from .paths import GUI_DATABASE_PATH
 
-
 CANDIDATE_STATUSES = {
     "pending_mapping",
     "pending_review",
@@ -406,11 +405,22 @@ def save_mapping(mapping: dict) -> dict:
                  confirmed_at=excluded.confirmed_at,
                  status='valid'""",
             (
-                mapping["conversationId"], mapping["conversationTitle"], student["id"],
-                student["studentId"], student["name"], mapping["snapshotVersion"], now,
+                mapping["conversationId"],
+                mapping["conversationTitle"],
+                student["id"],
+                student["studentId"],
+                student["name"],
+                mapping["snapshotVersion"],
+                now,
             ),
         )
-    return {**mapping, "studentBusinessId": student["studentId"], "studentName": student["name"], "confirmedAt": now, "status": "valid"}
+    return {
+        **mapping,
+        "studentBusinessId": student["studentId"],
+        "studentName": student["name"],
+        "confirmedAt": now,
+        "status": "valid",
+    }
 
 
 def list_mappings(current_titles: dict = None) -> list:
@@ -422,7 +432,8 @@ def list_mappings(current_titles: dict = None) -> list:
         ).fetchone()
         active_snapshot = (
             json.loads(active_snapshot_row["payload_json"])
-            if active_snapshot_row is not None else None
+            if active_snapshot_row is not None
+            else None
         )
         rows = connection.execute(
             "SELECT * FROM contact_mappings ORDER BY confirmed_at DESC"
@@ -431,58 +442,77 @@ def list_mappings(current_titles: dict = None) -> list:
         for row in rows:
             item = dict(row)
             status = item["status"]
-            if item["conversation_id"] in current_titles and current_titles[item["conversation_id"]] != item["conversation_title"]:
+            if (
+                item["conversation_id"] in current_titles
+                and current_titles[item["conversation_id"]] != item["conversation_title"]
+            ):
                 status = "title_changed"
             try:
                 snapshot = get_directory_snapshot(item["snapshot_version"])
                 if not any(student["id"] == item["student_id"] for student in snapshot["students"]):
                     status = "student_out_of_scope"
                 if active_snapshot is not None and not any(
-                    student["id"] == item["student_id"]
-                    for student in active_snapshot["students"]
+                    student["id"] == item["student_id"] for student in active_snapshot["students"]
                 ):
                     status = "student_out_of_scope"
             except ValueError:
                 status = "snapshot_missing"
-            output.append({
-                "conversationId": item["conversation_id"],
-                "conversationTitle": item["conversation_title"],
-                "studentId": item["student_id"],
-                "studentBusinessId": item["student_business_id"],
-                "studentName": item["student_name"],
-                "snapshotVersion": item["snapshot_version"],
-                "confirmedAt": item["confirmed_at"],
-                "status": status,
-            })
+            output.append(
+                {
+                    "conversationId": item["conversation_id"],
+                    "conversationTitle": item["conversation_title"],
+                    "studentId": item["student_id"],
+                    "studentBusinessId": item["student_business_id"],
+                    "studentName": item["student_name"],
+                    "snapshotVersion": item["snapshot_version"],
+                    "confirmedAt": item["confirmed_at"],
+                    "status": status,
+                }
+            )
     return output
 
 
 def create_candidate(payload: dict) -> dict:
     initialize_gui_database()
     evidence = payload.get("evidence") or []
-    message_ids = list(dict.fromkeys(
-        [str(item.get("messageId") or "").strip() for item in evidence]
-        + [str(item).strip() for item in payload.get("sourceMessageIds") or []]
-    ))
+    message_ids = list(
+        dict.fromkeys(
+            [str(item.get("messageId") or "").strip() for item in evidence]
+            + [str(item).strip() for item in payload.get("sourceMessageIds") or []]
+        )
+    )
     message_ids = [item for item in message_ids if item]
     if not payload.get("summary", "").strip():
         raise ValueError("candidate summary cannot be empty")
     candidate_id = payload.get("id") or f"candidate-{uuid.uuid4()}"
-    status = payload.get("status") or ("pending_review" if payload.get("studentId") else "pending_mapping")
+    status = payload.get("status") or (
+        "pending_review" if payload.get("studentId") else "pending_mapping"
+    )
     if status not in CANDIDATE_STATUSES:
         raise ValueError("invalid candidate status")
     now = utc_now()
     values = (
-        candidate_id, status, payload["conversationId"], payload["conversationTitle"],
-        payload.get("studentId"), payload.get("studentBusinessId"), payload.get("studentName"),
-        payload.get("sessionCode"), payload.get("occurredAt"), payload.get("target") or "家长",
-        payload["summary"].strip(), payload.get("confidence") or "medium",
-        json.dumps(evidence, ensure_ascii=False), json.dumps(message_ids, ensure_ascii=False),
+        candidate_id,
+        status,
+        payload["conversationId"],
+        payload["conversationTitle"],
+        payload.get("studentId"),
+        payload.get("studentBusinessId"),
+        payload.get("studentName"),
+        payload.get("sessionCode"),
+        payload.get("occurredAt"),
+        payload.get("target") or "家长",
+        payload["summary"].strip(),
+        payload.get("confidence") or "medium",
+        json.dumps(evidence, ensure_ascii=False),
+        json.dumps(message_ids, ensure_ascii=False),
         payload.get("modelProvider") or "deterministic",
         payload.get("modelName") or "manual",
         payload.get("modelVersion") or "local",
         payload.get("extractionVersion") or "1",
-        payload.get("snapshotVersion"), now, now,
+        payload.get("snapshotVersion"),
+        now,
+        now,
     )
     with connect_gui() as connection:
         connection.execute(
@@ -501,18 +531,28 @@ def create_candidate(payload: dict) -> dict:
 def _candidate_from_row(row) -> dict:
     item = dict(row)
     return {
-        "id": item["id"], "status": item["status"],
-        "conversationId": item["conversation_id"], "conversationTitle": item["conversation_title"],
-        "studentId": item["student_id"], "studentBusinessId": item["student_business_id"],
-        "studentName": item["student_name"], "sessionCode": item["session_code"],
-        "occurredAt": item["occurred_at"], "target": item["target"],
-        "summary": item["summary"], "confidence": item["confidence"],
+        "id": item["id"],
+        "status": item["status"],
+        "conversationId": item["conversation_id"],
+        "conversationTitle": item["conversation_title"],
+        "studentId": item["student_id"],
+        "studentBusinessId": item["student_business_id"],
+        "studentName": item["student_name"],
+        "sessionCode": item["session_code"],
+        "occurredAt": item["occurred_at"],
+        "target": item["target"],
+        "summary": item["summary"],
+        "confidence": item["confidence"],
         "evidence": json.loads(item["evidence_json"]),
         "sourceMessageIds": json.loads(item["source_message_ids_json"]),
-        "modelProvider": item["model_provider"], "modelName": item["model_name"],
-        "modelVersion": item["model_version"], "extractionVersion": item["extraction_version"],
-        "snapshotVersion": item["snapshot_version"], "createdAt": item["created_at"],
-        "updatedAt": item["updated_at"], "exportedAt": item["exported_at"],
+        "modelProvider": item["model_provider"],
+        "modelName": item["model_name"],
+        "modelVersion": item["model_version"],
+        "extractionVersion": item["extraction_version"],
+        "snapshotVersion": item["snapshot_version"],
+        "createdAt": item["created_at"],
+        "updatedAt": item["updated_at"],
+        "exportedAt": item["exported_at"],
     }
 
 
@@ -550,15 +590,20 @@ def update_candidate_status(candidate_ids: list, status: str) -> list:
         for candidate_id in unique_ids:
             row = connection.execute(
                 "SELECT student_id, session_code, summary, source_message_ids_json "
-                "FROM extraction_candidates WHERE id=?", (candidate_id,)
+                "FROM extraction_candidates WHERE id=?",
+                (candidate_id,),
             ).fetchone()
             if row is None:
                 raise ValueError(f"candidate not found: {candidate_id}")
             if status == "confirmed" and (
-                not row["student_id"] or not row["session_code"] or not row["summary"].strip()
+                not row["student_id"]
+                or not row["session_code"]
+                or not row["summary"].strip()
                 or not json.loads(row["source_message_ids_json"])
             ):
-                raise ValueError("confirmed candidates require mapping, session, summary and evidence")
+                raise ValueError(
+                    "confirmed candidates require mapping, session, summary and evidence"
+                )
             connection.execute(
                 """UPDATE extraction_candidates
                    SET status=?, updated_at=?,
@@ -660,16 +705,24 @@ def save_conversation_summary(payload: dict) -> dict:
     now = utc_now()
     values = (
         summary_id,
-        payload["conversationId"], payload["conversationTitle"],
-        payload["summary"].strip(), payload["deltaSummary"].strip(),
+        payload["conversationId"],
+        payload["conversationTitle"],
+        payload["summary"].strip(),
+        payload["deltaSummary"].strip(),
         json.dumps(payload["sourceMessageIds"], ensure_ascii=False),
         json.dumps(payload["evidence"], ensure_ascii=False),
-        int(payload["firstSequence"]), int(payload["lastSequence"]),
-        payload.get("firstMessageAt"), payload.get("lastMessageAt"),
-        payload["chunkFingerprint"], payload["cumulativeFingerprint"],
-        payload.get("previousSummaryId"), payload.get("modelProvider") or "deterministic",
-        payload.get("modelName") or "manual", payload.get("modelVersion") or "local",
-        payload.get("summaryVersion") or "1", now,
+        int(payload["firstSequence"]),
+        int(payload["lastSequence"]),
+        payload.get("firstMessageAt"),
+        payload.get("lastMessageAt"),
+        payload["chunkFingerprint"],
+        payload["cumulativeFingerprint"],
+        payload.get("previousSummaryId"),
+        payload.get("modelProvider") or "deterministic",
+        payload.get("modelName") or "manual",
+        payload.get("modelVersion") or "local",
+        payload.get("summaryVersion") or "1",
+        now,
     )
     with connect_gui() as connection:
         connection.execute(
@@ -688,18 +741,24 @@ def save_conversation_summary(payload: dict) -> dict:
 def _summary_from_row(row) -> dict:
     item = dict(row)
     return {
-        "id": item["id"], "conversationId": item["conversation_id"],
-        "conversationTitle": item["conversation_title"], "summary": item["summary"],
+        "id": item["id"],
+        "conversationId": item["conversation_id"],
+        "conversationTitle": item["conversation_title"],
+        "summary": item["summary"],
         "deltaSummary": item["delta_summary"],
         "sourceMessageIds": json.loads(item["source_message_ids_json"]),
         "evidence": json.loads(item["evidence_json"]),
-        "firstSequence": item["first_sequence"], "lastSequence": item["last_sequence"],
-        "firstMessageAt": item["first_message_at"], "lastMessageAt": item["last_message_at"],
+        "firstSequence": item["first_sequence"],
+        "lastSequence": item["last_sequence"],
+        "firstMessageAt": item["first_message_at"],
+        "lastMessageAt": item["last_message_at"],
         "chunkFingerprint": item["chunk_fingerprint"],
         "cumulativeFingerprint": item["cumulative_fingerprint"],
         "previousSummaryId": item["previous_summary_id"],
-        "modelProvider": item["model_provider"], "modelName": item["model_name"],
-        "modelVersion": item["model_version"], "summaryVersion": item["summary_version"],
+        "modelProvider": item["model_provider"],
+        "modelName": item["model_name"],
+        "modelVersion": item["model_version"],
+        "summaryVersion": item["summary_version"],
         "createdAt": item["created_at"],
     }
 
@@ -761,18 +820,25 @@ def save_summary_report(payload: dict) -> dict:
                 content_markdown, summary_ids_json, source_fingerprint, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                report_id, payload["periodType"], payload["periodStart"],
-                payload["periodEnd"], payload["timezone"], payload["title"],
+                report_id,
+                payload["periodType"],
+                payload["periodStart"],
+                payload["periodEnd"],
+                payload["timezone"],
+                payload["title"],
                 payload["contentMarkdown"],
                 json.dumps(payload["summaryIds"], ensure_ascii=False),
-                payload["sourceFingerprint"], now,
+                payload["sourceFingerprint"],
+                now,
             ),
         )
         row = connection.execute(
             """SELECT * FROM summary_reports WHERE period_type=? AND period_start=?
                AND period_end=? AND source_fingerprint=?""",
             (
-                payload["periodType"], payload["periodStart"], payload["periodEnd"],
+                payload["periodType"],
+                payload["periodStart"],
+                payload["periodEnd"],
                 payload["sourceFingerprint"],
             ),
         ).fetchone()
@@ -782,12 +848,16 @@ def save_summary_report(payload: dict) -> dict:
 def _report_from_row(row) -> dict:
     item = dict(row)
     return {
-        "id": item["id"], "periodType": item["period_type"],
-        "periodStart": item["period_start"], "periodEnd": item["period_end"],
-        "timezone": item["timezone"], "title": item["title"],
+        "id": item["id"],
+        "periodType": item["period_type"],
+        "periodStart": item["period_start"],
+        "periodEnd": item["period_end"],
+        "timezone": item["timezone"],
+        "title": item["title"],
         "contentMarkdown": item["content_markdown"],
         "summaryIds": json.loads(item["summary_ids_json"]),
-        "sourceFingerprint": item["source_fingerprint"], "createdAt": item["created_at"],
+        "sourceFingerprint": item["source_fingerprint"],
+        "createdAt": item["created_at"],
     }
 
 
@@ -847,27 +917,21 @@ def delete_review_data() -> dict:
             "candidates": connection.execute(
                 "SELECT COUNT(*) FROM extraction_candidates"
             ).fetchone()[0],
-            "mappings": connection.execute(
-                "SELECT COUNT(*) FROM contact_mappings"
-            ).fetchone()[0],
-            "snapshots": connection.execute(
-                "SELECT COUNT(*) FROM directory_snapshots"
-            ).fetchone()[0],
+            "mappings": connection.execute("SELECT COUNT(*) FROM contact_mappings").fetchone()[0],
+            "snapshots": connection.execute("SELECT COUNT(*) FROM directory_snapshots").fetchone()[
+                0
+            ],
             "summaries": connection.execute(
                 "SELECT COUNT(*) FROM conversation_summary_versions"
             ).fetchone()[0],
-            "reports": connection.execute(
-                "SELECT COUNT(*) FROM summary_reports"
-            ).fetchone()[0],
-            "triageSegments": connection.execute(
-                "SELECT COUNT(*) FROM triage_segments"
-            ).fetchone()[0],
-            "pipelineRuns": connection.execute(
-                "SELECT COUNT(*) FROM pipeline_runs"
-            ).fetchone()[0],
-            "pipelineEvents": connection.execute(
-                "SELECT COUNT(*) FROM pipeline_events"
-            ).fetchone()[0],
+            "reports": connection.execute("SELECT COUNT(*) FROM summary_reports").fetchone()[0],
+            "triageSegments": connection.execute("SELECT COUNT(*) FROM triage_segments").fetchone()[
+                0
+            ],
+            "pipelineRuns": connection.execute("SELECT COUNT(*) FROM pipeline_runs").fetchone()[0],
+            "pipelineEvents": connection.execute("SELECT COUNT(*) FROM pipeline_events").fetchone()[
+                0
+            ],
         }
         connection.execute("DELETE FROM pipeline_events")
         connection.execute("DELETE FROM pipeline_runs")
@@ -887,25 +951,28 @@ def delete_review_data() -> dict:
     return counts
 
 
-def save_triage_segment(package: dict, result: dict, directory: dict, override_status: str = "") -> dict:
+def save_triage_segment(
+    package: dict, result: dict, directory: dict, override_status: str = ""
+) -> dict:
     """Persist routing metadata while source message bodies remain in the archive DB."""
     initialize_gui_database()
     now = utc_now()
     decision = result.get("decision") or "pending_triage" if override_status else result["decision"]
-    exact_students = {
-        str(item.get("name") or ""): item for item in directory.get("students") or []
-    }
+    exact_students = {str(item.get("name") or ""): item for item in directory.get("students") or []}
     linked = [
-        exact_students[name] for name in result.get("studentNames") or []
-        if name in exact_students
+        exact_students[name] for name in result.get("studentNames") or [] if name in exact_students
     ]
-    unmatched_names = list(dict.fromkeys(
-        str(name).strip() for name in result.get("unmatchedStudentNames") or []
-        if str(name).strip()
-    ))
+    unmatched_names = list(
+        dict.fromkeys(
+            str(name).strip()
+            for name in result.get("unmatchedStudentNames") or []
+            if str(name).strip()
+        )
+    )
     with connect_gui() as connection:
         retired_names = {
-            row[0] for row in connection.execute(
+            row[0]
+            for row in connection.execute(
                 "SELECT student_name FROM retired_student_identities"
             ).fetchall()
         }
@@ -945,27 +1012,42 @@ def save_triage_segment(package: dict, result: dict, directory: dict, override_s
                  model_profile_id=excluded.model_profile_id, model_name=excluded.model_name,
                  directory_version=excluded.directory_version, updated_at=excluded.updated_at""",
             (
-                package["id"], package.get("sourceId") or "wecom-local",
+                package["id"],
+                package.get("sourceId") or "wecom-local",
                 int(package.get("sourceWatermark") or 0),
-                package["conversation"]["id"], package["conversation"].get("title") or "",
-                package.get("timeRange", {}).get("start"), package.get("timeRange", {}).get("end"),
-                json.dumps(message_ids, ensure_ascii=False), package["fingerprint"], decision, status,
+                package["conversation"]["id"],
+                package["conversation"].get("title") or "",
+                package.get("timeRange", {}).get("start"),
+                package.get("timeRange", {}).get("end"),
+                json.dumps(message_ids, ensure_ascii=False),
+                package["fingerprint"],
+                decision,
+                status,
                 json.dumps(result.get("reasonCodes") or [], ensure_ascii=False),
                 result.get("classifier") or "semantic-triage-v1",
-                result.get("modelProfileId"), result.get("modelName"), directory.get("version"),
-                _suggest_semester(package, directory), now, now,
+                result.get("modelProfileId"),
+                result.get("modelName"),
+                directory.get("version"),
+                _suggest_semester(package, directory),
+                now,
+                now,
             ),
         )
         connection.execute("DELETE FROM triage_student_links WHERE segment_id=?", (package["id"],))
-        connection.execute("DELETE FROM triage_unmatched_names WHERE segment_id=?", (package["id"],))
+        connection.execute(
+            "DELETE FROM triage_unmatched_names WHERE segment_id=?", (package["id"],)
+        )
         for student in linked:
             connection.execute(
                 """INSERT INTO triage_student_links
                    (segment_id, student_id, student_business_id, student_name, class_id,
                     match_method, match_status) VALUES (?, ?, ?, ?, ?, 'exact_name', 'automatic')""",
                 (
-                    package["id"], student["id"], student.get("studentId") or "",
-                    student["name"], student.get("classId"),
+                    package["id"],
+                    student["id"],
+                    student.get("studentId") or "",
+                    student["name"],
+                    student.get("classId"),
                 ),
             )
         for name in unmatched_names:
@@ -981,7 +1063,8 @@ def _suggest_semester(package: dict, directory: dict) -> Optional[str]:
     occurred = package.get("timeRange", {}).get("end") or ""
     date = occurred[:10]
     matches = [
-        item for item in directory.get("semesters") or []
+        item
+        for item in directory.get("semesters") or []
         if item.get("startDate", "") <= date <= item.get("endDate", "")
     ]
     return matches[0]["id"] if len(matches) == 1 else None
@@ -1022,39 +1105,57 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
                 (item["id"],),
             ).fetchall()
             unmatched_names = [
-                name_row["student_name"] for name_row in connection.execute(
+                name_row["student_name"]
+                for name_row in connection.execute(
                     """SELECT student_name FROM triage_unmatched_names
                        WHERE segment_id=? ORDER BY student_name""",
                     (item["id"],),
                 ).fetchall()
             ]
-            output.append({
-                "id": item["id"], "sourceId": item["source_id"],
-                "sourceWatermark": item["source_watermark"],
-                "conversationId": item["conversation_id"],
-                "conversationTitle": item["conversation_title"],
-                "timeStart": item["time_start"], "timeEnd": item["time_end"],
-                "messageIds": json.loads(item["message_ids_json"]),
-                "fingerprint": item["fingerprint"], "decision": item["decision"],
-                "status": item["status"], "reasonCodes": json.loads(item["reason_codes_json"]),
-                "classifier": item["classifier"], "modelProfileId": item["model_profile_id"],
-                "modelName": item["model_name"], "directoryVersion": item["directory_version"],
-                "semesterId": item["semester_id"],
-                "students": [{
-                    "id": link["student_id"], "studentId": link["student_business_id"],
-                    "name": link["student_name"], "classId": link["class_id"],
-                    "matchMethod": link["match_method"], "matchStatus": link["match_status"],
-                } for link in links],
-                "unmatchedStudentNames": unmatched_names,
-                "delivery": {
-                    "status": delivery["status"],
-                    "attemptCount": delivery["attempt_count"],
-                    "remoteStatus": delivery["remote_status"],
-                    "errorCode": delivery["last_error"],
-                    "updatedAt": delivery["updated_at"],
-                } if delivery else None,
-                "createdAt": item["created_at"], "updatedAt": item["updated_at"],
-            })
+            output.append(
+                {
+                    "id": item["id"],
+                    "sourceId": item["source_id"],
+                    "sourceWatermark": item["source_watermark"],
+                    "conversationId": item["conversation_id"],
+                    "conversationTitle": item["conversation_title"],
+                    "timeStart": item["time_start"],
+                    "timeEnd": item["time_end"],
+                    "messageIds": json.loads(item["message_ids_json"]),
+                    "fingerprint": item["fingerprint"],
+                    "decision": item["decision"],
+                    "status": item["status"],
+                    "reasonCodes": json.loads(item["reason_codes_json"]),
+                    "classifier": item["classifier"],
+                    "modelProfileId": item["model_profile_id"],
+                    "modelName": item["model_name"],
+                    "directoryVersion": item["directory_version"],
+                    "semesterId": item["semester_id"],
+                    "students": [
+                        {
+                            "id": link["student_id"],
+                            "studentId": link["student_business_id"],
+                            "name": link["student_name"],
+                            "classId": link["class_id"],
+                            "matchMethod": link["match_method"],
+                            "matchStatus": link["match_status"],
+                        }
+                        for link in links
+                    ],
+                    "unmatchedStudentNames": unmatched_names,
+                    "delivery": {
+                        "status": delivery["status"],
+                        "attemptCount": delivery["attempt_count"],
+                        "remoteStatus": delivery["remote_status"],
+                        "errorCode": delivery["last_error"],
+                        "updatedAt": delivery["updated_at"],
+                    }
+                    if delivery
+                    else None,
+                    "createdAt": item["created_at"],
+                    "updatedAt": item["updated_at"],
+                }
+            )
     return output
 
 
@@ -1065,22 +1166,22 @@ def list_retired_student_identities() -> list:
             """SELECT student_name, last_message_at, threshold_months, archived_at
                FROM retired_student_identities ORDER BY archived_at DESC"""
         ).fetchall()
-    return [{
-        "studentName": row["student_name"],
-        "lastMessageAt": row["last_message_at"],
-        "thresholdMonths": row["threshold_months"],
-        "archivedAt": row["archived_at"],
-    } for row in rows]
+    return [
+        {
+            "studentName": row["student_name"],
+            "lastMessageAt": row["last_message_at"],
+            "thresholdMonths": row["threshold_months"],
+            "archivedAt": row["archived_at"],
+        }
+        for row in rows
+    ]
 
 
 def archive_retired_student_identities(items: list, threshold_months: int) -> dict:
     initialize_gui_database()
     now = utc_now()
     names = list(dict.fromkeys(str(item["studentName"]).strip() for item in items))
-    last_by_name = {
-        str(item["studentName"]).strip(): str(item["lastMessageAt"])
-        for item in items
-    }
+    last_by_name = {str(item["studentName"]).strip(): str(item["lastMessageAt"]) for item in items}
     with connect_gui() as connection:
         for name in names:
             connection.execute(
@@ -1123,13 +1224,16 @@ def archive_retired_student_identities(items: list, threshold_months: int) -> di
 
 def retired_names_in_package(package: dict) -> list:
     initialize_gui_database()
-    text = "\n".join([
-        package.get("conversation", {}).get("title") or "",
-        *[item.get("content") or "" for item in package.get("messages") or []],
-    ])
+    text = "\n".join(
+        [
+            package.get("conversation", {}).get("title") or "",
+            *[item.get("content") or "" for item in package.get("messages") or []],
+        ]
+    )
     with connect_gui() as connection:
         names = [
-            row["student_name"] for row in connection.execute(
+            row["student_name"]
+            for row in connection.execute(
                 "SELECT student_name FROM retired_student_identities"
             ).fetchall()
         ]
@@ -1165,8 +1269,11 @@ def align_triage_segment(
                    (segment_id, student_id, student_business_id, student_name, class_id,
                     match_method, match_status) VALUES (?, ?, ?, ?, ?, 'manual', 'confirmed')""",
                 (
-                    segment_id, student["id"], student.get("studentId") or "",
-                    student["name"], student.get("classId"),
+                    segment_id,
+                    student["id"],
+                    student.get("studentId") or "",
+                    student["name"],
+                    student.get("classId"),
                 ),
             )
         connection.execute(
@@ -1177,7 +1284,9 @@ def align_triage_segment(
             if identity_kind not in {"conversation", "sender"}:
                 raise ValueError("identity kind must be conversation or sender")
             student = indexed[unique_ids[0]]
-            stable_key = identity_key.strip() if identity_kind == "sender" else row["conversation_id"]
+            stable_key = (
+                identity_key.strip() if identity_kind == "sender" else row["conversation_id"]
+            )
             if not stable_key:
                 raise ValueError("sender identity requires a non-empty key")
             connection.execute(
@@ -1192,9 +1301,16 @@ def align_triage_segment(
                      snapshot_version=excluded.snapshot_version, confirmed_at=excluded.confirmed_at,
                      status='valid'""",
                 (
-                    row["source_id"], row["conversation_id"], identity_kind, stable_key,
-                    row["conversation_title"], student["id"], student.get("studentId") or "",
-                    student["name"], snapshot_version, now,
+                    row["source_id"],
+                    row["conversation_id"],
+                    identity_kind,
+                    stable_key,
+                    row["conversation_title"],
+                    student["id"],
+                    student.get("studentId") or "",
+                    student["name"],
+                    snapshot_version,
+                    now,
                 ),
             )
     return get_triage_segment(segment_id)
@@ -1213,7 +1329,8 @@ def remembered_student_ids(
         ).fetchall()
     senders = set(sender_keys or [])
     return [
-        row["student_id"] for row in rows
+        row["student_id"]
+        for row in rows
         if row["conversation_title"] == conversation_title
         and (
             row["identity_kind"] == "conversation"
@@ -1248,9 +1365,15 @@ def save_source_identity_mapping(
                  confirmed_at=excluded.confirmed_at,
                  status='valid'""",
             (
-                source_id, conversation_id, conversation_id, conversation_title,
-                student["id"], student.get("studentId") or "", student["name"],
-                snapshot_version, now,
+                source_id,
+                conversation_id,
+                conversation_id,
+                conversation_title,
+                student["id"],
+                student.get("studentId") or "",
+                student["name"],
+                snapshot_version,
+                now,
             ),
         )
     return {
@@ -1266,7 +1389,9 @@ def save_source_identity_mapping(
     }
 
 
-def record_delivery(segment_id: str, batch_id: str, status: str, remote_status: str = "", error: str = "") -> dict:
+def record_delivery(
+    segment_id: str, batch_id: str, status: str, remote_status: str = "", error: str = ""
+) -> dict:
     initialize_gui_database()
     now = utc_now()
     delivered_at = now if status == "delivered" else None
@@ -1362,8 +1487,7 @@ def triage_incomplete_summary(source_id: str = "") -> dict:
 def _safe_pipeline_text(value: str, max_length: int = 120) -> str:
     text = str(value or "")[:max_length]
     if text and not all(
-        character.isalnum() or character in {"_", "-", ".", ":", "/"}
-        for character in text
+        character.isalnum() or character in {"_", "-", ".", ":", "/"} for character in text
     ):
         raise ValueError("pipeline log text contains unsupported characters")
     return text
@@ -1416,9 +1540,7 @@ def start_pipeline_run(
                VALUES (?, ?, ?, 'running', ?, ?, ?, ?)""",
             (run_id, source, safe_trigger, profile or None, model or None, now, now),
         )
-        row = connection.execute(
-            "SELECT * FROM pipeline_runs WHERE id=?", (run_id,)
-        ).fetchone()
+        row = connection.execute("SELECT * FROM pipeline_runs WHERE id=?", (run_id,)).fetchone()
     return dict(row)
 
 
@@ -1474,19 +1596,23 @@ def update_pipeline_run(
         if value is not None:
             assignments.append(f"{column}=?")
             parameters.append(max(0, int(value)))
-    assignments.extend([
-        "processed_count=processed_count+?",
-        "failed_count=failed_count+?",
-        "duration_ms=duration_ms+?",
-        "last_error_code=?",
-    ])
-    parameters.extend([
-        max(0, int(processed_delta)),
-        max(0, int(failed_delta)),
-        max(0, int(duration_delta_ms)),
-        safe_error or None,
-        run_id,
-    ])
+    assignments.extend(
+        [
+            "processed_count=processed_count+?",
+            "failed_count=failed_count+?",
+            "duration_ms=duration_ms+?",
+            "last_error_code=?",
+        ]
+    )
+    parameters.extend(
+        [
+            max(0, int(processed_delta)),
+            max(0, int(failed_delta)),
+            max(0, int(duration_delta_ms)),
+            safe_error or None,
+            run_id,
+        ]
+    )
     with connect_gui() as connection:
         cursor = connection.execute(
             f"UPDATE pipeline_runs SET {', '.join(assignments)} WHERE id=?",
@@ -1494,9 +1620,7 @@ def update_pipeline_run(
         )
         if cursor.rowcount != 1:
             raise ValueError("pipeline run not found")
-        row = connection.execute(
-            "SELECT * FROM pipeline_runs WHERE id=?", (run_id,)
-        ).fetchone()
+        row = connection.execute("SELECT * FROM pipeline_runs WHERE id=?", (run_id,)).fetchone()
     return dict(row)
 
 
@@ -1540,9 +1664,7 @@ def record_pipeline_event(
                 now,
             ),
         )
-        row = connection.execute(
-            "SELECT * FROM pipeline_events WHERE id=?", (event_id,)
-        ).fetchone()
+        row = connection.execute("SELECT * FROM pipeline_events WHERE id=?", (event_id,)).fetchone()
     result = dict(row)
     result["metrics"] = json.loads(result.pop("metrics_json"))
     return result
@@ -1558,10 +1680,14 @@ def pipeline_log_snapshot(run_limit: int = 20, event_limit: int = 100) -> dict:
             "SELECT * FROM pipeline_runs ORDER BY started_at DESC LIMIT ?",
             (safe_run_limit,),
         ).fetchall()
-        event_rows = connection.execute(
-            "SELECT * FROM pipeline_events ORDER BY created_at DESC LIMIT ?",
-            (safe_event_limit,),
-        ).fetchall() if safe_event_limit else []
+        event_rows = (
+            connection.execute(
+                "SELECT * FROM pipeline_events ORDER BY created_at DESC LIMIT ?",
+                (safe_event_limit,),
+            ).fetchall()
+            if safe_event_limit
+            else []
+        )
     runs = [dict(row) for row in run_rows]
     events = []
     for row in event_rows:

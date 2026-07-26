@@ -109,7 +109,9 @@ def archive_conversation_row(
     return report
 
 
-def _select_target_conversation(row: int, config: dict, expected: dict = None, candidates: list = None) -> dict:
+def _select_target_conversation(
+    row: int, config: dict, expected: dict = None, candidates: list = None
+) -> dict:
     try:
         result = select_existing_conversation(
             row,
@@ -137,7 +139,8 @@ def _select_after_sidebar_scroll(
     settle_seconds = float(settings.get("sidebar_settle_seconds", 0.25))
     offsets = settings.get("scroll_probe_offsets") or [0, -0.03, 0.03, -0.08, 0.08]
     max_row = max(
-        [row] + [
+        [row]
+        + [
             int(candidate.get("row_index", 0))
             for candidate in (candidates or [])
             if candidate.get("row_index") is not None
@@ -203,6 +206,7 @@ def _should_retry_with_sidebar_scroll(error: Exception) -> bool:
 
 def _persist(report):
     from pathlib import Path
+
     Path(report["report_path"]).write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )

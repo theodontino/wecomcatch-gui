@@ -7,20 +7,31 @@ from pathlib import Path
 
 from .paths import BUILD_DIR, DIAGNOSTICS_DIR, PROJECT_ROOT, ensure_layout
 
-
 NATIVE_SOURCE = PROJECT_ROOT / "native" / "AXDump.m"
 NATIVE_BINARY = BUILD_DIR / "axdump"
 
 
 def build_native_tool() -> Path:
     ensure_layout()
-    needs_build = not NATIVE_BINARY.exists() or NATIVE_SOURCE.stat().st_mtime > NATIVE_BINARY.stat().st_mtime
+    needs_build = (
+        not NATIVE_BINARY.exists() or NATIVE_SOURCE.stat().st_mtime > NATIVE_BINARY.stat().st_mtime
+    )
     if needs_build:
         result = subprocess.run(
             [
-                "clang", "-fobjc-arc", "-fmodules", "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
-                "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
-                str(NATIVE_SOURCE), "-o", str(NATIVE_BINARY),
+                "clang",
+                "-fobjc-arc",
+                "-fmodules",
+                "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
+                "-framework",
+                "Foundation",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "ApplicationServices",
+                str(NATIVE_SOURCE),
+                "-o",
+                str(NATIVE_BINARY),
             ],
             text=True,
             capture_output=True,
@@ -109,13 +120,15 @@ def conversation_candidates(payload: dict) -> list:
     for row_index, row in enumerate(table.get("children", [])):
         if row.get("role") != "AXRow" or not _is_conversation_row(row):
             continue
-        rows.append({
-            "row_index": row_index,
-            "selected": bool(row.get("selected")),
-            "position": row.get("position"),
-            "size": row.get("size"),
-            "fields": _row_text_fields(row),
-        })
+        rows.append(
+            {
+                "row_index": row_index,
+                "selected": bool(row.get("selected")),
+                "position": row.get("position"),
+                "size": row.get("size"),
+                "fields": _row_text_fields(row),
+            }
+        )
     return conversation_candidates_from_rows({"rows": rows})
 
 
@@ -140,30 +153,32 @@ def conversation_candidates_from_rows(payload: dict) -> list:
         visible_time = next((text for text in reversed(secondary) if _is_time_label(text)), None)
         account_badges = [text for text in secondary if _is_account_badge(text)]
         previews = [
-            text for text in secondary
-            if text != visible_time and not _is_account_badge(text)
+            text for text in secondary if text != visible_time and not _is_account_badge(text)
         ]
         unread_badges = [
-            field["text"] for field in fields
+            field["text"]
+            for field in fields
             if field["role"] == "AXButton" and field["text"].isdigit()
         ]
-        candidates.append({
-            "id": f"ax-{digest}",
-            "title": title,
-            "subtitle": previews[0] if previews else None,
-            "latest_preview": previews[0] if previews else None,
-            "visible_time": visible_time,
-            "account_badges": account_badges,
-            "identity_hint": identity_hint,
-            "source_role": "AXRow",
-            "row_index": row_index,
-            "position": row.get("position"),
-            "size": row.get("size"),
-            "field_count": len(fields),
-            "selected": bool(row.get("selected")),
-            "unread_hint": bool(unread_badges),
-            "unread_count_hint": sum(int(value) for value in unread_badges),
-        })
+        candidates.append(
+            {
+                "id": f"ax-{digest}",
+                "title": title,
+                "subtitle": previews[0] if previews else None,
+                "latest_preview": previews[0] if previews else None,
+                "visible_time": visible_time,
+                "account_badges": account_badges,
+                "identity_hint": identity_hint,
+                "source_role": "AXRow",
+                "row_index": row_index,
+                "position": row.get("position"),
+                "size": row.get("size"),
+                "field_count": len(fields),
+                "selected": bool(row.get("selected")),
+                "unread_hint": bool(unread_badges),
+                "unread_count_hint": sum(int(value) for value in unread_badges),
+            }
+        )
     title_counts = {}
     for candidate in candidates:
         normalized = " ".join(candidate["title"].split()).casefold()
@@ -183,7 +198,8 @@ def resolve_conversation_candidate(candidates: list, expected: dict) -> dict:
 
     normalized_title = (_clean(expected.get("title") or "") or "").casefold()
     same_title = [
-        candidate for candidate in candidates
+        candidate
+        for candidate in candidates
         if (_clean(candidate.get("title") or "") or "").casefold() == normalized_title
     ]
     if not same_title:
@@ -193,14 +209,16 @@ def resolve_conversation_candidate(candidates: list, expected: dict) -> dict:
 
     expected_subtitle = _clean(expected.get("subtitle"))
     subtitle_matches = [
-        candidate for candidate in same_title
+        candidate
+        for candidate in same_title
         if expected_subtitle and _clean(candidate.get("subtitle")) == expected_subtitle
     ]
     if len(subtitle_matches) == 1:
         return subtitle_matches[0]
     expected_time = _clean(expected.get("visible_time"))
     time_matches = [
-        candidate for candidate in subtitle_matches or same_title
+        candidate
+        for candidate in subtitle_matches or same_title
         if expected_time and _clean(candidate.get("visible_time")) == expected_time
     ]
     if len(time_matches) == 1:
@@ -244,14 +262,16 @@ def _row_text_fields(row):
         if key in seen:
             continue
         seen.add(key)
-        fields.append({
-            "role": node.get("role"),
-            "text": text,
-            "x": position.get("x", 0),
-            "y": position.get("y", 0),
-            "width": (node.get("size") or {}).get("width", 0),
-            "height": (node.get("size") or {}).get("height", 0),
-        })
+        fields.append(
+            {
+                "role": node.get("role"),
+                "text": text,
+                "x": position.get("x", 0),
+                "y": position.get("y", 0),
+                "width": (node.get("size") or {}).get("width", 0),
+                "height": (node.get("size") or {}).get("height", 0),
+            }
+        )
     fields.sort(key=lambda field: (field["y"], field["x"]))
     return fields
 
@@ -267,14 +287,16 @@ def _normalize_fields(fields):
         if key in seen:
             continue
         seen.add(key)
-        normalized.append({
-            "role": field.get("role"),
-            "text": text,
-            "x": field.get("x", 0),
-            "y": field.get("y", 0),
-            "width": field.get("width", 0),
-            "height": field.get("height", 0),
-        })
+        normalized.append(
+            {
+                "role": field.get("role"),
+                "text": text,
+                "x": field.get("x", 0),
+                "y": field.get("y", 0),
+                "width": field.get("width", 0),
+                "height": field.get("height", 0),
+            }
+        )
     normalized.sort(key=lambda field: (field["y"], field["x"]))
     return normalized
 
@@ -305,8 +327,21 @@ def _clean(value):
 
 
 _IGNORED_LABELS = {
-    "搜索", "search", "聊天", "通讯录", "工作台", "文档", "邮件", "会议",
-    "日程", "微盘", "收藏", "更多", "最小化", "最大化", "关闭",
+    "搜索",
+    "search",
+    "聊天",
+    "通讯录",
+    "工作台",
+    "文档",
+    "邮件",
+    "会议",
+    "日程",
+    "微盘",
+    "收藏",
+    "更多",
+    "最小化",
+    "最大化",
+    "关闭",
 }
 
 _ACCOUNT_BADGES = {"@微信", "微信", "外部", "外部联系人"}

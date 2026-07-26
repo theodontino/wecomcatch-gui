@@ -296,6 +296,7 @@ const pipelineStatusLabels: Record<string, string> = {
 function HandoffPage({ notify }: { notify: (message: string) => void }) {
   const [data, setData] = useState<Json | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [publishingId, setPublishingId] = useState<string | null>(null);
   const refresh = () => api("/api/v1/handoff").then(setData).catch((error) => notify(error.message));
   useEffect(() => { refresh(); }, []);
   const publish = async () => {
@@ -313,39 +314,80 @@ function HandoffPage({ notify }: { notify: (message: string) => void }) {
       setPublishing(false);
     }
   };
+  const publishOne = async (id: string) => {
+    setPublishingId(id);
+    try {
+      const result = await api(`/api/v1/handoff/publish/${encodeURIComponent(id)}`, {
+        method: "POST",
+        body: "{}",
+      });
+      notify(result.status === "duplicate" ? "已发布（重复跳过）" : "发布成功");
+      await refresh();
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setPublishingId(null);
+    }
+  };
+  const readyItems = data?.readyItems || [];
+  const publishedItems = data?.packages || [];
   return <>
     <PageTitle
       eyebrow="离线转交"
       title="Student Track 中转仓库"
       description="WCC 只写入经过筛选的证据包；Student Track 可在 WCC 关闭后继续读取并写回安全回执。"
-      action={<button className="primary" disabled={publishing || !data?.readyCount} onClick={publish}>
-        {publishing ? "正在发布…" : `发布待转交项目${data?.readyCount ? `（${data.readyCount}）` : ""}`}
+      action={<button className="primary" disabled={publishing || !readyItems.length} onClick={publish}>
+        {publishing ? "正在发布…" : `发布全部待转交${readyItems.length ? `（${readyItems.length}）` : ""}`}
       </button>}
     />
     <div className="card table-card">
-      <div className="card-head"><div><span className="eyebrow">共享目录</span><h2>文件交接状态</h2></div><button className="secondary" onClick={refresh}>刷新回执</button></div>
-      <p className="muted">目录由配置项 <code>WECOMCATCH_ST_EXCHANGE_ROOT</code> 指定。WCC 不移动、不覆盖、不删除已发布文件。</p>
+      <div className="card-head"><div><span className="eyebrow">共享目录</span><h2>待发布候选</h2></div><span className="muted">LLM 初筛后可直接发布到中转目录</span></div>
       <div className="contract-stats">
-        <span><strong>{data?.readyCount || 0}</strong> 待发布</span>
-        <span><strong>{data?.publishedCount || 0}</strong> 已落盘</span>
+        <span><strong>{readyItems.length}</strong> 待发布</span>
+        <span><strong>{publishedItems.length}</strong> 已落盘</span>
         <span><strong>v1</strong> 文件协议</span>
       </div>
-      <div className="table-wrap"><table><thead><tr><th>会话</th><th>消息</th><th>ST 回执</th><th>发布时间</th></tr></thead><tbody>
-        {(data?.packages || []).map((item: Json) => <tr key={`${item.sourceId}-${item.packageId}`}>
-          <td><strong>{item.conversationTitle}</strong><small>{item.packageId}</small></td>
-          <td>{item.messageCount}</td>
-          <td><Pill tone={item.receipt?.status === "accepted" || item.receipt?.status === "duplicate" ? "green" : item.receipt ? "amber" : "blue"}>
-            {item.receipt?.status === "accepted" ? "已接收"
-              : item.receipt?.status === "duplicate" ? "重复已跳过"
-                : item.receipt?.status === "rejected" ? "需人工处理"
-                  : item.receipt?.status === "retryable_failure" ? "稍后重试"
-                    : "等待 ST"}
-          </Pill></td>
-          <td>{item.producedAt ? new Date(item.producedAt).toLocaleString("zh-CN") : "—"}</td>
-        </tr>)}
-      </tbody></table></div>
-      {!data?.packages?.length && <Empty title="中转仓库为空" body="处理流水线完成初筛后，在这里一次性发布准备好的证据包。" />}
+      {readyItems.length > 0 && (
+        <div className="table-wrap"><table><thead><tr><th>会话</th><th>消息</th><th>关联学生</th><th>判定理由</th><th></th></tr></thead><tbody>
+          {readyItems.map((item: Json) => <tr key={item.id}>
+            <td><strong>{item.conversationTitle}</strong><small>{item.id}</small></td>
+            <td>{item.messageCount}</td>
+            <td>{(item.students || []).map((s: Json) => s.name).join("、") || "—"}</td>
+            <td>{(item.reasonCodes || []).slice(0, 2).map((code: string) => (
+              <Pill key={code}>{reasonLabels[code] || code}</Pill>
+            ))}</td>
+            <td>
+              <button className="secondary" disabled={publishingId === item.id} onClick={() => publishOne(item.id)}>
+                {publishingId === item.id ? "发布中…" : "发布"}
+              </button>
+            </td>
+          </tr>)}
+        </tbody></table></div>
+      )}
+      {!readyItems.length && !publishedItems.length && (
+        <Empty title="中转仓库为空" body="处理流水线完成初筛后，待发布候展会出现在这里。" />
+      )}
     </div>
+    {publishedItems.length > 0 && (
+      <div className="card table-card">
+        <div className="card-head"><div><span className="eyebrow">共享目录</span><h2>已发布证据包</h2></div><button className="secondary" onClick={refresh}>刷新回执</button></div>
+        <p className="muted">目录由配置项 <code>WECOMCATCH_ST_EXCHANGE_ROOT</code> 指定。WCC 不移动、不覆盖、不删除已发布文件。</p>
+        <div className="table-wrap"><table><thead><tr><th>会话</th><th>消息</th><th>ST 回执</th><th>发布时间</th></tr></thead><tbody>
+          {publishedItems.map((item: Json) => <tr key={`${item.sourceId}-${item.packageId}`}>
+            <td><strong>{item.conversationTitle}</strong><small>{item.packageId}</small></td>
+            <td>{item.messageCount}</td>
+            <td><Pill tone={item.receipt?.status === "accepted" || item.receipt?.status === "duplicate" ? "green" : item.receipt ? "amber" : "blue"}>
+              {item.receipt?.status === "accepted" ? "已接收"
+                : item.receipt?.status === "duplicate" ? "重复已跳过"
+                  : item.receipt?.status === "rejected" ? "需人工处理"
+                    : item.receipt?.status === "retryable_failure" ? "稍后重试"
+                      : "等待 ST"}
+            </Pill></td>
+            <td>{item.producedAt ? new Date(item.producedAt).toLocaleString("zh-CN") : "—"}</td>
+          </tr>)}
+        </tbody></table></div>
+      </div>
+    )}
   </>;
 }
 

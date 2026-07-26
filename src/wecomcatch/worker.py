@@ -28,16 +28,21 @@ def main(argv=None) -> int:
         load_config(),
         conversation_ids=conversation_ids,
     )
-    print(json.dumps({
-        "status": report["status"],
-        "task_count": report["task_count"],
-        "completed": sum(
-            item.get("status") in {"complete", "client_limit"}
-            for item in report["tasks"]
-        ),
-        "failed": sum(item.get("status") == "failed" for item in report["tasks"]),
-        "report": report["report_path"],
-    }, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "status": report["status"],
+                "task_count": report["task_count"],
+                "completed": sum(
+                    item.get("status") in {"complete", "client_limit"} for item in report["tasks"]
+                ),
+                "failed": sum(item.get("status") == "failed" for item in report["tasks"]),
+                "report": report["report_path"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0 if report["status"] == "complete" else 2
 
 

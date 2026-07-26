@@ -15,7 +15,6 @@ from .openai_compat import (
     structured_payload_variants,
 )
 
-
 SYSTEM_PROMPT = """You summarize supplied WeCom messages into one factual candidate.
 Return JSON only with keys summary, confidence, evidence. confidence is high, medium, or low.
 evidence is an array of {messageId, quote}; every quote must be an exact substring of that
@@ -60,9 +59,7 @@ def run_openai_compatible_extraction(
     if not model:
         raise RuntimeError("model name is not configured")
     secret = load_api_secret(keychain or ModelKeychain(), base_url)
-    message_text = "\n".join(
-        f"[{item['id']}] {item.get('content') or ''}" for item in messages
-    )
+    message_text = "\n".join(f"[{item['id']}] {item.get('content') or ''}" for item in messages)
     payload = {
         "model": model,
         "temperature": 0,
@@ -98,9 +95,7 @@ def run_openai_compatible_extraction(
                 confidence = candidate.get("confidence")
                 if confidence not in {"high", "medium", "low"}:
                     raise ValueError("model returned an invalid confidence")
-                evidence = validate_grounded_evidence(
-                    messages, candidate.get("evidence") or []
-                )
+                evidence = validate_grounded_evidence(messages, candidate.get("evidence") or [])
                 return {"summary": summary, "confidence": confidence, "evidence": evidence}
             except HTTPError as error:
                 last_error = error
@@ -137,19 +132,21 @@ def run_openai_compatible_summary(
     if not model:
         raise RuntimeError("model name is not configured")
     secret = load_api_secret(keychain or ModelKeychain(), base_url)
-    message_text = "\n".join(
-        f"[{item['id']}] {item.get('content') or ''}" for item in messages
-    )
+    message_text = "\n".join(f"[{item['id']}] {item.get('content') or ''}" for item in messages)
     payload = {
         "model": model,
         "temperature": 0,
         "messages": [
             {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
-            {"role": "user", "content": (
-                "Previous cumulative summary:\n"
-                + (previous_summary or "(none)")
-                + "\n\nNew messages:\n" + message_text
-            )},
+            {
+                "role": "user",
+                "content": (
+                    "Previous cumulative summary:\n"
+                    + (previous_summary or "(none)")
+                    + "\n\nNew messages:\n"
+                    + message_text
+                ),
+            },
         ],
     }
     last_error = None
@@ -177,11 +174,11 @@ def run_openai_compatible_summary(
                 delta_summary = str(result.get("deltaSummary") or "").strip()
                 if not summary or not delta_summary:
                     raise ValueError("model returned an empty incremental summary")
-                evidence = validate_grounded_evidence(
-                    messages, result.get("evidence") or []
-                )
+                evidence = validate_grounded_evidence(messages, result.get("evidence") or [])
                 return {
-                    "summary": summary, "deltaSummary": delta_summary, "evidence": evidence,
+                    "summary": summary,
+                    "deltaSummary": delta_summary,
+                    "evidence": evidence,
                 }
             except HTTPError as error:
                 last_error = error

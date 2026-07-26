@@ -17,7 +17,6 @@ from .config import load_config
 from .database import initialize as initialize_archive
 from .paths import DATABASE_PATH
 
-
 CONTRACT_VERSION = "wcc.candidate-message-package.v2"
 SEGMENT_GAP_SECONDS = 4 * 60 * 60
 MAX_MESSAGES_PER_SEGMENT = 80
@@ -36,6 +35,8 @@ _AD_MARKERS = (
     "加群领取",
     "免费领取资料",
 )
+
+
 def list_candidate_message_packages(
     after_watermark: int = 0,
     limit: int = 100,
@@ -117,13 +118,10 @@ def list_candidate_message_packages(
         filter_reason = _basic_filter_reason(item)
         if filter_reason:
             continue
-        if (
-            current
-            and (
-                item["conversation_id"] != current_conversation
-                or _starts_new_segment(current[-1], item)
-                or len(current) >= MAX_MESSAGES_PER_SEGMENT
-            )
+        if current and (
+            item["conversation_id"] != current_conversation
+            or _starts_new_segment(current[-1], item)
+            or len(current) >= MAX_MESSAGES_PER_SEGMENT
         ):
             all_segments.append(current)
             current = []
@@ -136,11 +134,11 @@ def list_candidate_message_packages(
     candidates = packages
     candidates.sort(key=lambda item: item["sourceWatermark"])
     selected = candidates[:bounded_limit]
-    scanned_watermark = max((int(row["source_watermark"]) for row in rows), default=bounded_watermark)
+    scanned_watermark = max(
+        (int(row["source_watermark"]) for row in rows), default=bounded_watermark
+    )
     next_watermark = (
-        selected[-1]["sourceWatermark"]
-        if len(candidates) > bounded_limit
-        else scanned_watermark
+        selected[-1]["sourceWatermark"] if len(candidates) > bounded_limit else scanned_watermark
     )
     return {
         "contractVersion": CONTRACT_VERSION,
@@ -201,11 +199,13 @@ def load_archived_message_package(message_ids: list[str], conversation_id: str) 
         item["archive_status"] = state_payload.get("archive_status") or "pending"
         item["message_count"] = state_payload.get("message_count") or 0
         messages.append(item)
-    messages.sort(key=lambda item: (
-        item.get("sequence_order") if item.get("sequence_order") is not None else float("inf"),
-        item.get("created_at") or "",
-        item["source_watermark"],
-    ))
+    messages.sort(
+        key=lambda item: (
+            item.get("sequence_order") if item.get("sequence_order") is not None else float("inf"),
+            item.get("created_at") or "",
+            item["source_watermark"],
+        )
+    )
     return _package(messages, source_profile())
 
 
@@ -269,7 +269,9 @@ def _message_datetime(message: dict) -> Optional[datetime]:
 def _package(messages: list, source: dict) -> dict:
     message_ids = [item["id"] for item in messages]
     digest = hashlib.sha256(
-        (source["id"] + "\0" + messages[0]["conversation_id"] + "\0" + "\0".join(message_ids)).encode("utf-8")
+        (
+            source["id"] + "\0" + messages[0]["conversation_id"] + "\0" + "\0".join(message_ids)
+        ).encode("utf-8")
     ).hexdigest()
     classification = _classify(messages)
     timestamps = [item.get("sent_at") for item in messages if item.get("sent_at")]

@@ -8,9 +8,7 @@ def run(open_browser: bool = True) -> int:
     try:
         import uvicorn
     except ImportError as error:
-        raise RuntimeError(
-            "GUI dependencies are missing; run `make gui-install` first"
-        ) from error
+        raise RuntimeError("GUI dependencies are missing; run `make gui-install` first") from error
 
     from .gui_api import create_app
 

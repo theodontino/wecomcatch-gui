@@ -15,7 +15,8 @@ def archive_current_history(config: dict) -> dict:
     initialize()
     settings = config["history_scan"]
     initial_path, initial_payload = inspect(
-        config["application_names"], config["accessibility_max_depth"],
+        config["application_names"],
+        config["accessibility_max_depth"],
         config["accessibility_max_children"],
         current_conversation_only=True,
     )
@@ -56,7 +57,9 @@ def archive_current_history(config: dict) -> dict:
             if stable_rounds >= int(settings["stable_top_rounds"]):
                 break
         report["top_stable_rounds"] = stable_rounds
-        report["status"] = "complete" if stable_rounds >= int(settings["stable_top_rounds"]) else "client_limit"
+        report["status"] = (
+            "complete" if stable_rounds >= int(settings["stable_top_rounds"]) else "client_limit"
+        )
     except KeyboardInterrupt:
         report["status"] = "partial"
         report["error"] = "interrupted"
@@ -104,17 +107,20 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
             after = get_message_scroll(config["application_names"])
             loaded = after > float(settings["fast_top_epsilon"])
             stable = 0 if loaded else stable + 1
-            report["rounds"].append({
-                "round": round_index + 1,
-                "before": before,
-                "after_wait": after,
-                "history_loaded": loaded,
-            })
+            report["rounds"].append(
+                {
+                    "round": round_index + 1,
+                    "before": before,
+                    "after_wait": after,
+                    "history_loaded": loaded,
+                }
+            )
             _persist_report(report)
             if stable >= int(settings["fast_top_stable_rounds"]):
                 break
         path, payload = inspect(
-            config["application_names"], config["accessibility_max_depth"],
+            config["application_names"],
+            config["accessibility_max_depth"],
             config["accessibility_max_children"],
             current_conversation_only=True,
         )
@@ -125,7 +131,9 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
         report["conversation_id"] = extracted["conversation"]["id"]
         report["final_message_count"] = capture["message_count"]
         report["stable_rounds"] = stable
-        report["status"] = "complete" if stable >= int(settings["fast_top_stable_rounds"]) else "client_limit"
+        report["status"] = (
+            "complete" if stable >= int(settings["fast_top_stable_rounds"]) else "client_limit"
+        )
     except KeyboardInterrupt:
         report["status"] = "partial"
         report["error"] = "interrupted"
@@ -158,13 +166,18 @@ def _bind_expected_conversation(extracted: dict, expected: dict) -> dict:
     for message in extracted["messages"]:
         message["conversation_id"] = expected["id"]
         key = (
-            message["content"], message["message_type"], message["direction"],
-            message.get("time_context"), message.get("source_row"),
+            message["content"],
+            message["message_type"],
+            message["direction"],
+            message.get("time_context"),
+            message.get("source_row"),
         )
         occurrences[key] = occurrences.get(key, 0) + 1
         identity = json.dumps(
             [
-                expected["id"], *key, occurrences[key],
+                expected["id"],
+                *key,
+                occurrences[key],
             ],
             ensure_ascii=False,
             separators=(",", ":"),
@@ -175,7 +188,8 @@ def _bind_expected_conversation(extracted: dict, expected: dict) -> dict:
 
 def _inspect_capture(report, config, requested_position):
     path, payload = inspect(
-        config["application_names"], config["accessibility_max_depth"],
+        config["application_names"],
+        config["accessibility_max_depth"],
         config["accessibility_max_children"],
         current_conversation_only=True,
     )
@@ -215,4 +229,5 @@ def _persist_report(report):
     path = report.get("report_path")
     if path:
         from pathlib import Path
+
         Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

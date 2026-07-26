@@ -2,7 +2,12 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from .accessibility import _find_conversation_table, _row_text_fields, _walk, conversation_candidates
+from .accessibility import (
+    _find_conversation_table,
+    _row_text_fields,
+    _walk,
+    conversation_candidates,
+)
 from .layout import _find_message_table
 from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
 
@@ -63,8 +68,15 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
                 occurrence[key] = occurrence.get(key, 0) + 1
                 messages.append(
                     _message(
-                        conversation["id"], row_index, content, "text", direction,
-                        time_context, occurrence[key], source_snapshot, sent_at,
+                        conversation["id"],
+                        row_index,
+                        content,
+                        "text",
+                        direction,
+                        time_context,
+                        occurrence[key],
+                        source_snapshot,
+                        sent_at,
                     )
                 )
         elif image_count:
@@ -73,8 +85,15 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
             occurrence[key] = occurrence.get(key, 0) + 1
             messages.append(
                 _message(
-                    conversation["id"], row_index, content, "attachment", "unknown",
-                    time_context, occurrence[key], source_snapshot, sent_at,
+                    conversation["id"],
+                    row_index,
+                    content,
+                    "attachment",
+                    "unknown",
+                    time_context,
+                    occurrence[key],
+                    source_snapshot,
+                    sent_at,
                 )
             )
     return {"conversation": conversation, "messages": messages}
@@ -88,7 +107,17 @@ def _direction(field, center_x):
     return "incoming" if x + width / 2 < center_x else "outgoing"
 
 
-def _message(conversation_id, row_index, content, message_type, direction, time_context, occurrence, source_snapshot, sent_at=None):
+def _message(
+    conversation_id,
+    row_index,
+    content,
+    message_type,
+    direction,
+    time_context,
+    occurrence,
+    source_snapshot,
+    sent_at=None,
+):
     identity = json.dumps(
         [conversation_id, content, message_type, direction, time_context, occurrence],
         ensure_ascii=False,

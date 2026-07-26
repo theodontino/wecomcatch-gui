@@ -37,7 +37,10 @@ class GuiTaskManager:
         if command not in {"sync-start", "export"}:
             raise ValueError("unsupported GUI task")
         with self._lock:
-            if any(item["status"] == "running" and item["command"] == command for item in self._tasks.values()):
+            if any(
+                item["status"] == "running" and item["command"] == command
+                for item in self._tasks.values()
+            ):
                 raise ValueError(f"{command} is already running")
             task_id = f"task-{uuid.uuid4()}"
             task = {
@@ -52,9 +55,7 @@ class GuiTaskManager:
             }
             self._tasks[task_id] = task
             self._emit_locked("task", dict(task))
-        thread = threading.Thread(
-            target=self._run_cli_task, args=(task_id, command), daemon=True
-        )
+        thread = threading.Thread(target=self._run_cli_task, args=(task_id, command), daemon=True)
         thread.start()
         return dict(task)
 
@@ -77,17 +78,30 @@ class GuiTaskManager:
                 raise ValueError("a summary batch is already running")
             task_id = f"task-{uuid.uuid4()}"
             task = {
-                "id": task_id, "command": "summarize-batch", "status": "running",
-                "phase": "planning", "progress": 1, "startedAt": _now(),
-                "finishedAt": None, "error": None, "targetCount": len(unique_ids),
-                "completedCount": 0, "failedCount": 0, "failureStrategy": "continue",
+                "id": task_id,
+                "command": "summarize-batch",
+                "status": "running",
+                "phase": "planning",
+                "progress": 1,
+                "startedAt": _now(),
+                "finishedAt": None,
+                "error": None,
+                "targetCount": len(unique_ids),
+                "completedCount": 0,
+                "failedCount": 0,
+                "failureStrategy": "continue",
             }
             self._tasks[task_id] = task
             self._emit_locked("task", dict(task))
         thread = threading.Thread(
             target=self._run_summary_task,
             args=(
-                task_id, unique_ids, settings, acknowledge_external_data, force, start_date,
+                task_id,
+                unique_ids,
+                settings,
+                acknowledge_external_data,
+                force,
+                start_date,
             ),
             daemon=True,
         )
@@ -119,13 +133,41 @@ class GuiTaskManager:
                 output = json.loads(result.stdout)
             except json.JSONDecodeError:
                 output = {"result": "complete"}
-            self._update(task_id, status="complete", phase="complete", progress=100, result=output, finishedAt=_now())
+            self._update(
+                task_id,
+                status="complete",
+                phase="complete",
+                progress=100,
+                result=output,
+                finishedAt=_now(),
+            )
         except subprocess.TimeoutExpired:
-            self._update(task_id, status="failed", phase="failed", progress=100, error="local task timed out", finishedAt=_now())
+            self._update(
+                task_id,
+                status="failed",
+                phase="failed",
+                progress=100,
+                error="local task timed out",
+                finishedAt=_now(),
+            )
         except OSError:
-            self._update(task_id, status="failed", phase="failed", progress=100, error="local task could not be started", finishedAt=_now())
+            self._update(
+                task_id,
+                status="failed",
+                phase="failed",
+                progress=100,
+                error="local task could not be started",
+                finishedAt=_now(),
+            )
         except RuntimeError as error:
-            self._update(task_id, status="failed", phase="failed", progress=100, error=str(error)[:180], finishedAt=_now())
+            self._update(
+                task_id,
+                status="failed",
+                phase="failed",
+                progress=100,
+                error=str(error)[:180],
+                finishedAt=_now(),
+            )
 
     def _run_summary_task(
         self,
@@ -143,7 +185,8 @@ class GuiTaskManager:
         total = len(conversation_ids)
         for index, conversation_id in enumerate(conversation_ids):
             self._update(
-                task_id, phase=f"summarizing {index + 1}/{total}",
+                task_id,
+                phase=f"summarizing {index + 1}/{total}",
                 progress=max(2, int(index / total * 95)),
             )
             try:
@@ -151,8 +194,11 @@ class GuiTaskManager:
                 current_force = force
                 while True:
                     result = summarize_incremental_conversation(
-                        conversation_id, settings, acknowledge_external_data,
-                        force=current_force, start_date=start_date,
+                        conversation_id,
+                        settings,
+                        acknowledge_external_data,
+                        force=current_force,
+                        start_date=start_date,
                     )
                     current_force = False
                     chunk_count += 1
@@ -160,24 +206,36 @@ class GuiTaskManager:
                         break
                     if chunk_count >= 20:
                         raise RuntimeError("conversation exceeds the safe 20-chunk summary limit")
-                results.append({
-                    "conversationId": conversation_id, "status": result["status"],
-                    "summaryId": (result.get("summary") or {}).get("id"),
-                    "chunkCount": chunk_count,
-                })
+                results.append(
+                    {
+                        "conversationId": conversation_id,
+                        "status": result["status"],
+                        "summaryId": (result.get("summary") or {}).get("id"),
+                        "chunkCount": chunk_count,
+                    }
+                )
             except (RuntimeError, ValueError, OSError) as error:
-                failures.append({
-                    "conversationId": conversation_id,
-                    "error": str(error)[:180],
-                })
+                failures.append(
+                    {
+                        "conversationId": conversation_id,
+                        "error": str(error)[:180],
+                    }
+                )
             self._update(
-                task_id, completedCount=len(results), failedCount=len(failures),
+                task_id,
+                completedCount=len(results),
+                failedCount=len(failures),
                 progress=max(2, int((index + 1) / total * 95)),
             )
         status = "complete" if not failures else "partial"
         self._update(
-            task_id, status=status, phase=status, progress=100, results=results,
-            failures=failures, finishedAt=_now(),
+            task_id,
+            status=status,
+            phase=status,
+            progress=100,
+            results=results,
+            failures=failures,
+            finishedAt=_now(),
         )
 
     def _update(self, task_id: str, **changes) -> None:

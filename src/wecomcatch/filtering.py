@@ -20,7 +20,12 @@ def conversation_filter(candidate: dict, config: dict) -> dict:
         if not _matches_any(title, settings.get("include_title_patterns", [])):
             return {"excluded": True, "reason": "conversation_not_allowed"}
     include_patterns = settings.get("include_title_patterns", [])
-    if mode == "allowlist_only" and include_patterns and conversation_id not in allow_ids and not _matches_any(title, include_patterns):
+    if (
+        mode == "allowlist_only"
+        and include_patterns
+        and conversation_id not in allow_ids
+        and not _matches_any(title, include_patterns)
+    ):
         return {"excluded": True, "reason": "title_not_included"}
     if _matches_any(title, settings.get("exclude_title_patterns", [])):
         return {"excluded": True, "reason": "title_pattern"}

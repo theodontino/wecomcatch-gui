@@ -3,12 +3,12 @@
 import hashlib
 import json
 import sqlite3
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 
 class StudentDirectoryProvider(ABC):
@@ -36,21 +36,26 @@ class StudentTrackSQLiteProvider(StudentDirectoryProvider):
 
     def snapshot(self, semester_id: str = "", class_id: str = "") -> dict:
         with self.connect() as connection:
-            classes = [dict(row) for row in connection.execute(
-                'SELECT id, code, name FROM "Class" ORDER BY code'
-            )]
-            semesters = [dict(row) for row in connection.execute(
-                'SELECT id, name, startDate, endDate FROM "Semester" '
-                'ORDER BY startDate DESC, name'
-            )]
+            classes = [
+                dict(row)
+                for row in connection.execute('SELECT id, code, name FROM "Class" ORDER BY code')
+            ]
+            semesters = [
+                dict(row)
+                for row in connection.execute(
+                    'SELECT id, name, startDate, endDate FROM "Semester" '
+                    "ORDER BY startDate DESC, name"
+                )
+            ]
             student_sql = (
                 'SELECT id, name, studentId, classId FROM "Student" '
-                + ('WHERE classId=? ' if class_id else '')
-                + 'ORDER BY studentId'
+                + ("WHERE classId=? " if class_id else "")
+                + "ORDER BY studentId"
             )
-            students = [dict(row) for row in connection.execute(
-                student_sql, (class_id,) if class_id else ()
-            )]
+            students = [
+                dict(row)
+                for row in connection.execute(student_sql, (class_id,) if class_id else ())
+            ]
             conditions = []
             parameters = []
             if semester_id:
@@ -60,10 +65,10 @@ class StudentTrackSQLiteProvider(StudentDirectoryProvider):
                 conditions.append("(classId=? OR classId IS NULL)")
                 parameters.append(class_id)
             session_sql = (
-                'SELECT id, code, semesterId, semesterNumber, date, classId '
+                "SELECT id, code, semesterId, semesterNumber, date, classId "
                 'FROM "ClassSession" '
                 + ("WHERE " + " AND ".join(conditions) + " " if conditions else "")
-                + 'ORDER BY date, semesterNumber, code'
+                + "ORDER BY date, semesterNumber, code"
             )
             sessions = [dict(row) for row in connection.execute(session_sql, parameters)]
 
