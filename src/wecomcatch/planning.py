@@ -12,16 +12,18 @@ def bootstrap_plan(payload: dict, config: dict = None) -> dict:
     tasks = []
     for order, candidate in enumerate(candidates):
         filter_result = conversation_filter(candidate, config or {})
-        tasks.append({
-            "order": order,
-            "conversation_id": candidate["id"],
-            "row_index": candidate["row_index"],
-            "originally_selected": candidate["row_index"] == selected_row,
-            "unread_state_risk": bool(candidate.get("unread_hint")),
-            "unread_count_hint": candidate.get("unread_count_hint", 0),
-            "status": "ignored" if filter_result["excluded"] else "planned",
-            "filter_reason": filter_result["reason"],
-        })
+        tasks.append(
+            {
+                "order": order,
+                "conversation_id": candidate["id"],
+                "row_index": candidate["row_index"],
+                "originally_selected": candidate["row_index"] == selected_row,
+                "unread_state_risk": bool(candidate.get("unread_hint")),
+                "unread_count_hint": candidate.get("unread_count_hint", 0),
+                "status": "ignored" if filter_result["excluded"] else "planned",
+                "filter_reason": filter_result["reason"],
+            }
+        )
     return {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "mode": "bootstrap_full_archive",

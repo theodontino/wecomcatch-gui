@@ -37,7 +37,9 @@ def summarize_archive(markdown_path: str, output_path: str, config: dict) -> dic
             Path(output_path).write_text(text.rstrip() + "\n", encoding="utf-8")
             return {"output": output_path, "response_metadata": payload, "attempts": attempt}
         except subprocess.TimeoutExpired:
-            last_error = RuntimeError(f"OpenClaw timed out after {timeout}s (attempt {attempt}/{max_retries})")
+            last_error = RuntimeError(
+                f"OpenClaw timed out after {timeout}s (attempt {attempt}/{max_retries})"
+            )
             if attempt < max_retries:
                 time.sleep(min(attempt * 15, 60))
         except json.JSONDecodeError:

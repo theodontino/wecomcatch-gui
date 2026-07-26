@@ -20,9 +20,7 @@ def normalize_wecom_window(config: dict):
                 raise RuntimeError("WeCom window did not reach the configured size")
         except Exception:
             try:
-                set_wecom_window_size(
-                    float(original["width"]), float(original["height"]), names
-                )
+                set_wecom_window_size(float(original["width"]), float(original["height"]), names)
             except Exception:
                 pass
             raise

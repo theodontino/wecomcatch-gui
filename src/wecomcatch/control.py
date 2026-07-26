@@ -7,10 +7,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-
-CONTROL_LOCK_PATH = (
-    Path(tempfile.gettempdir()) / f"wecomcatch-wecom-control-{os.getuid()}.lock"
-)
+CONTROL_LOCK_PATH = Path(tempfile.gettempdir()) / f"wecomcatch-wecom-control-{os.getuid()}.lock"
 
 
 class WeComControlLease:

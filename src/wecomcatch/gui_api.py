@@ -7,10 +7,10 @@ import hashlib
 import json
 import secrets
 import sqlite3
-from functools import wraps
-from threading import Lock
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Optional
 
@@ -20,26 +20,27 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .config import load_config, save_conversation_filter
 from .database import status as archive_status
 from .delivery import (
     StudentTrackApiDeliveryAdapter,
     StudentTrackDeliveryError,
     StudentTrackLegacyJsonAdapter,
 )
-from .config import load_config, save_conversation_filter
 from .directory import StudentTrackApiDirectoryProvider, StudentTrackSQLiteProvider
 from .gui_database import (
+    align_triage_segment,
+    archive_retired_student_identities,
     batch_update_triage_status,
     create_candidate,
     delete_review_data,
+    get_directory_snapshot,
     get_roster_gate_watermark,
     get_summary_report,
     get_triage_segment,
     get_triage_watermark,
-    align_triage_segment,
-    archive_retired_student_identities,
-    get_directory_snapshot,
     initialize_gui_database,
+    latest_open_pipeline_run,
     list_candidates,
     list_conversation_summaries,
     list_directory_snapshots,
@@ -47,44 +48,52 @@ from .gui_database import (
     list_retired_student_identities,
     list_summary_reports,
     list_triage_segments,
-    latest_open_pipeline_run,
     load_settings,
     purge_terminal_candidates,
     record_pipeline_event,
+    remembered_student_ids,
     save_directory_snapshot,
     save_mapping,
     save_roster_gate_watermark,
-    save_source_identity_mapping,
     save_setting,
+    save_source_identity_mapping,
     save_triage_segment,
     save_triage_watermark,
     start_pipeline_run,
-    remembered_student_ids,
     triage_incomplete_summary,
-    update_pipeline_run,
     update_candidate_status,
+    update_pipeline_run,
 )
 from .gui_tasks import TASKS
 from .handoff import HandoffError, handoff_overview, publish_ready, publish_segment
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
-from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
 from .message_packages import (
     count_candidate_message_packages,
     list_candidate_message_packages,
     load_archived_message_package,
     source_profile,
 )
+from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
 from .openai_compat import authentication_required
-from .paths import DATABASE_PATH, EXPORTS_DIR, GUI_DATABASE_PATH, PROJECT_ROOT, STUDENT_TRACK_DATABASE_PATH
+from .paths import (
+    DATABASE_PATH,
+    EXPORTS_DIR,
+    GUI_DATABASE_PATH,
+    PROJECT_ROOT,
+    STUDENT_TRACK_DATABASE_PATH,
+)
 from .summary_service import (
     export_summary_report,
     generate_period_report,
     incremental_summary_plan,
     list_summary_targets,
 )
-from .triage import ROSTER_GATE_VERSION, exact_name_candidates, roster_whitelist_gate, run_semantic_triage
-
+from .triage import (
+    ROSTER_GATE_VERSION,
+    exact_name_candidates,
+    run_semantic_triage,
+)
 
 ALLOWED_ORIGIN = "http://127.0.0.1:3210"
 ALLOWED_HOST = "127.0.0.1:3210"
@@ -105,17 +114,21 @@ def _exclusive_pipeline_operation(function):
         if not PIPELINE_OPERATION_LOCK.acquire(blocking=False):
             source_id = source_profile()["id"]
             current = latest_open_pipeline_run(source_id)
-            raise HTTPException(409, {
-                "code": "pipeline_busy",
-                "scope": "system",
-                "retryable": True,
-                "message": "已有流水线任务正在运行",
-                "runId": current["id"] if current else None,
-            })
+            raise HTTPException(
+                409,
+                {
+                    "code": "pipeline_busy",
+                    "scope": "system",
+                    "retryable": True,
+                    "message": "已有流水线任务正在运行",
+                    "runId": current["id"] if current else None,
+                },
+            )
         try:
             return function(*args, **kwargs)
         finally:
             PIPELINE_OPERATION_LOCK.release()
+
     return wrapped
 
 
@@ -185,12 +198,14 @@ def _pipeline_event_metrics(counts: dict) -> dict:
 
 
 def _pipeline_has_unresolved_work(counts: dict) -> bool:
-    return any((
-        counts["pending_count"],
-        counts["ready_count"],
-        counts["needs_triage_count"],
-        counts["pending_alignment_count"],
-    ))
+    return any(
+        (
+            counts["pending_count"],
+            counts["ready_count"],
+            counts["needs_triage_count"],
+            counts["pending_alignment_count"],
+        )
+    )
 
 
 class SnapshotRequest(BaseModel):
@@ -298,6 +313,7 @@ class TriageBatchStatusRequest(BaseModel):
     status: str = Field(pattern=r"^(archived_only|needs_triage)$")
     reasonCode: str = ""
 
+
 class TriageArchivePolicyRequest(BaseModel):
     thresholdMonths: int = Field(default=6)
 
@@ -365,6 +381,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 pass
 
     if not allow_test_client:
+
         @app.on_event("startup")
         async def start_roster_refresh_worker():
             nonlocal roster_refresh_task
@@ -395,13 +412,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 return JSONResponse({"detail": "origin required"}, status_code=403)
             cookie_token = request.cookies.get("wcc_csrf")
             header_token = request.headers.get("x-csrf-token")
-            if not cookie_token or not secrets.compare_digest(cookie_token, csrf_token) or not header_token or not secrets.compare_digest(header_token, csrf_token):
+            if (
+                not cookie_token
+                or not secrets.compare_digest(cookie_token, csrf_token)
+                or not header_token
+                or not secrets.compare_digest(header_token, csrf_token)
+            ):
                 return JSONResponse({"detail": "CSRF token rejected"}, status_code=403)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+        )
         return response
 
     @app.get("/api/v1/security/csrf")
@@ -421,7 +445,13 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "sync": archive_job_status(),
             "candidates": {
                 status: sum(item["status"] == status for item in candidates)
-                for status in ("pending_mapping", "pending_review", "confirmed", "exported", "ignored")
+                for status in (
+                    "pending_mapping",
+                    "pending_review",
+                    "confirmed",
+                    "exported",
+                    "ignored",
+                )
             },
             "summaries": {
                 "conversationCount": len(list_conversation_summaries(latest_only=True)),
@@ -429,7 +459,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             },
             "tasks": TASKS.snapshot(),
             "safetyMode": "no_outbound_communication",
-            "cloudModelEnabled": bool(load_settings().get("model", {}).get("cloudModelEnabled", False)),
+            "cloudModelEnabled": bool(
+                load_settings().get("model", {}).get("cloudModelEnabled", False)
+            ),
         }
 
     @app.post("/api/v1/tasks/{command}")
@@ -442,7 +474,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/events")
     def events(request: Request):
         try:
-            last_id = int(request.headers.get("last-event-id") or request.query_params.get("after") or 0)
+            last_id = int(
+                request.headers.get("last-event-id") or request.query_params.get("after") or 0
+            )
         except ValueError:
             last_id = 0
 
@@ -545,12 +579,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             snapshot = get_directory_snapshot(suggestion["snapshotVersion"])
             student = next(
-                item for item in snapshot.get("students") or []
+                item
+                for item in snapshot.get("students") or []
                 if item.get("id") == suggestion["studentId"]
             )
             mapping = save_source_identity_mapping(
-                suggestion["sourceId"], suggestion["conversationId"],
-                suggestion["conversationTitle"], student, snapshot["version"],
+                suggestion["sourceId"],
+                suggestion["conversationId"],
+                suggestion["conversationTitle"],
+                student,
+                snapshot["version"],
             )
             suggestion["status"] = "accepted"
             suggestion["resolvedAt"] = datetime.now(timezone.utc).isoformat()
@@ -597,24 +635,30 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 }
             return publish_ready(request.limit)
         except HandoffError as error:
-            raise HTTPException(409, {
-                "code": error.code,
-                "scope": "item",
-                "retryable": error.code != "package_conflict",
-                "message": str(error),
-            }) from error
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "scope": "item",
+                    "retryable": error.code != "package_conflict",
+                    "message": str(error),
+                },
+            ) from error
 
     @app.post("/api/v1/handoff/publish/{segment_id}")
     def publish_local_handoff_segment(segment_id: str):
         try:
             return publish_segment(segment_id)
         except HandoffError as error:
-            raise HTTPException(409, {
-                "code": error.code,
-                "scope": "item",
-                "retryable": error.code != "package_conflict",
-                "message": str(error),
-            }) from error
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "scope": "item",
+                    "retryable": error.code != "package_conflict",
+                    "message": str(error),
+                },
+            ) from error
 
     @app.get("/api/v1/triage/progress")
     def triage_progress():
@@ -624,7 +668,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
         triage_remaining = count_candidate_message_packages(get_triage_watermark(source_id))
         failures = [
-            item for item in source_segments
+            item
+            for item in source_segments
             if any(str(reason).startswith("model_failed") for reason in item["reasonCodes"])
         ]
         incomplete = triage_incomplete_summary(source_id)
@@ -654,10 +699,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         source_id = source_profile()["id"]
         stored = load_settings()
         assignments = stored.get("modelAssignments") or {}
-        profile = next((
-            item for item in _model_profiles(stored)
-            if item.get("id") == assignments.get("triageProfileId")
-        ), {})
+        profile = next(
+            (
+                item
+                for item in _model_profiles(stored)
+                if item.get("id") == assignments.get("triageProfileId")
+            ),
+            {},
+        )
         run = start_pipeline_run(
             source_id,
             trigger="gui",
@@ -667,7 +716,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             snapshot = _directory_provider().snapshot()
             save_directory_snapshot(snapshot)
-            roster_names = [str(s.get("name") or "").strip() for s in snapshot.get("students") or [] if s.get("name")]
+            roster_names = [
+                str(s.get("name") or "").strip()
+                for s in snapshot.get("students") or []
+                if s.get("name")
+            ]
             cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
 
             # Collect candidate conversation IDs
@@ -722,39 +775,50 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     },
                 )
                 return {
-                    "sourceId": source_id, "gated": 0, "archived": 0,
-                    "pendingTriage": 0, "scopedConversations": 0,
+                    "sourceId": source_id,
+                    "gated": 0,
+                    "archived": 0,
+                    "pendingTriage": 0,
+                    "scopedConversations": 0,
                     "directoryVersion": snapshot["version"],
                     "runId": run["id"],
                 }
             start_watermark = get_roster_gate_watermark(source_id)
             package_result = list_candidate_message_packages(
-                start_watermark, limit=500, include_low_value=True,
+                start_watermark,
+                limit=500,
+                include_low_value=True,
                 scope_conversation_ids=active_ids,
             )
             packages = package_result["packages"]
             pending = 0
             for package in packages:
                 remembered = remembered_student_ids(
-                    package["sourceId"], package["conversation"]["id"],
+                    package["sourceId"],
+                    package["conversation"]["id"],
                     package["conversation"].get("title") or "",
                     [item.get("sender") or "" for item in package.get("messages") or []],
                 )
                 candidates = exact_name_candidates(package, snapshot, remembered)
-                save_triage_segment(package, {
-                    "decision": "student_related",
-                    "studentNames": [s["name"] for s in candidates["students"]],
-                    "unmatchedStudentNames": candidates["ambiguousNames"],
-                    "relevantMessageIds": [
-                        str(item.get("id") or "")
-                        for item in package.get("messages") or []
-                        if item.get("id")
-                    ],
-                    "reasonCodes": ["roster_gate_pass"],
-                    "classifier": ROSTER_GATE_VERSION,
-                    "modelProfileId": None,
-                    "modelName": None,
-                }, snapshot, override_status="pending_triage")
+                save_triage_segment(
+                    package,
+                    {
+                        "decision": "student_related",
+                        "studentNames": [s["name"] for s in candidates["students"]],
+                        "unmatchedStudentNames": candidates["ambiguousNames"],
+                        "relevantMessageIds": [
+                            str(item.get("id") or "")
+                            for item in package.get("messages") or []
+                            if item.get("id")
+                        ],
+                        "reasonCodes": ["roster_gate_pass"],
+                        "classifier": ROSTER_GATE_VERSION,
+                        "modelProfileId": None,
+                        "modelName": None,
+                    },
+                    snapshot,
+                    override_status="pending_triage",
+                )
                 pending += 1
             # Clean up stale segments: archive existing in-pool segments whose
             # conversation is no longer in scope (student left roster or inactive).
@@ -775,9 +839,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                         )
                         stale_archived += 1
 
-            next_watermark = save_roster_gate_watermark(
-                source_id, package_result["nextWatermark"]
-            )
+            next_watermark = save_roster_gate_watermark(source_id, package_result["nextWatermark"])
             response = {
                 "sourceId": source_id,
                 "gated": pending,
@@ -841,10 +903,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def roster_gate_progress():
         source_id = source_profile()["id"]
         gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
-        source_segments = [
-            item for item in list_triage_segments()
-            if item["sourceId"] == source_id
-        ]
+        source_segments = [item for item in list_triage_segments() if item["sourceId"] == source_id]
         pending = sum(1 for item in source_segments if item["status"] == "pending_triage")
         return {
             "sourceId": source_id,
@@ -883,17 +942,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 item["studentName"]: item
                 for item in _retired_identity_eligibility(request.thresholdMonths)
             }
-            names = list(dict.fromkeys(
-                name.strip() for name in request.studentNames if name.strip()
-            ))
+            names = list(
+                dict.fromkeys(name.strip() for name in request.studentNames if name.strip())
+            )
             invalid = [
-                name for name in names
+                name
+                for name in names
                 if name not in eligibility or not eligibility[name]["eligible"]
             ]
             if invalid:
-                raise ValueError(
-                    "archive conditions are not satisfied: " + "、".join(invalid[:8])
-                )
+                raise ValueError("archive conditions are not satisfied: " + "、".join(invalid[:8]))
             result = archive_retired_student_identities(
                 [eligibility[name] for name in names],
                 request.thresholdMonths,
@@ -911,9 +969,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         stored = load_settings()
         profiles = _model_profiles(stored)
         assignments = stored.get("modelAssignments") or {}
-        profile = next((
-            item for item in profiles if item.get("id") == assignments.get("triageProfileId")
-        ), None)
+        profile = next(
+            (item for item in profiles if item.get("id") == assignments.get("triageProfileId")),
+            None,
+        )
         run = _ensure_pipeline_run(source_id, "api-recovery", profile)
         if profile is None:
             duration_ms = _elapsed_ms(started_at)
@@ -938,14 +997,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             snapshot = _directory_provider().snapshot()
             save_directory_snapshot(snapshot)
             pending = [
-                item for item in list_triage_segments(status="pending_triage")
+                item
+                for item in list_triage_segments(status="pending_triage")
                 if item["sourceId"] == source_id
             ]
             requested = set(request.packageIds)
-            targets = [
-                item for item in pending
-                if not requested or item["id"] in requested
-            ][:request.limit]
+            targets = [item for item in pending if not requested or item["id"] in requested][
+                : request.limit
+            ]
             output = []
             for segment in targets:
                 try:
@@ -955,7 +1014,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 except ValueError:
                     continue
                 remembered = remembered_student_ids(
-                    segment["sourceId"], segment["conversationId"],
+                    segment["sourceId"],
+                    segment["conversationId"],
                     segment["conversationTitle"],
                     [item.get("sender") or "" for item in package.get("messages") or []],
                 )
@@ -973,7 +1033,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 max_watermark = max(item.get("sourceWatermark") or 0 for item in output)
                 save_triage_watermark(source_id, max_watermark)
             response = {
-                "processed": processed, "segments": output,
+                "processed": processed,
+                "segments": output,
                 "hasMore": len(pending) > len(targets),
                 "remainingPending": max(0, len(pending) - len(targets)),
                 "directoryVersion": snapshot["version"],
@@ -993,9 +1054,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             )
             record_pipeline_event(
                 "semantic_triage",
-                "checkpoint" if _pipeline_has_unresolved_work(counts) else (
-                    "completed" if processed else "noop"
-                ),
+                "checkpoint"
+                if _pipeline_has_unresolved_work(counts)
+                else ("completed" if processed else "noop"),
                 source_id=source_id,
                 run_id=run["id"],
                 item_count=processed,
@@ -1037,8 +1098,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         run = _ensure_pipeline_run(source_id, "manual-recovery")
         try:
             result = align_triage_segment(
-                segment_id, request.studentIds, request.snapshotVersion,
-                request.rememberSource, request.identityKind, request.identityKey,
+                segment_id,
+                request.studentIds,
+                request.snapshotVersion,
+                request.rememberSource,
+                request.identityKind,
+                request.identityKey,
             )
             duration_ms = _elapsed_ms(started_at)
             counts = _pipeline_run_counts(source_id)
@@ -1091,9 +1156,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         stored = load_settings()
         profiles = _model_profiles(stored)
         assignments = stored.get("modelAssignments") or {}
-        profile = next((
-            item for item in profiles if item.get("id") == assignments.get("triageProfileId")
-        ), None)
+        profile = next(
+            (item for item in profiles if item.get("id") == assignments.get("triageProfileId")),
+            None,
+        )
         run = _ensure_pipeline_run(source_id, "manual-recovery", profile)
         if profile is None:
             duration_ms = _elapsed_ms(started_at)
@@ -1124,7 +1190,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             snapshot = _directory_provider().snapshot()
             save_directory_snapshot(snapshot)
             remembered = remembered_student_ids(
-                package["sourceId"], package["conversation"]["id"],
+                package["sourceId"],
+                package["conversation"]["id"],
                 package["conversation"].get("title") or "",
                 [item.get("sender") or "" for item in package.get("messages") or []],
             )
@@ -1237,15 +1304,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 error_code=error.code,
                 **_pipeline_run_counts(source_id),
             )
-            status = 409 if error.code == "directory_conflict" else (
-                422 if error.scope == "item" else 503
+            status = (
+                409
+                if error.code == "directory_conflict"
+                else (422 if error.scope == "item" else 503)
             )
-            raise HTTPException(status, {
-                "code": error.code,
-                "scope": error.scope,
-                "retryable": error.retryable,
-                "message": _delivery_error_message(error.code),
-            }) from error
+            raise HTTPException(
+                status,
+                {
+                    "code": error.code,
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                    "message": _delivery_error_message(error.code),
+                },
+            ) from error
         except (ValueError, RuntimeError) as error:
             duration_ms = _elapsed_ms(started_at)
             error_code = _pipeline_error_code(error)
@@ -1274,7 +1346,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         run = _ensure_pipeline_run(source_id, "manual-recovery")
         try:
             result = batch_update_triage_status(
-                request.segmentIds, request.status, request.reasonCode,
+                request.segmentIds,
+                request.status,
+                request.reasonCode,
             )
             duration_ms = _elapsed_ms(started_at)
             counts = _pipeline_run_counts(source_id)
@@ -1337,10 +1411,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/extractions/openai-compatible")
     def model_extraction(request: ModelExtractionRequest):
         conversation_title = _conversation_title(request.conversationId)
-        mapping = next((
-            item for item in list_mappings({request.conversationId: conversation_title})
-            if item["conversationId"] == request.conversationId and item["status"] == "valid"
-        ), None)
+        mapping = next(
+            (
+                item
+                for item in list_mappings({request.conversationId: conversation_title})
+                if item["conversationId"] == request.conversationId and item["status"] == "valid"
+            ),
+            None,
+        )
         if mapping is None:
             raise HTTPException(400, "a valid manual contact mapping is required")
         selected_messages = _load_messages(request.conversationId, request.messageIds)
@@ -1349,27 +1427,33 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             extracted = run_openai_compatible_extraction(
                 model_settings, selected_messages, request.acknowledgeExternalData
             )
-            return create_candidate({
-                "conversationId": request.conversationId,
-                "conversationTitle": conversation_title,
-                "studentId": mapping["studentId"],
-                "studentBusinessId": mapping["studentBusinessId"],
-                "studentName": mapping["studentName"],
-                "sessionCode": request.sessionCode,
-                "occurredAt": next((
-                    item.get("sent_at") for item in reversed(selected_messages)
-                    if item.get("sent_at")
-                ), None),
-                "summary": extracted["summary"],
-                "confidence": extracted["confidence"],
-                "evidence": extracted["evidence"],
-                "sourceMessageIds": request.messageIds,
-                "modelProvider": "openai-compatible",
-                "modelName": model_settings.get("model") or "",
-                "modelVersion": "configured",
-                "extractionVersion": "1",
-                "snapshotVersion": mapping["snapshotVersion"],
-            })
+            return create_candidate(
+                {
+                    "conversationId": request.conversationId,
+                    "conversationTitle": conversation_title,
+                    "studentId": mapping["studentId"],
+                    "studentBusinessId": mapping["studentBusinessId"],
+                    "studentName": mapping["studentName"],
+                    "sessionCode": request.sessionCode,
+                    "occurredAt": next(
+                        (
+                            item.get("sent_at")
+                            for item in reversed(selected_messages)
+                            if item.get("sent_at")
+                        ),
+                        None,
+                    ),
+                    "summary": extracted["summary"],
+                    "confidence": extracted["confidence"],
+                    "evidence": extracted["evidence"],
+                    "sourceMessageIds": request.messageIds,
+                    "modelProvider": "openai-compatible",
+                    "modelName": model_settings.get("model") or "",
+                    "modelVersion": "configured",
+                    "extractionVersion": "1",
+                    "snapshotVersion": mapping["snapshotVersion"],
+                }
+            )
         except RuntimeError as error:
             raise HTTPException(409, str(error)) from error
         except ValueError as error:
@@ -1385,9 +1469,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         if request.action not in status_by_action:
             raise HTTPException(400, "unsupported batch action")
         try:
-            return update_candidate_status(
-                request.candidateIds, status_by_action[request.action]
-            )
+            return update_candidate_status(request.candidateIds, status_by_action[request.action])
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1404,23 +1486,24 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         output = []
         try:
             for conversation_id in dict.fromkeys(request.conversationIds):
-                plan = incremental_summary_plan(
-                    conversation_id, request.force, request.startDate
+                plan = incremental_summary_plan(conversation_id, request.force, request.startDate)
+                output.append(
+                    {
+                        "conversationId": conversation_id,
+                        "conversationTitle": plan["conversationTitle"],
+                        "pendingMessageCount": plan["pendingMessageCount"],
+                        "nextChunkMessageCount": len(plan["messages"]),
+                        "remainingMessageCount": plan["remainingMessageCount"],
+                        "estimatedModelCalls": plan["estimatedChunkCount"],
+                        "invalidationReason": plan["invalidationReason"],
+                        "previousSummaryId": plan["previousSummaryId"],
+                    }
                 )
-                output.append({
-                    "conversationId": conversation_id,
-                    "conversationTitle": plan["conversationTitle"],
-                    "pendingMessageCount": plan["pendingMessageCount"],
-                    "nextChunkMessageCount": len(plan["messages"]),
-                    "remainingMessageCount": plan["remainingMessageCount"],
-                    "estimatedModelCalls": plan["estimatedChunkCount"],
-                    "invalidationReason": plan["invalidationReason"],
-                    "previousSummaryId": plan["previousSummaryId"],
-                })
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
         return {
-            "conversationCount": len(output), "items": output,
+            "conversationCount": len(output),
+            "items": output,
             "estimatedModelCalls": sum(item["estimatedModelCalls"] for item in output),
             "failureStrategy": "continue",
         }
@@ -1437,9 +1520,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             oversized = []
             for conversation_id in dict.fromkeys(request.conversationIds):
-                plan = incremental_summary_plan(
-                    conversation_id, request.force, request.startDate
-                )
+                plan = incremental_summary_plan(conversation_id, request.force, request.startDate)
                 if plan["estimatedChunkCount"] > 20:
                     oversized.append(conversation_id)
             if oversized:
@@ -1448,8 +1529,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "choose a later start date"
                 )
             return TASKS.start_summary_task(
-                request.conversationIds, model_settings,
-                request.acknowledgeExternalData, request.force, request.startDate,
+                request.conversationIds,
+                model_settings,
+                request.acknowledgeExternalData,
+                request.force,
+                request.startDate,
             )
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
@@ -1508,12 +1592,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 {**profile, "keychainConfigured": ModelKeychain(profile["id"]).exists()}
                 for profile in _model_profiles(stored)
             ],
-            "modelAssignments": stored.get("modelAssignments", {
-                "triageProfileId": None, "summaryProfileId": None,
-            }),
+            "modelAssignments": stored.get(
+                "modelAssignments",
+                {
+                    "triageProfileId": None,
+                    "summaryProfileId": None,
+                },
+            ),
             "conversationPolicy": _conversation_policy_response(),
             "studentTrack": {
-                **stored.get("studentTrack", {"enabled": False, "baseUrl": "http://127.0.0.1:3000"}),
+                **stored.get(
+                    "studentTrack", {"enabled": False, "baseUrl": "http://127.0.0.1:3000"}
+                ),
                 "tokenConfigured": ModelKeychain("student-track-integration").exists(),
             },
             "rosterPolicy": _roster_policy(stored),
@@ -1549,7 +1639,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         if request.mode not in {"all_except_denylist", "allowlist_only"}:
             raise HTTPException(400, "unsupported conversation policy mode")
         payload = {
-            "enabled": request.enabled, "mode": request.mode,
+            "enabled": request.enabled,
+            "mode": request.mode,
             "allow_conversation_ids": list(dict.fromkeys(request.allowConversationIds)),
             "deny_conversation_ids": list(dict.fromkeys(request.denyConversationIds)),
             "include_title_patterns": request.includeTitlePatterns,
@@ -1593,12 +1684,19 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         if request.cloudModelEnabled and (not model["baseUrl"] or not model["model"]):
             raise HTTPException(400, "cloud model requires a base URL and model name")
         save_setting("model", model)
-        save_setting("privacy", {
-            "retentionDays": request.retentionDays,
-            "noticeRead": request.noticeRead,
-        })
+        save_setting(
+            "privacy",
+            {
+                "retentionDays": request.retentionDays,
+                "noticeRead": request.noticeRead,
+            },
+        )
         purged = purge_terminal_candidates(request.retentionDays)
-        return {"model": model, "privacy": {"retentionDays": request.retentionDays, "noticeRead": request.noticeRead}, "purged": purged}
+        return {
+            "model": model,
+            "privacy": {"retentionDays": request.retentionDays, "noticeRead": request.noticeRead},
+            "purged": purged,
+        }
 
     @app.post("/api/v1/settings/model-key")
     def save_model_key(request: ApiKeyRequest):
@@ -1640,7 +1738,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def delete_private_data(request: DeleteDataRequest):
         if request.confirmation != "DELETE":
             raise HTTPException(400, "type DELETE to confirm local review-data deletion")
-        return {"deleted": delete_review_data(), "archivePreserved": True, "studentTrackPreserved": True}
+        return {
+            "deleted": delete_review_data(),
+            "archivePreserved": True,
+            "studentTrackPreserved": True,
+        }
 
     if static_directory is None:
         static_directory = PROJECT_ROOT / "web" / "dist"
@@ -1679,9 +1781,7 @@ def _conversation_title(conversation_id: str) -> str:
 
 
 def _triage_archive_threshold() -> int:
-    value = (load_settings().get("triageArchivePolicy") or {}).get(
-        "thresholdMonths", 6
-    )
+    value = (load_settings().get("triageArchivePolicy") or {}).get("thresholdMonths", 6)
     return int(value) if int(value) in {3, 6} else 6
 
 
@@ -1699,9 +1799,7 @@ def _deterministic_past_archive(
         "decision": "low_value",
         "studentNames": [],
         "unmatchedStudentNames": [],
-        "relevantMessageIds": [
-            item["id"] for item in package.get("messages") or []
-        ],
+        "relevantMessageIds": [item["id"] for item in package.get("messages") or []],
         "reasonCodes": ["past_message_without_current_student"],
         "classifier": "deterministic-past-archive-v1",
         "modelProfileId": None,
@@ -1728,16 +1826,10 @@ def _retired_identity_eligibility(threshold_months: int) -> list:
         for item in snapshot.get("students") or []
         if str(item.get("name") or "").strip()
     }
-    segments = [
-        item for item in list_triage_segments()
-        if item.get("unmatchedStudentNames")
-    ]
-    names = sorted({
-        name
-        for item in segments
-        for name in item.get("unmatchedStudentNames") or []
-        if name
-    })
+    segments = [item for item in list_triage_segments() if item.get("unmatchedStudentNames")]
+    names = sorted(
+        {name for item in segments for name in item.get("unmatchedStudentNames") or [] if name}
+    )
     if not names:
         return []
     last_by_name = {}
@@ -1763,9 +1855,7 @@ def _retired_identity_eligibility(threshold_months: int) -> list:
         if not occurred:
             continue
         for name in matching:
-            if occurred > last_by_name.get(
-                name, datetime.min.replace(tzinfo=timezone.utc)
-            ):
+            if occurred > last_by_name.get(name, datetime.min.replace(tzinfo=timezone.utc)):
                 last_by_name[name] = occurred
     cutoff = _months_ago(threshold_months)
     output = []
@@ -1773,24 +1863,30 @@ def _retired_identity_eligibility(threshold_months: int) -> list:
         last_at = last_by_name.get(name)
         in_directory = name in directory_names
         eligible = bool(last_at and last_at <= cutoff and not in_directory)
-        reason = "eligible" if eligible else (
-            "in_current_directory" if in_directory
-            else "recent_activity" if last_at
-            else "last_activity_unknown"
+        reason = (
+            "eligible"
+            if eligible
+            else (
+                "in_current_directory"
+                if in_directory
+                else "recent_activity"
+                if last_at
+                else "last_activity_unknown"
+            )
         )
-        output.append({
-            "studentName": name,
-            "lastMessageAt": last_at.isoformat() if last_at else "",
-            "segmentCount": segment_count.get(name, 0),
-            "inCurrentDirectory": in_directory,
-            "eligible": eligible,
-            "reason": reason,
-        })
+        output.append(
+            {
+                "studentName": name,
+                "lastMessageAt": last_at.isoformat() if last_at else "",
+                "segmentCount": segment_count.get(name, 0),
+                "inCurrentDirectory": in_directory,
+                "eligible": eligible,
+                "reason": reason,
+            }
+        )
     return sorted(
         output,
-        key=lambda item: (
-            not item["eligible"], item["lastMessageAt"], item["studentName"]
-        ),
+        key=lambda item: (not item["eligible"], item["lastMessageAt"], item["studentName"]),
     )
 
 
@@ -1828,9 +1924,7 @@ def _roster_refresh_status() -> dict:
         "lastError": state.get("lastError") or "",
         "studentCount": int(state.get("studentCount") or 0),
         "newStudentCount": int(state.get("newStudentCount") or 0),
-        "pendingSuggestionCount": sum(
-            item.get("status") == "pending" for item in suggestions
-        ),
+        "pendingSuggestionCount": sum(item.get("status") == "pending" for item in suggestions),
         "suggestions": suggestions,
     }
 
@@ -1845,7 +1939,8 @@ def _refresh_roster_if_due(force: bool = False) -> dict:
     last_success = _parse_datetime(state.get("lastSuccessfulAt") or "")
     due_at = (
         last_success + timedelta(hours=int(policy["refreshIntervalHours"]))
-        if last_success else None
+        if last_success
+        else None
     )
     if not force and due_at and now < due_at:
         return {
@@ -1885,11 +1980,14 @@ def _refresh_roster_if_due(force: bool = False) -> dict:
             "directoryVersion": current["version"],
         }
     except (sqlite3.Error, RuntimeError, ValueError) as error:
-        save_setting("rosterRefreshState", {
-            **state,
-            "lastAttemptAt": attempt_at,
-            "lastError": str(error),
-        })
+        save_setting(
+            "rosterRefreshState",
+            {
+                **state,
+                "lastAttemptAt": attempt_at,
+                "lastError": str(error),
+            },
+        )
         raise
 
 
@@ -1899,12 +1997,11 @@ def _reconcile_roster_bindings(
     binding_mode: str,
     include_all: bool = False,
 ) -> dict:
-    previous_ids = {
-        str(item.get("id") or "") for item in (previous or {}).get("students") or []
-    }
+    previous_ids = {str(item.get("id") or "") for item in (previous or {}).get("students") or []}
     current_students = current.get("students") or []
     newly_added = [
-        item for item in current_students
+        item
+        for item in current_students
         if include_all or str(item.get("id") or "") not in previous_ids
     ]
     name_counts = {}
@@ -1914,7 +2011,8 @@ def _reconcile_roster_bindings(
             name_counts[name] = name_counts.get(name, 0) + 1
 
     archived = [
-        item for item in list_triage_segments()
+        item
+        for item in list_triage_segments()
         if item["status"] in {"archived_only", "retired_archived"}
     ]
     stored = load_settings()
@@ -1950,14 +2048,18 @@ def _reconcile_roster_bindings(
                 "snapshotVersion": current["version"],
                 "reason": (
                     "exact_name_in_conversation_title"
-                    if title_match else "exact_archived_identity_name"
+                    if title_match
+                    else "exact_archived_identity_name"
                 ),
                 "createdAt": datetime.now(timezone.utc).isoformat(),
             }
             if binding_mode == "auto_exact" and title_match:
                 save_source_identity_mapping(
-                    suggestion["sourceId"], suggestion["conversationId"],
-                    suggestion["conversationTitle"], student, current["version"],
+                    suggestion["sourceId"],
+                    suggestion["conversationId"],
+                    suggestion["conversationTitle"],
+                    student,
+                    current["version"],
                 )
                 suggestion["status"] = "auto_bound"
                 suggestion["resolvedAt"] = datetime.now(timezone.utc).isoformat()
@@ -2008,10 +2110,15 @@ def _model_profiles(stored: dict) -> list:
     legacy = stored.get("model") or {}
     if not legacy.get("baseUrl") or not legacy.get("model"):
         return []
-    return [{
-        "id": "default", "name": "原摘要模型",
-        "baseUrl": legacy.get("baseUrl"), "model": legacy.get("model"),
-        "location": "cloud", "enabled": bool(legacy.get("cloudModelEnabled")),
-        "timeoutSeconds": 60,
-        "reasoningEffort": legacy.get("reasoningEffort") or "none",
-    }]
+    return [
+        {
+            "id": "default",
+            "name": "原摘要模型",
+            "baseUrl": legacy.get("baseUrl"),
+            "model": legacy.get("model"),
+            "location": "cloud",
+            "enabled": bool(legacy.get("cloudModelEnabled")),
+            "timeoutSeconds": 60,
+            "reasoningEffort": legacy.get("reasoningEffort") or "none",
+        }
+    ]

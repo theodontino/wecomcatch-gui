@@ -8,18 +8,28 @@ class ModelKeychain:
 
     def __init__(self, profile_id: str = "default"):
         normalized = "".join(
-            character for character in str(profile_id or "default")
+            character
+            for character in str(profile_id or "default")
             if character.isalnum() or character in {"-", "_", "."}
         )
-        self.account = "openai-compatible" if normalized == "default" else (normalized or "openai-compatible")
+        self.account = (
+            "openai-compatible" if normalized == "default" else (normalized or "openai-compatible")
+        )
 
     def save(self, secret: str) -> None:
         if not secret:
             raise ValueError("API key cannot be empty")
         result = subprocess.run(
             [
-                "/usr/bin/security", "add-generic-password", "-U",
-                "-s", self.service, "-a", self.account, "-w", secret,
+                "/usr/bin/security",
+                "add-generic-password",
+                "-U",
+                "-s",
+                self.service,
+                "-a",
+                self.account,
+                "-w",
+                secret,
             ],
             text=True,
             capture_output=True,
@@ -30,8 +40,13 @@ class ModelKeychain:
     def load(self) -> str:
         result = subprocess.run(
             [
-                "/usr/bin/security", "find-generic-password",
-                "-s", self.service, "-a", self.account, "-w",
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                self.service,
+                "-a",
+                self.account,
+                "-w",
             ],
             text=True,
             capture_output=True,
@@ -43,8 +58,12 @@ class ModelKeychain:
     def exists(self) -> bool:
         result = subprocess.run(
             [
-                "/usr/bin/security", "find-generic-password",
-                "-s", self.service, "-a", self.account,
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                self.service,
+                "-a",
+                self.account,
             ],
             text=True,
             stdout=subprocess.DEVNULL,
@@ -55,8 +74,12 @@ class ModelKeychain:
     def delete(self) -> None:
         result = subprocess.run(
             [
-                "/usr/bin/security", "delete-generic-password",
-                "-s", self.service, "-a", self.account,
+                "/usr/bin/security",
+                "delete-generic-password",
+                "-s",
+                self.service,
+                "-a",
+                self.account,
             ],
             text=True,
             capture_output=True,

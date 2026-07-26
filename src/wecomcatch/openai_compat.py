@@ -5,14 +5,15 @@ from __future__ import annotations
 from copy import deepcopy
 from urllib.parse import urlparse
 
-
 REASONING_EFFORTS = {"auto", "none", "low", "medium", "high"}
 
 
 def is_loopback_http(base_url: str) -> bool:
     parsed = urlparse(str(base_url or ""))
     return parsed.scheme == "http" and parsed.hostname in {
-        "127.0.0.1", "localhost", "::1",
+        "127.0.0.1",
+        "localhost",
+        "::1",
     }
 
 

@@ -4,8 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wecomcatch"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local-first macOS WeCom text archiver"
+readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
   "fastapi>=0.116,<1",
@@ -14,6 +15,28 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["httpx>=0.28,<1"]
+dev = [
+  "ruff>=0.6,<1",
+  "pre-commit>=3.7,<5",
+]
 
 [tool.ruff]
 line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+# Conservative starter set; expand only when intentional.
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+  "E501",  # line length is enforced by the formatter; long SQL / URLs are accepted
+  "UP045", # `Optional[X]` is fine while the project still supports Python 3.9
+  "B008",  # FastAPI Depends() / Body() in default arguments is idiomatic
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+"scripts/*" = ["B008"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

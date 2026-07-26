@@ -34,7 +34,9 @@ def save_conversation_filter(settings: dict) -> dict:
             existing = json.load(handle)
     existing["conversation_filter"] = settings
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix="wcc-config-", suffix=".json", dir=CONFIG_PATH.parent)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix="wcc-config-", suffix=".json", dir=CONFIG_PATH.parent
+    )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(existing, handle, ensure_ascii=False, indent=2)

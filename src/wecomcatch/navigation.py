@@ -4,7 +4,6 @@ from pathlib import Path
 
 from .paths import BUILD_DIR, PROJECT_ROOT, ensure_layout
 
-
 SOURCE = PROJECT_ROOT / "native" / "AXNavigate.m"
 BINARY = BUILD_DIR / "axnavigate"
 SCROLL_SOURCE = PROJECT_ROOT / "native" / "AXScrollMessages.m"
@@ -19,15 +18,27 @@ def build_navigation_tool() -> Path:
     if needs_build:
         result = subprocess.run(
             [
-                "clang", "-fobjc-arc", "-fmodules", "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
-                "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
-                str(SOURCE), "-o", str(BINARY),
+                "clang",
+                "-fobjc-arc",
+                "-fmodules",
+                "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
+                "-framework",
+                "Foundation",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "ApplicationServices",
+                str(SOURCE),
+                "-o",
+                str(BINARY),
             ],
             text=True,
             capture_output=True,
         )
         if result.returncode != 0:
-            raise RuntimeError(f"Failed to build guarded navigation helper:\n{result.stderr.strip()}")
+            raise RuntimeError(
+                f"Failed to build guarded navigation helper:\n{result.stderr.strip()}"
+            )
     return BINARY
 
 
@@ -133,9 +144,12 @@ def scan_conversation_rows(
     binary = build_navigation_tool()
     result = subprocess.run(
         [
-            str(binary), "--scan-conversations",
-            "--scan-settle-ms", str(round(settle_seconds * 1000)),
-            "--scan-overlap-rows", str(overlap_rows),
+            str(binary),
+            "--scan-conversations",
+            "--scan-settle-ms",
+            str(round(settle_seconds * 1000)),
+            "--scan-overlap-rows",
+            str(overlap_rows),
             *application_names,
         ],
         text=True,
@@ -192,7 +206,9 @@ def scroll_message_history(value: float, application_names: list) -> dict:
     )
     payload = json.loads(result.stdout or "{}")
     if result.returncode != 0 or not payload.get("ok"):
-        raise RuntimeError(payload.get("error") or result.stderr.strip() or "message scrolling failed")
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "message scrolling failed"
+        )
     return payload
 
 
@@ -212,7 +228,9 @@ def read_visible_messages(application_names: list) -> dict:
     result = subprocess.run([str(binary), *application_names], text=True, capture_output=True)
     payload = json.loads(result.stdout or "{}")
     if result.returncode != 0 or not payload.get("ok"):
-        raise RuntimeError(payload.get("error") or result.stderr.strip() or "visible message read failed")
+        raise RuntimeError(
+            payload.get("error") or result.stderr.strip() or "visible message read failed"
+        )
     return payload
 
 
@@ -222,9 +240,19 @@ def _build_native(source: Path, binary: Path, label: str) -> Path:
     if needs_build:
         result = subprocess.run(
             [
-                "clang", "-fobjc-arc", "-fmodules", "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
-                "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
-                str(source), "-o", str(binary),
+                "clang",
+                "-fobjc-arc",
+                "-fmodules",
+                "-fmodules-cache-path=" + str(BUILD_DIR / "module-cache"),
+                "-framework",
+                "Foundation",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "ApplicationServices",
+                str(source),
+                "-o",
+                str(binary),
             ],
             text=True,
             capture_output=True,

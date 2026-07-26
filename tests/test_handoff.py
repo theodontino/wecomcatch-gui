@@ -8,6 +8,7 @@ from unittest.mock import patch
 from wecomcatch.handoff import (
     HandoffError,
     publish_segment,
+    replay_publish_delivered,
     validate_handoff_package,
 )
 
@@ -103,6 +104,32 @@ class HandoffTests(unittest.TestCase):
             with self.assertRaises(HandoffError) as raised:
                 publish_segment("segment-1", root)
             self.assertEqual("package_conflict", raised.exception.code)
+
+    @patch("wecomcatch.handoff.load_archived_message_package")
+    @patch("wecomcatch.handoff.list_triage_segments")
+    def test_replay_publishes_delivered_segments_and_keeps_idempotent(
+        self, list_segments, load_package
+    ):
+        delivered_segment = dict(segment(), status="delivered")
+        list_segments.return_value = [delivered_segment]
+        load_package.return_value = archived_package()
+        with tempfile.TemporaryDirectory(prefix="wcc-handoff-replay-") as directory:
+            root = Path(directory)
+            first = replay_publish_delivered(root=root)
+            package_path = root / "v1/packages/source-1/segment-1.json"
+            marker_path = package_path.with_suffix(".sha256")
+            self.assertEqual(1, first["published"])
+            self.assertEqual(0, first["duplicates"])
+            self.assertEqual(0, len(first["failed"]))
+            self.assertTrue(package_path.is_file())
+            self.assertTrue(marker_path.is_file())
+            expected = hashlib.sha256(package_path.read_bytes()).hexdigest()
+            self.assertEqual(expected, marker_path.read_text().strip())
+
+            second = replay_publish_delivered(root=root)
+            self.assertEqual(0, second["published"])
+            self.assertEqual(1, second["duplicates"])
+            self.assertEqual(0, len(second["failed"]))
 
 
 if __name__ == "__main__":

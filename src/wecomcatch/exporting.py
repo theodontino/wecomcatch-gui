@@ -9,7 +9,8 @@ def export_conversation(conversation_id: str) -> dict:
     initialize()
     with connect() as connection:
         conversation = connection.execute(
-            "SELECT id, title, archive_status FROM conversation_current_state WHERE id=?", (conversation_id,)
+            "SELECT id, title, archive_status FROM conversation_current_state WHERE id=?",
+            (conversation_id,),
         ).fetchone()
         if conversation is None:
             raise RuntimeError("conversation not found")
@@ -63,7 +64,8 @@ def export_completed() -> list:
     initialize()
     with connect() as connection:
         ids = [
-            row["id"] for row in connection.execute(
+            row["id"]
+            for row in connection.execute(
                 "SELECT id FROM conversation_current_state WHERE archive_status IN ('complete', 'client_limit') AND is_filtered = 0 ORDER BY id"
             ).fetchall()
         ]

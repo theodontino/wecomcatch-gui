@@ -11,8 +11,8 @@ from .database import pending_conversations, set_conversation_status, update_con
 from .filtering import annotate_candidates, conversation_filter
 from .navigation import select_existing_conversation
 from .paths import RUNS_DIR
-from .workflow import archive_conversation_row
 from .windowing import normalize_wecom_window, restore_wecom_window
+from .workflow import archive_conversation_row
 
 
 def _scan_candidates(config: dict) -> tuple:
@@ -114,10 +114,9 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                         )
                         break
                     except RuntimeError as error:
-                        stale_row = (
-                            "changed before selection" in str(error)
-                            or "preview changed before selection" in str(error)
-                        )
+                        stale_row = "changed before selection" in str(
+                            error
+                        ) or "preview changed before selection" in str(error)
                         if attempt == 0 and stale_row:
                             refreshed_path, candidates = _scan_candidates(config)
                             item["refreshed_conversation_index"] = str(refreshed_path)
@@ -141,7 +140,9 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                     if consecutive_navigation_failures >= max_consecutive_navigation_failures:
                         report["status"] = "partial"
                         report["stopped_reason"] = "consecutive_navigation_failures"
-                        report["stopped_after_consecutive_failures"] = consecutive_navigation_failures
+                        report["stopped_after_consecutive_failures"] = (
+                            consecutive_navigation_failures
+                        )
                         _persist(report)
                         break
                 else:
@@ -190,6 +191,7 @@ def _is_structural_navigation_failure(error: Exception) -> bool:
 
 def _persist(report):
     from pathlib import Path
+
     Path(report["report_path"]).write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )

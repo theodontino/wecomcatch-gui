@@ -20,8 +20,10 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
         }
     else:
         path, payload = inspect(
-            config["application_names"], config["accessibility_max_depth"],
-            config["accessibility_max_children"], visible_messages_only=True,
+            config["application_names"],
+            config["accessibility_max_depth"],
+            config["accessibility_max_children"],
+            visible_messages_only=True,
             current_conversation_only=True,
         )
         selected = extract_current_conversation(payload, str(path))["conversation"]
@@ -59,7 +61,9 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
     page_height = max(1.0, visible["viewport_height"] * float(settings["page_overlap"]))
     page_count = max(1, math.ceil(visible["table_height"] / page_height))
     page_count = min(page_count, int(settings["max_pages"]))
-    positions = [index / (page_count - 1) for index in range(page_count)] if page_count > 1 else [1.0]
+    positions = (
+        [index / (page_count - 1) for index in range(page_count)] if page_count > 1 else [1.0]
+    )
     report["planned_page_count"] = page_count
     covered_rows = set()
     try:
@@ -70,14 +74,18 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
             messages = normalize_visible_messages(page, selected["id"])
             merge = merge_messages(messages, canonical_order=False)
             covered_rows.update(
-                message["source_row"] for message in messages if message.get("source_row") is not None
+                message["source_row"]
+                for message in messages
+                if message.get("source_row") is not None
             )
-            report["pages"].append({
-                "page": page_index + 1,
-                "position": position,
-                "visible_messages": len(messages),
-                "merge": merge,
-            })
+            report["pages"].append(
+                {
+                    "page": page_index + 1,
+                    "position": position,
+                    "visible_messages": len(messages),
+                    "merge": merge,
+                }
+            )
             report["page_count"] = len(report["pages"])
             current_coverage = direction_coverage(selected["id"])
             report["coverage_after"] = current_coverage
@@ -112,6 +120,7 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
 
 def _persist(report):
     from pathlib import Path
+
     Path(report["report_path"]).write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )

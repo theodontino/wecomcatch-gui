@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-
 WECOM_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 _WEEKDAY_MAP = {
@@ -91,14 +90,18 @@ def resolve_time_context(
         year, month, day, hour, minute = match.groups()
         if not _valid_minute(minute):
             return None
-        return _replace(
-            reference,
-            year=int(year),
-            month=int(month),
-            day=int(day),
-            hour=int(hour),
-            minute=int(minute),
-        ) if 0 <= int(hour) <= 23 else None
+        return (
+            _replace(
+                reference,
+                year=int(year),
+                month=int(month),
+                day=int(day),
+                hour=int(hour),
+                minute=int(minute),
+            )
+            if 0 <= int(hour) <= 23
+            else None
+        )
 
     match = re.fullmatch(
         r"(\d{4})年(\d{1,2})月(\d{1,2})日" + _AMPM + _CLOCK,

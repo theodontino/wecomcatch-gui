@@ -16,10 +16,13 @@ from .database import (
     record_scan,
     repair_time_context,
     scan_coverage,
+)
+from .database import (
     status as database_status,
 )
 from .exporting import export_completed
 from .filtering import annotate_candidates
+from .handoff import replay_publish_delivered
 from .jobs import archive_job_status, start_archive_pending_job, unfinished_target_ids
 from .openclaw import summarize_archive
 from .paths import (
@@ -58,6 +61,13 @@ def main(argv=None) -> int:
     pipeline_log_parser.add_argument("--events", type=int, default=100)
     gui_parser = subparsers.add_parser("gui", help="start the local WeComCatch GUI")
     gui_parser.add_argument("--no-browser", action="store_true")
+    replay_parser = subparsers.add_parser(
+        "handoff-replay-delivered",
+        help="one-shot backfill: re-publish delivered segments to the file handoff",
+    )
+    replay_parser.add_argument(
+        "--limit", type=int, default=0, help="max segments to replay (0 = all)"
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -72,6 +82,7 @@ def main(argv=None) -> int:
             "status": command_status,
             "pipeline-log": lambda: command_pipeline_log(args.runs, args.events),
             "gui": lambda: command_gui(open_browser=not args.no_browser),
+            "handoff-replay-delivered": lambda: command_handoff_replay_delivered(args.limit),
         }
         return commands[args.command]()
     except (RuntimeError, OSError, json.JSONDecodeError, ValueError) as error:
@@ -144,11 +155,13 @@ def command_sync_start() -> int:
             for conversation_id in unfinished_target_ids()
             if conversation_id in observed_ids
         ]
-        target_ids = list(dict.fromkeys(
-            scan["new_registration_ids"]
-            + [item["id"] for item in changes["stale_conversations"]]
-            + retry_ids
-        ))
+        target_ids = list(
+            dict.fromkeys(
+                scan["new_registration_ids"]
+                + [item["id"] for item in changes["stale_conversations"]]
+                + retry_ids
+            )
+        )
 
         result = {
             "mode": "full_sidebar_absolute_time_sync",
@@ -198,7 +211,8 @@ def _run_full_sidebar_scan(config: dict) -> dict:
     window_size = payload.get("window_size") or {}
     initial_window_size = (
         (float(window_size.get("width", 0.0)), float(window_size.get("height", 0.0)))
-        if window_size else None
+        if window_size
+        else None
     )
     initial_table_width = payload.get("conversation_table_width")
 
@@ -211,18 +225,12 @@ def _run_full_sidebar_scan(config: dict) -> dict:
                 f"({raw_coverage:.1%})"
             )
 
-    payload = {
-        "rows": [rows_by_index[index] for index in sorted(rows_by_index)]
-    }
-    candidates = annotate_candidates(
-        conversation_candidates_from_rows(payload), config
-    )
+    payload = {"rows": [rows_by_index[index] for index in sorted(rows_by_index)]}
+    candidates = annotate_candidates(conversation_candidates_from_rows(payload), config)
     scan_result = record_scan(candidates, scan_id)
     observed_ids = {candidate["id"] for candidate in candidates}
     included_ids = {
-        candidate["id"]
-        for candidate in candidates
-        if not candidate["archive_filter"]["excluded"]
+        candidate["id"] for candidate in candidates if not candidate["archive_filter"]["excluded"]
     }
     new_registration_ids = scan_result.get("new_registration_ids", [])
 
@@ -264,7 +272,11 @@ def command_sync_status() -> int:
 
 def command_export() -> int:
     results = export_completed()
-    print(json.dumps({"exported": len(results), "directory": str(EXPORTS_DIR)}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {"exported": len(results), "directory": str(EXPORTS_DIR)}, ensure_ascii=False, indent=2
+        )
+    )
     return 0
 
 
@@ -275,7 +287,13 @@ def command_summarize(conversation_id: str) -> int:
         raise RuntimeError("export the conversation before summarizing it")
     output_path = archive_path.parent / "summary.md"
     result = summarize_archive(str(archive_path), str(output_path), config["openclaw"])
-    print(json.dumps({"conversation_id": conversation_id, "summary": result["output"]}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {"conversation_id": conversation_id, "summary": result["output"]},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -292,11 +310,13 @@ def command_status() -> int:
 def command_pipeline_log(run_limit: int = 20, event_limit: int = 100) -> int:
     from .gui_database import pipeline_log_snapshot
 
-    print(json.dumps(
-        pipeline_log_snapshot(run_limit, event_limit),
-        ensure_ascii=False,
-        indent=2,
-    ))
+    print(
+        json.dumps(
+            pipeline_log_snapshot(run_limit, event_limit),
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -304,6 +324,13 @@ def command_gui(open_browser: bool = True) -> int:
     from .gui import run
 
     return run(open_browser=open_browser)
+
+
+def command_handoff_replay_delivered(limit: int) -> int:
+    ensure_layout()
+    result = replay_publish_delivered(limit=limit)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if not result["failed"] else 1
 
 
 if __name__ == "__main__":

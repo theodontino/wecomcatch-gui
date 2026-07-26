@@ -7,7 +7,6 @@ from difflib import SequenceMatcher
 
 from .paths import DATABASE_PATH, ensure_layout
 
-
 _INITIALIZATION_LOCK = threading.RLock()
 _INITIALIZED_DATABASES = set()
 _VIEW_SCHEMA_VERSION = "2026-07-22.1"
@@ -335,9 +334,9 @@ def _backfill_archive_observation_baselines(connection) -> None:
 def migrate_schema() -> None:
     """Import a pre-registry database when a legacy table is present."""
     with connect() as connection:
-        has_new_data = connection.execute(
-            "SELECT COUNT(*) FROM conversation_registry"
-        ).fetchone()[0]
+        has_new_data = connection.execute("SELECT COUNT(*) FROM conversation_registry").fetchone()[
+            0
+        ]
         has_legacy_table = _table_exists(connection, "conversations")
         if has_new_data > 0 or not has_legacy_table:
             _migrate_foreign_keys_to_registry(connection)
@@ -349,7 +348,6 @@ def migrate_schema() -> None:
         ).fetchall()
 
         migration_scan_id = "migration-20260616"
-        now = datetime.now(timezone.utc).isoformat()
         migrated = 0
 
         for row in old_rows:
@@ -373,9 +371,14 @@ def migrate_schema() -> None:
                     observed_unread_count_hint, observed_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    migration_scan_id, rid, row["title"], row["subtitle"],
-                    meta.get("visible_time"), meta.get("row_index"),
-                    meta.get("unread_count_hint", 0), row["last_seen_at"],
+                    migration_scan_id,
+                    rid,
+                    row["title"],
+                    row["subtitle"],
+                    meta.get("visible_time"),
+                    meta.get("row_index"),
+                    meta.get("unread_count_hint", 0),
+                    row["last_seen_at"],
                 ),
             )
 
@@ -390,14 +393,19 @@ def migrate_schema() -> None:
                     last_message_anchor, message_count, transitioned_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (
-                    rid, row["archive_status"], row["last_seen_at"],
-                    row["latest_anchor"], msg_count, row["first_seen_at"],
+                    rid,
+                    row["archive_status"],
+                    row["last_seen_at"],
+                    row["latest_anchor"],
+                    msg_count,
+                    row["first_seen_at"],
                 ),
             )
             migrated += 1
 
         if migrated > 0:
             import sys as _sys
+
             _sys.stderr.write(f"wecomcatch: migrated {migrated} conversations to new tables\n")
         _backfill_archive_observation_baselines(connection)
         _migrate_foreign_keys_to_registry(connection)
@@ -499,10 +507,13 @@ def _table_references(connection, table_name: str, referenced_table: str) -> boo
 
 
 def _table_exists(connection, table_name: str) -> bool:
-    return connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,),
-    ).fetchone() is not None
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
 
 
 def record_scan(candidates: list, scan_id: str = None) -> dict:
@@ -532,10 +543,18 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
                         observed_time_precision, observed_row_index,
                         observed_unread_count_hint, observed_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (scan_id, rid, candidate["title"], candidate.get("subtitle"),
-                     candidate.get("visible_time"), observed_message_at,
-                     observed_time_precision, candidate.get("row_index"),
-                     candidate.get("unread_count_hint", 0), now),
+                    (
+                        scan_id,
+                        rid,
+                        candidate["title"],
+                        candidate.get("subtitle"),
+                        candidate.get("visible_time"),
+                        observed_message_at,
+                        observed_time_precision,
+                        candidate.get("row_index"),
+                        candidate.get("unread_count_hint", 0),
+                        now,
+                    ),
                 )
             else:
                 new_count += 1
@@ -552,10 +571,18 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
                         observed_time_precision, observed_row_index,
                         observed_unread_count_hint, observed_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (scan_id, rid, candidate["title"], candidate.get("subtitle"),
-                     candidate.get("visible_time"), observed_message_at,
-                     observed_time_precision, candidate.get("row_index"),
-                     candidate.get("unread_count_hint", 0), now),
+                    (
+                        scan_id,
+                        rid,
+                        candidate["title"],
+                        candidate.get("subtitle"),
+                        candidate.get("visible_time"),
+                        observed_message_at,
+                        observed_time_precision,
+                        candidate.get("row_index"),
+                        candidate.get("unread_count_hint", 0),
+                        now,
+                    ),
                 )
                 connection.execute(
                     "INSERT INTO conversation_archive_log (registry_id, archive_status, transitioned_at) "
@@ -703,7 +730,8 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                 row_candidates = existing_by_row.get(message.get("source_row"), [])
                 existing_index = next(
                     (
-                        candidate_index for candidate_index in row_candidates
+                        candidate_index
+                        for candidate_index in row_candidates
                         if candidate_index not in consumed
                         and existing_keys[candidate_index] == snapshot_keys[index]
                     ),
@@ -753,12 +781,20 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    message["id"], message["conversation_id"], message.get("sent_at"),
-                    message.get("sender"), message.get("direction"), message["message_type"],
-                    message.get("time_context"), message["content"], message.get("source_snapshot"),
-                    json.dumps({"row": message.get("source_row")}), message.get("confidence"),
+                    message["id"],
+                    message["conversation_id"],
+                    message.get("sent_at"),
+                    message.get("sender"),
+                    message.get("direction"),
+                    message["message_type"],
+                    message.get("time_context"),
+                    message["content"],
+                    message.get("source_snapshot"),
+                    json.dumps({"row": message.get("source_row")}),
+                    message.get("confidence"),
                     float(snapshot_index) if canonical_order else next_orders[snapshot_index],
-                    message.get("source_row"), message["extracted_at"],
+                    message.get("source_row"),
+                    message["extracted_at"],
                 ),
             )
             inserted += cursor.rowcount
@@ -940,16 +976,18 @@ def pending_conversations(limit: int = 0) -> list:
         rows = connection.execute(query, parameters).fetchall()
     result = []
     for row in rows:
-        result.append({
-            "id": row["id"],
-            "title": row["title"],
-            "subtitle": row["subtitle"],
-            "identity_hint": row["identity_hint"],
-            "row_index": int(row["row_index"]) if row["row_index"] is not None else 0,
-            "identity_ambiguous": False,
-            "visible_time": row["visible_time"],
-            "unread_count_hint": int(row["unread_count_hint"] or 0),
-        })
+        result.append(
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "subtitle": row["subtitle"],
+                "identity_hint": row["identity_hint"],
+                "row_index": int(row["row_index"]) if row["row_index"] is not None else 0,
+                "identity_ambiguous": False,
+                "visible_time": row["visible_time"],
+                "unread_count_hint": int(row["unread_count_hint"] or 0),
+            }
+        )
     return result
 
 
@@ -958,7 +996,8 @@ def detect_and_mark_stale(scan_id: str = None) -> dict:
     initialize()
     marked = []
     with connect() as connection:
-        rows = connection.execute("""
+        rows = connection.execute(
+            """
             SELECT
                 reg.registry_id AS id,
                 current_state.title,
@@ -980,7 +1019,9 @@ def detect_and_mark_stale(scan_id: str = None) -> dict:
               AND archive.last_archived_at IS NOT NULL
               AND current_state.last_seen_at > archive.last_archived_at
               AND (? IS NULL OR current_state.latest_scan_id = ?)
-        """, (scan_id, scan_id)).fetchall()
+        """,
+            (scan_id, scan_id),
+        ).fetchall()
 
         for row in rows:
             reasons = _observation_change_reasons(row)
@@ -988,15 +1029,17 @@ def detect_and_mark_stale(scan_id: str = None) -> dict:
                 continue
             now = datetime.now(timezone.utc).isoformat()
             _append_archive_status(connection, row["id"], "pending", now, 0)
-            marked.append({
-                "id": row["id"],
-                "title": row["title"],
-                "previous_preview": row["baseline_subtitle"],
-                "current_preview": row["current_subtitle"],
-                "previous_message_at": row["baseline_message_at"],
-                "current_message_at": row["current_message_at"],
-                "reasons": reasons,
-            })
+            marked.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "previous_preview": row["baseline_subtitle"],
+                    "current_preview": row["current_subtitle"],
+                    "previous_message_at": row["baseline_message_at"],
+                    "current_message_at": row["current_message_at"],
+                    "reasons": reasons,
+                }
+            )
     return {
         "marked_count": len(marked),
         "stale_conversations": marked,
@@ -1074,7 +1117,9 @@ def repair_time_context(batch_size: int = 500) -> dict:
             total += len(rows)
             for row in rows:
                 try:
-                    created = datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
+                    created = (
+                        datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
+                    )
                     resolved = resolve_time_context(row["time_context"], created)
                     if resolved is not None:
                         cursor = connection.execute(
@@ -1105,8 +1150,13 @@ def _orders_for_unmatched(existing, snapshot_length, mapping):
         if snapshot_index in mapping:
             orders[snapshot_index] = existing_orders[mapping[snapshot_index]]
             continue
-        left = next((index for index in range(snapshot_index - 1, -1, -1) if index in mapping), None)
-        right = next((index for index in range(snapshot_index + 1, snapshot_length) if index in mapping), None)
+        left = next(
+            (index for index in range(snapshot_index - 1, -1, -1) if index in mapping), None
+        )
+        right = next(
+            (index for index in range(snapshot_index + 1, snapshot_length) if index in mapping),
+            None,
+        )
         if left is None and right is None:
             orders[snapshot_index] = float(snapshot_index)
         elif left is None:

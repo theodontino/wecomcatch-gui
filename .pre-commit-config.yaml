@@ -1,0 +1,55 @@
+# WCC pre-commit 配置
+#
+# 安装（一次性）：
+#   pip install -e '.[dev]'
+#   make hooks         # 等价于 pre-commit install
+# 或：
+#   python3 -m pip install pre-commit
+#   python3 -m pre_commit install
+#
+# 手动跑全量：
+#   python3 -m pre_commit run --all-files
+#
+# 单人项目 + 闭源 + macOS 单平台：
+#   - 钩子都设计为秒级跑完，commit 不会明显变慢
+#   - ruff 与 prettier 会自动修复，再 `git add` 一次即可
+#   - privacy 钩子只报告不修复
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+        # config.example.json 是单行排版，prettier 不接管它
+        exclude: ^config\.example\.json$
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: mixed-line-ending
+        args: [--fix=lf]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: [--fix, --exit-non-zero-on-fix]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-prettier
+    rev: v3.3.3
+    hooks:
+      - id: prettier
+        # 仅前端目录与仓库根的两份 markdown，避免扫到 runtime/build
+        files: ^(web/.*\.(ts|tsx|css|json)|AGENTS\.md|README\.md|docs/.*\.md)$
+        additional_dependencies: []
+
+  - repo: local
+    hooks:
+      - id: wcc-check-privacy
+        name: WCC privacy / sensitive-path gate
+        entry: python3 scripts/check_privacy.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

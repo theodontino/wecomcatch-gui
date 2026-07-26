@@ -69,7 +69,7 @@ def _find_message_scrollbar(tree, message_table):
     table_size = message_table.get("size") or {}
     expected_x = table_position.get("x", 0) + table_size.get("width", 0)
     candidates = []
-    for node, ancestors in _walk(tree, []):
+    for node, _ancestors in _walk(tree, []):
         if node.get("role") != "AXScrollBar" or node.get("orientation") != "AXVerticalOrientation":
             continue
         position = node.get("position") or {}

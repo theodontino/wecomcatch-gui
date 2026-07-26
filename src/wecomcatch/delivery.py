@@ -3,15 +3,19 @@
 import hashlib
 import json
 import sqlite3
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from .feedback_triage import feedback_use_from_reason_codes, infer_legacy_feedback_use
-from .gui_database import get_triage_segment, list_candidates, record_delivery, update_candidate_status
+from .gui_database import (
+    get_triage_segment,
+    list_candidates,
+    record_delivery,
+    update_candidate_status,
+)
 from .paths import DATABASE_PATH, EXPORTS_DIR
-
 
 DELIVERY_ERROR_CODES = {
     "auth_failed",
@@ -88,11 +92,13 @@ class StudentTrackLegacyJsonAdapter:
                 errors.append({"candidateId": prefix, "code": "missing_message_ids"})
             duplicates = sorted(set(message_ids) & seen_messages)
             if duplicates:
-                errors.append({
-                    "candidateId": prefix,
-                    "code": "duplicate_message",
-                    "messageIds": duplicates,
-                })
+                errors.append(
+                    {
+                        "candidateId": prefix,
+                        "code": "duplicate_message",
+                        "messageIds": duplicates,
+                    }
+                )
             seen_messages.update(message_ids)
             records.append(self._record(candidate))
         return {
@@ -151,14 +157,14 @@ class StudentTrackLegacyJsonAdapter:
     @staticmethod
     def _record(candidate: dict) -> dict:
         message_ids = candidate.get("sourceMessageIds") or []
-        stable_material = "\n".join([
-            candidate["conversationId"],
-            *sorted(message_ids),
-            candidate.get("studentId") or "",
-        ])
-        source_key = "wecomcatch:" + hashlib.sha256(
-            stable_material.encode("utf-8")
-        ).hexdigest()
+        stable_material = "\n".join(
+            [
+                candidate["conversationId"],
+                *sorted(message_ids),
+                candidate.get("studentId") or "",
+            ]
+        )
+        source_key = "wecomcatch:" + hashlib.sha256(stable_material.encode("utf-8")).hexdigest()
         confidence = candidate.get("confidence")
         if confidence not in {"high", "medium", "low"}:
             confidence = "medium"
@@ -225,13 +231,15 @@ class StudentTrackApiDeliveryAdapter:
             "directoryVersion": segment.get("directoryVersion") or "",
             "source": {"id": segment["sourceId"], "accountLabel": "default"},
             "conversation": {
-                "id": segment["conversationId"], "title": segment["conversationTitle"],
+                "id": segment["conversationId"],
+                "title": segment["conversationTitle"],
             },
             "messages": messages,
             "subjects": segment["students"],
             "semesterSuggestion": segment.get("semesterId"),
             "triage": {
-                "classifier": segment["classifier"], "modelName": segment.get("modelName"),
+                "classifier": segment["classifier"],
+                "modelName": segment.get("modelName"),
                 "reasonCodes": segment.get("reasonCodes") or [],
                 "feedbackUse": feedback_use,
             },
@@ -265,9 +273,7 @@ class StudentTrackApiDeliveryAdapter:
             )
             raise failure from error
         except (URLError, TimeoutError) as error:
-            failure = StudentTrackDeliveryError(
-                "service_unavailable", "system", True, 0
-            )
+            failure = StudentTrackDeliveryError("service_unavailable", "system", True, 0)
             record_delivery(
                 segment_id,
                 batch_id,
@@ -302,7 +308,12 @@ class StudentTrackApiDeliveryAdapter:
             ).fetchall()
         if len(rows) != len(set(message_ids)):
             raise ValueError("one or more delivery messages are missing from the archive")
-        return [{
-            "id": row["id"], "sender": row["sender"],
-            "sentAt": row["sent_at"], "content": row["content"] or "",
-        } for row in rows]
+        return [
+            {
+                "id": row["id"],
+                "sender": row["sender"],
+                "sentAt": row["sent_at"],
+                "content": row["content"] or "",
+            }
+            for row in rows
+        ]

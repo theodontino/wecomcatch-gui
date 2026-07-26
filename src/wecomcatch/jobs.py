@@ -10,7 +10,6 @@ from .control import update_inherited_lease_owner
 from .database import status as database_status
 from .paths import JOBS_DIR, PROJECT_ROOT, RUNS_DIR, ensure_layout
 
-
 ACTIVE_JOB_PATH = JOBS_DIR / "active-archive-job.json"
 
 

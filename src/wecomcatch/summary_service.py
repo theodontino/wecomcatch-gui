@@ -6,7 +6,6 @@ import hashlib
 import json
 import sqlite3
 from datetime import date, datetime, time, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .gui_database import (
@@ -18,7 +17,6 @@ from .gui_database import (
 from .model_extraction import run_openai_compatible_summary
 from .paths import DATABASE_PATH, EXPORTS_DIR
 
-
 SUMMARY_VERSION = "incremental-v1"
 REPORT_TIMEZONE = "Asia/Shanghai"
 MAX_BATCH_CONVERSATIONS = 50
@@ -27,9 +25,7 @@ MAX_CHARACTERS_PER_CHUNK = 24000
 
 
 def list_summary_targets(limit: int = 250) -> list:
-    heads = {
-        item["conversationId"]: item for item in list_conversation_summaries(latest_only=True)
-    }
+    heads = {item["conversationId"]: item for item in list_conversation_summaries(latest_only=True)}
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
@@ -50,17 +46,19 @@ def list_summary_targets(limit: int = 250) -> list:
         head = heads.get(item["id"])
         watermark = int(head["lastSequence"]) if head else -1
         latest_sequence = int(item.get("last_sequence") or -1)
-        targets.append({
-            "conversationId": item["id"],
-            "conversationTitle": item.get("title") or "",
-            "subtitle": item.get("subtitle"),
-            "messageCount": int(item.get("message_count") or 0),
-            "lastMessageAt": item.get("last_message_at"),
-            "lastArchivedAt": item.get("last_archived_at"),
-            "watermarkSequence": watermark,
-            "newMessageCount": max(0, latest_sequence - watermark),
-            "summary": head,
-        })
+        targets.append(
+            {
+                "conversationId": item["id"],
+                "conversationTitle": item.get("title") or "",
+                "subtitle": item.get("subtitle"),
+                "messageCount": int(item.get("message_count") or 0),
+                "lastMessageAt": item.get("last_message_at"),
+                "lastArchivedAt": item.get("last_archived_at"),
+                "watermarkSequence": watermark,
+                "newMessageCount": max(0, latest_sequence - watermark),
+                "summary": head,
+            }
+        )
     return targets
 
 
@@ -95,12 +93,17 @@ def incremental_summary_plan(
         except ValueError as error:
             raise ValueError("summary start date must use YYYY-MM-DD") from error
         pending = [
-            item for item in pending
+            item
+            for item in pending
             if _message_day(item) is None or _message_day(item) >= baseline_date
         ]
     chunks = _partition_chunks(pending)
     chunk = chunks[0] if chunks else []
-    cumulative = [item for item in messages if not chunk or item["sequence_order"] <= chunk[-1]["sequence_order"]]
+    cumulative = [
+        item
+        for item in messages
+        if not chunk or item["sequence_order"] <= chunk[-1]["sequence_order"]
+    ]
     return {
         "conversationId": conversation_id,
         "conversationTitle": _conversation_title(conversation_id),
@@ -126,9 +129,7 @@ def summarize_incremental_conversation(
     start_date: str = "",
     keychain=None,
 ) -> dict:
-    plan = incremental_summary_plan(
-        conversation_id, force=force, start_date=start_date
-    )
+    plan = incremental_summary_plan(conversation_id, force=force, start_date=start_date)
     if not plan["messages"]:
         return {"status": "unchanged", "conversationId": conversation_id, "plan": plan}
     extracted = run_openai_compatible_summary(
@@ -140,28 +141,32 @@ def summarize_incremental_conversation(
     )
     first = plan["messages"][0]
     last = plan["messages"][-1]
-    summary = save_conversation_summary({
-        "conversationId": conversation_id,
-        "conversationTitle": plan["conversationTitle"],
-        "summary": extracted["summary"],
-        "deltaSummary": extracted["deltaSummary"],
-        "sourceMessageIds": [item["id"] for item in plan["messages"]],
-        "evidence": extracted["evidence"],
-        "firstSequence": first["sequence_order"],
-        "lastSequence": last["sequence_order"],
-        "firstMessageAt": first.get("sent_at") or first.get("created_at"),
-        "lastMessageAt": last.get("sent_at") or last.get("created_at"),
-        "chunkFingerprint": plan["chunkFingerprint"],
-        "cumulativeFingerprint": plan["cumulativeFingerprint"],
-        "previousSummaryId": plan["previousSummaryId"],
-        "modelProvider": "openai-compatible",
-        "modelName": settings.get("model") or "",
-        "modelVersion": "configured",
-        "summaryVersion": SUMMARY_VERSION,
-    })
+    summary = save_conversation_summary(
+        {
+            "conversationId": conversation_id,
+            "conversationTitle": plan["conversationTitle"],
+            "summary": extracted["summary"],
+            "deltaSummary": extracted["deltaSummary"],
+            "sourceMessageIds": [item["id"] for item in plan["messages"]],
+            "evidence": extracted["evidence"],
+            "firstSequence": first["sequence_order"],
+            "lastSequence": last["sequence_order"],
+            "firstMessageAt": first.get("sent_at") or first.get("created_at"),
+            "lastMessageAt": last.get("sent_at") or last.get("created_at"),
+            "chunkFingerprint": plan["chunkFingerprint"],
+            "cumulativeFingerprint": plan["cumulativeFingerprint"],
+            "previousSummaryId": plan["previousSummaryId"],
+            "modelProvider": "openai-compatible",
+            "modelName": settings.get("model") or "",
+            "modelVersion": "configured",
+            "summaryVersion": SUMMARY_VERSION,
+        }
+    )
     return {
-        "status": "summarized", "conversationId": conversation_id,
-        "summary": summary, "remainingMessageCount": plan["remainingMessageCount"],
+        "status": "summarized",
+        "conversationId": conversation_id,
+        "summary": summary,
+        "remainingMessageCount": plan["remainingMessageCount"],
         "invalidationReason": plan["invalidationReason"],
     }
 
@@ -176,9 +181,9 @@ def generate_period_report(period_type: str, anchor_date: str) -> dict:
         timestamp = _parse_timestamp(item.get("lastMessageAt"), timezone)
         if timestamp and start <= timestamp < end:
             versions.append(item)
-    versions.sort(key=lambda item: (
-        item.get("lastMessageAt") or "", item["conversationTitle"], item["id"]
-    ))
+    versions.sort(
+        key=lambda item: (item.get("lastMessageAt") or "", item["conversationTitle"], item["id"])
+    )
     source_fingerprint = hashlib.sha256(
         "\n".join(item["id"] for item in versions).encode("utf-8")
     ).hexdigest()
@@ -189,21 +194,31 @@ def generate_period_report(period_type: str, anchor_date: str) -> dict:
         lines.append("本周期没有新的增量摘要。")
     else:
         for item in versions:
-            lines.extend([
-                f"## {item['conversationTitle']}", "",
-                item["deltaSummary"], "",
-                f"- 摘要版本：`{item['id']}`",
-                f"- 消息范围：{item.get('firstMessageAt') or '未知'} — {item.get('lastMessageAt') or '未知'}",
-                f"- 来源消息：{', '.join(item['sourceMessageIds'])}", "",
-            ])
+            lines.extend(
+                [
+                    f"## {item['conversationTitle']}",
+                    "",
+                    item["deltaSummary"],
+                    "",
+                    f"- 摘要版本：`{item['id']}`",
+                    f"- 消息范围：{item.get('firstMessageAt') or '未知'} — {item.get('lastMessageAt') or '未知'}",
+                    f"- 来源消息：{', '.join(item['sourceMessageIds'])}",
+                    "",
+                ]
+            )
     content = "\n".join(lines).rstrip() + "\n"
-    return save_summary_report({
-        "periodType": period_type,
-        "periodStart": start.isoformat(), "periodEnd": end.isoformat(),
-        "timezone": REPORT_TIMEZONE, "title": title, "contentMarkdown": content,
-        "summaryIds": [item["id"] for item in versions],
-        "sourceFingerprint": source_fingerprint,
-    })
+    return save_summary_report(
+        {
+            "periodType": period_type,
+            "periodStart": start.isoformat(),
+            "periodEnd": end.isoformat(),
+            "timezone": REPORT_TIMEZONE,
+            "title": title,
+            "contentMarkdown": content,
+            "summaryIds": [item["id"] for item in versions],
+            "sourceFingerprint": source_fingerprint,
+        }
+    )
 
 
 def export_summary_report(report: dict) -> dict:
@@ -264,7 +279,7 @@ def _partition_chunks(messages: list) -> list:
         if not chunk:
             break
         chunks.append(chunk)
-        remaining = remaining[len(chunk):]
+        remaining = remaining[len(chunk) :]
     return chunks
 
 
@@ -284,10 +299,17 @@ def _message_day(item: dict):
 
 def _fingerprint(messages: list) -> str:
     canonical = "\n".join(
-        json.dumps({
-            "id": item["id"], "sequence": item["sequence_order"],
-            "sentAt": item.get("sent_at"), "content": item.get("content") or "",
-        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        json.dumps(
+            {
+                "id": item["id"],
+                "sequence": item["sequence_order"],
+                "sentAt": item.get("sent_at"),
+                "content": item.get("content") or "",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         for item in messages
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
