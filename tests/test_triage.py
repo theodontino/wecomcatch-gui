@@ -57,15 +57,46 @@ class SemanticTriageTest(unittest.TestCase):
         profile = {"id": "triage", "model": "small"}
         unmatched = validate_triage_result({
             "decision": "student_related", "studentNames": ["李四"],
-            "relevantMessageIds": ["m1"], "reasonCodes": [],
+            "relevantMessageIds": ["m1"], "reasonCodes": [
+                "feedback_category_learning_difficulty",
+                "feedback_priority_medium",
+            ],
         }, self.package, roster, profile)
         self.assertEqual([], unmatched["studentNames"])
         self.assertIn("name_not_in_directory", unmatched["reasonCodes"])
         with self.assertRaisesRegex(ValueError, "outside the segment"):
             validate_triage_result({
                 "decision": "student_related", "studentNames": ["张三"],
-                "relevantMessageIds": ["missing"], "reasonCodes": [],
+                "relevantMessageIds": ["missing"], "reasonCodes": [
+                    "feedback_category_learning_difficulty",
+                    "feedback_priority_medium",
+                ],
             }, self.package, roster, profile)
+
+    def test_student_related_requires_feedback_value_and_priority(self):
+        roster = [{"id": "s1", "name": "张三", "studentId": "001"}]
+        profile = {"id": "triage", "model": "small"}
+        with self.assertRaisesRegex(ValueError, "feedback category and priority"):
+            validate_triage_result({
+                "decision": "student_related",
+                "studentNames": ["张三"],
+                "relevantMessageIds": ["m1"],
+                "reasonCodes": ["student_attendance", "ordinary_leave_only"],
+            }, self.package, roster, profile)
+        result = validate_triage_result({
+            "decision": "student_related",
+            "studentNames": ["张三"],
+            "relevantMessageIds": ["m1"],
+            "reasonCodes": [
+                "feedback_category_learning_confidence",
+                "feedback_priority_high",
+            ],
+        }, self.package, roster, profile)
+        self.assertEqual({
+            "relevant": True,
+            "category": "learning-confidence",
+            "priority": "high",
+        }, result["feedbackUse"])
 
     def test_network_timeout_does_not_repeat_every_format_fallback(self):
         profile = {
@@ -79,7 +110,40 @@ class SemanticTriageTest(unittest.TestCase):
         self.assertEqual(1, urlopen.call_count)
         self.assertEqual(["model_failed:timeout"], result["reasonCodes"])
 
-    def test_invalid_structured_result_retries_same_format(self):
+    def test_local_failure_uses_one_configured_cloud_fallback(self):
+        profile = {
+            "id": "local", "enabled": True, "location": "local",
+            "baseUrl": "http://127.0.0.1:1234/v1", "model": "local-model",
+            "timeoutSeconds": 5,
+        }
+        cloud = {
+            "id": "cloud", "enabled": True, "location": "cloud",
+            "baseUrl": "https://example.invalid/v1", "model": "cloud-model",
+            "timeoutSeconds": 5,
+        }
+        valid = Mock()
+        valid.read.return_value = json.dumps({
+            "choices": [{"message": {"content": json.dumps({
+                "decision": "low_value", "studentNames": [],
+                "relevantMessageIds": ["M001"],
+                "reasonCodes": ["generic_acknowledgement"],
+            })}}],
+        }).encode()
+        valid.__enter__ = Mock(return_value=valid)
+        valid.__exit__ = Mock(return_value=False)
+        with patch("wecomcatch.triage.ModelKeychain.load", return_value="secret"), \
+             patch("wecomcatch.triage.urlopen", side_effect=[socket.timeout, valid]) as urlopen:
+            result = run_semantic_triage(
+                profile,
+                self.package,
+                [],
+                fallback_profiles=[profile, cloud],
+            )
+        self.assertEqual("low_value", result["decision"])
+        self.assertEqual("cloud", result["modelProfileId"])
+        self.assertEqual(2, urlopen.call_count)
+
+    def test_invalid_structured_result_retries_same_format_with_correction(self):
         profile = {
             "id": "triage", "enabled": True,
             "baseUrl": "http://127.0.0.1:1234/v1", "model": "small",
@@ -98,7 +162,7 @@ class SemanticTriageTest(unittest.TestCase):
         valid.read.return_value = json.dumps({
             "choices": [{"message": {"content": json.dumps({
                 "decision": "low_value", "studentNames": [],
-                "relevantMessageIds": ["m2"],
+                "relevantMessageIds": ["M002"],
                 "reasonCodes": ["generic_acknowledgement"],
             })}}],
         }).encode()
@@ -115,6 +179,10 @@ class SemanticTriageTest(unittest.TestCase):
         self.assertEqual(
             first_payload["response_format"], second_payload["response_format"]
         )
+        self.assertEqual(["m2"], result["relevantMessageIds"])
+        self.assertNotEqual(first_payload["messages"], second_payload["messages"])
+        self.assertIn("M001", first_payload["messages"][1]["content"])
+        self.assertNotIn('"id": "m1"', first_payload["messages"][1]["content"])
 
 
 if __name__ == "__main__":

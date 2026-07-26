@@ -49,14 +49,26 @@ WeCom source profile
   -> normalized messages and stable IDs
   -> deduplication and Shanghai-time segmentation
   -> system/ad/no-body filtering
-  -> generic lightweight value signals
+  -> feedback-value triage and minimal supporting message IDs
   -> wcc.candidate-message-package.v1
   -> downstream API consumer
 ```
 
-For StudentTrack, the downstream side owns student matching, business
-extraction, evidence validation, teacher review and all teaching records. WCC
-never migrates or writes the StudentTrack database. The earlier directory,
+For StudentTrack, the GUI pipeline is deliberately staged: a deterministic roster
+scan first builds the complete pending queue without an LLM; the LLM-ingestion
+stage then consumes that queue and automatically submits medium/high-value
+learning or communication evidence to StudentTrack's pending-review API. Roster
+discovery never waits for model throughput, and LLM ingestion never discovers
+new archive messages. Routine acknowledgements and logistics remain local.
+StudentTrack owns business extraction, evidence validation, teacher review and
+all teaching records. WCC never migrates or writes the StudentTrack database.
+Both model stages use deterministic short references (`M001`, `M002`, ...)
+inside prompts and restore archive-local message IDs only after validation.
+StudentTrack directory versions remain provenance markers: a version change is
+accepted when current stable student ID, name and business student number still
+match. Item-scoped delivery failures are quarantined while system-scoped
+failures open the circuit and preserve the remaining ready queue.
+The earlier directory,
 extraction and legacy JSON endpoints remain only as a temporary migration
 compatibility surface and are not part of the primary GUI workflow.
 

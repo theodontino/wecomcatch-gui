@@ -24,7 +24,7 @@ WeComCatch 是一个本地优先的 macOS 企业微信文本归档工具。它�
 项目路径：
 
 ```bash
-/Users/lizhirui/Documents/engineering/wecomcatch
+<WECOMCATCH_PROJECT_DIR>
 ```
 
 当前数据库状态：
@@ -165,7 +165,7 @@ skills/wecomcatch-archive/
 已安装 OpenClaw skill：
 
 ```text
-/Users/lizhirui/.openclaw/skills/wecomcatch-archive/
+<OPENCLAW_HOME>/skills/wecomcatch-archive/
 ```
 
 已安装版本已补充 `start_next_archive_pending` 语义：
@@ -211,7 +211,7 @@ docs/HANDOFF_DEEPSEEK_20260616.md
 查看状态：
 
 ```bash
-cd /Users/lizhirui/Documents/engineering/wecomcatch
+cd <WECOMCATCH_PROJECT_DIR>
 ./bin/wecomcatch status
 ./bin/wecomcatch archive-job-status
 ```
@@ -415,4 +415,3 @@ runtime/diagnostics/conversation-list-*.json
 ```
 
 不要直接重置数据库，不要删除 `runtime/archive.sqlite3`。必要时先备份。
-

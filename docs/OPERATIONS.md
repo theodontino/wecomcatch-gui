@@ -36,11 +36,55 @@ The launcher uses `build/venv` for the GUI but unchanged CLI commands continue t
 use the system Python runtime. The built web assets remain rebuildable output
 and are not committed.
 
+The primary processing workspace has three explicit checkpoints:
+
+1. Refresh the StudentTrack roster when needed, then run **确定性初筛**. It scans
+   to the current archive watermark and builds the complete pending queue without
+   calling an LLM.
+2. Run **LLM 入库**. Continuous mode consumes the complete queue until empty;
+   single-batch mode stops after at most 100 segments. Feedback-relevant results
+   are automatically submitted to StudentTrack's pending-review pool.
+3. Use **人工处理例外** only for ambiguous identity matches and model failures.
+
+Stopping the deterministic scan waits for the current page checkpoint. Stopping
+LLM ingestion waits for the current five-item checkpoint. Neither stop action
+deletes queued work. StudentTrack still requires teacher review and session
+confirmation before creating formal teaching records.
+
+While deterministic scanning, LLM ingestion, WeCom archival or batch summaries
+are running, the GUI keeps a global activity strip below the top bar. It shows
+the current phase, observed progress, elapsed time and available ETA on every
+page. The processing workspace remains mounted during in-app navigation, so
+switching pages does not stop its current loop or discard its progress state.
+Refreshing or closing the browser is a different boundary: backend sync and
+summary tasks can be reconstructed from the server, while frontend-orchestrated
+LLM ingestion should be resumed from its saved five-item checkpoint.
+
 Optional local path overrides include `WECOMCATCH_GUI_DATABASE_PATH`. Keep
 development and frozen profiles on separate runtime, GUI database and
 configuration paths. Student Track should point all
 of its WCC environment variables to the frozen profile, not the development
 checkout.
+
+The GUI pipeline writes privacy-safe structured audit records to its own
+`gui.sqlite3`. Inspect them without starting the GUI:
+
+```bash
+./bin/wecomcatch pipeline-log --runs 20 --events 100
+```
+
+The output contains counts, state, duration, model identifiers and normalized
+error codes. It intentionally excludes message bodies, student and conversation
+identifiers, message IDs, credentials and raw model output. Completed and failed
+records are retained for 180 days. The explicit review-data `DELETE` action also
+removes these audit records.
+
+For v0.1.2 the supported downstream pair is Student Track v0.20.8 or newer.
+Directory hashes from the older SQLite provider may differ from the API provider
+even when the roster is identical. Delivery therefore revalidates stable student
+identity instead of requiring hash equality. A true identity mismatch returns to
+manual alignment; `delivery_failed` items remain outside the automatic queue and
+must be retried explicitly.
 
 Before a live sync, confirm no other profile owns the WeCom control lease. A
 second profile exits before inspecting or moving the WeCom window. The FastAPI
