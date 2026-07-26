@@ -7,8 +7,11 @@ import hashlib
 import json
 import secrets
 import sqlite3
+from functools import wraps
+from threading import Lock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -16,13 +19,20 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .database import status as archive_status
-from .delivery import StudentTrackApiDeliveryAdapter, StudentTrackLegacyJsonAdapter
+from .delivery import (
+    StudentTrackApiDeliveryAdapter,
+    StudentTrackDeliveryError,
+    StudentTrackLegacyJsonAdapter,
+)
 from .config import load_config, save_conversation_filter
 from .directory import StudentTrackApiDirectoryProvider, StudentTrackSQLiteProvider
 from .gui_database import (
+    batch_update_triage_status,
     create_candidate,
     delete_review_data,
+    get_roster_gate_watermark,
     get_summary_report,
     get_triage_segment,
     get_triage_watermark,
@@ -37,15 +47,21 @@ from .gui_database import (
     list_retired_student_identities,
     list_summary_reports,
     list_triage_segments,
+    latest_open_pipeline_run,
     load_settings,
     purge_terminal_candidates,
+    record_pipeline_event,
     save_directory_snapshot,
     save_mapping,
+    save_roster_gate_watermark,
     save_source_identity_mapping,
     save_setting,
     save_triage_segment,
     save_triage_watermark,
+    start_pipeline_run,
     remembered_student_ids,
+    triage_incomplete_summary,
+    update_pipeline_run,
     update_candidate_status,
 )
 from .gui_tasks import TASKS
@@ -59,14 +75,14 @@ from .message_packages import (
     source_profile,
 )
 from .openai_compat import authentication_required
-from .paths import DATABASE_PATH, EXPORTS_DIR, PROJECT_ROOT, STUDENT_TRACK_DATABASE_PATH
+from .paths import DATABASE_PATH, EXPORTS_DIR, GUI_DATABASE_PATH, PROJECT_ROOT, STUDENT_TRACK_DATABASE_PATH
 from .summary_service import (
     export_summary_report,
     generate_period_report,
     incremental_summary_plan,
     list_summary_targets,
 )
-from .triage import exact_name_candidates, roster_whitelist_gate, run_semantic_triage
+from .triage import ROSTER_GATE_VERSION, exact_name_candidates, roster_whitelist_gate, run_semantic_triage
 
 
 ALLOWED_ORIGIN = "http://127.0.0.1:3210"
@@ -79,6 +95,101 @@ PROXY_HEADERS = {
     "x-forwarded-proto",
     "x-real-ip",
 }
+PIPELINE_OPERATION_LOCK = Lock()
+
+
+def _exclusive_pipeline_operation(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if not PIPELINE_OPERATION_LOCK.acquire(blocking=False):
+            source_id = source_profile()["id"]
+            current = latest_open_pipeline_run(source_id)
+            raise HTTPException(409, {
+                "code": "pipeline_busy",
+                "scope": "system",
+                "retryable": True,
+                "message": "已有流水线任务正在运行",
+                "runId": current["id"] if current else None,
+            })
+        try:
+            return function(*args, **kwargs)
+        finally:
+            PIPELINE_OPERATION_LOCK.release()
+    return wrapped
+
+
+def _elapsed_ms(started_at: float) -> int:
+    return max(0, int(round((perf_counter() - started_at) * 1000)))
+
+
+def _pipeline_error_code(error: Exception) -> str:
+    if isinstance(error, StudentTrackDeliveryError):
+        return error.code
+    if isinstance(error, HTTPException):
+        return f"http_{error.status_code}"
+    return type(error).__name__
+
+
+def _delivery_error_message(code: str) -> str:
+    return {
+        "auth_failed": "Student Track 集成凭据无效",
+        "directory_conflict": "学生身份需要重新对齐",
+        "invalid_batch": "当前候选数据未通过入库校验",
+        "evidence_mismatch": "模型证据与原始消息不一致",
+        "model_not_found": "Student Track 配置的模型不可用",
+        "model_output_invalid": "Student Track 模型输出未通过校验",
+        "service_unavailable": "Student Track 或其模型服务暂时不可用",
+        "internal_error": "Student Track 返回了无法安全识别的错误",
+    }.get(code, "Student Track 入库失败")
+
+
+def _pipeline_run_counts(source_id: str) -> dict:
+    counts = triage_incomplete_summary(source_id)
+    return {
+        "pending_count": counts["pendingTriage"],
+        "ready_count": counts["readyDelivery"],
+        "archived_count": counts["archivedOnly"] + counts["retiredArchived"],
+        "needs_triage_count": counts["needsTriage"],
+        "pending_alignment_count": counts["pendingAlignment"],
+        "delivered_count": counts["delivered"],
+    }
+
+
+def _ensure_pipeline_run(
+    source_id: str,
+    trigger: str,
+    profile: dict = None,
+) -> dict:
+    current = latest_open_pipeline_run(source_id)
+    if current is not None:
+        return current
+    profile = profile or {}
+    return start_pipeline_run(
+        source_id,
+        trigger=trigger,
+        model_profile_id=profile.get("id") or "",
+        model_name=profile.get("model") or "",
+    )
+
+
+def _pipeline_event_metrics(counts: dict) -> dict:
+    return {
+        "pendingCount": counts["pending_count"],
+        "readyCount": counts["ready_count"],
+        "archivedCount": counts["archived_count"],
+        "needsTriageCount": counts["needs_triage_count"],
+        "pendingAlignmentCount": counts["pending_alignment_count"],
+        "deliveredCount": counts["delivered_count"],
+    }
+
+
+def _pipeline_has_unresolved_work(counts: dict) -> bool:
+    return any((
+        counts["pending_count"],
+        counts["ready_count"],
+        counts["needs_triage_count"],
+        counts["pending_alignment_count"],
+    ))
 
 
 class SnapshotRequest(BaseModel):
@@ -176,6 +287,11 @@ class RetiredArchiveRequest(BaseModel):
     thresholdMonths: int = Field(default=6)
 
 
+class TriageBatchStatusRequest(BaseModel):
+    segmentIds: list[str] = Field(min_length=1, max_length=200)
+    status: str = Field(pattern=r"^(archived_only|needs_triage)$")
+    reasonCode: str = ""
+
 class TriageArchivePolicyRequest(BaseModel):
     thresholdMonths: int = Field(default=6)
 
@@ -229,7 +345,7 @@ class StudentTrackIntegrationRequest(BaseModel):
 
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
     initialize_gui_database()
-    app = FastAPI(title="WeComCatch", version="1.0.0", docs_url=None, redoc_url=None)
+    app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     csrf_token = secrets.token_urlsafe(32)
     roster_refresh_task = None
 
@@ -460,23 +576,238 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/triage/progress")
     def triage_progress():
         source_id = source_profile()["id"]
-        segments = [
+        segments = list_triage_segments()
+        source_segments = [item for item in segments if item["sourceId"] == source_id]
+        gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
+        triage_remaining = count_candidate_message_packages(get_triage_watermark(source_id))
+        failures = [
+            item for item in source_segments
+            if any(str(reason).startswith("model_failed") for reason in item["reasonCodes"])
+        ]
+        incomplete = triage_incomplete_summary(source_id)
+        return {
+            "sourceId": source_id,
+            "gatePending": gate_remaining,
+            "triageWatermarkRemaining": triage_remaining,
+            "segmentCount": len(source_segments),
+            "failed": len(failures),
+            "unresolvedLlm": incomplete["needsTriage"],
+            "quarantinedDelivery": incomplete["deliveryFailed"],
+            "baselineSecondsPerItem": 3.0,
+            "archiveThresholdMonths": _triage_archive_threshold(),
+            **incomplete,
+        }
+
+    @app.post("/api/v1/roster-gate/run")
+    @_exclusive_pipeline_operation
+    def run_roster_gate():
+        """One-click scoped gate — only ST-roster conversations with 3-month activity.
+
+        Finds conversations that (a) title-match a roster name or have a valid
+        identity mapping AND (b) have messages within the last 90 days.
+        All packages from these conversations go directly to pending_triage.
+        """
+        started_at = perf_counter()
+        source_id = source_profile()["id"]
+        stored = load_settings()
+        assignments = stored.get("modelAssignments") or {}
+        profile = next((
+            item for item in _model_profiles(stored)
+            if item.get("id") == assignments.get("triageProfileId")
+        ), {})
+        run = start_pipeline_run(
+            source_id,
+            trigger="gui",
+            model_profile_id=profile.get("id") or "",
+            model_name=profile.get("model") or "",
+        )
+        try:
+            snapshot = _directory_provider().snapshot()
+            save_directory_snapshot(snapshot)
+            roster_names = [str(s.get("name") or "").strip() for s in snapshot.get("students") or [] if s.get("name")]
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+
+            # Collect candidate conversation IDs
+            candidate_ids: set[str] = set()
+            with sqlite3.connect(DATABASE_PATH) as archive_conn:
+                archive_conn.row_factory = sqlite3.Row
+                for name in roster_names:
+                    for row in archive_conn.execute(
+                        "SELECT id FROM conversation_current_state WHERE title LIKE ?",
+                        (f"%{name}%",),
+                    ).fetchall():
+                        candidate_ids.add(row["id"])
+            # Also add from source_identity_mappings (gui DB)
+            with sqlite3.connect(GUI_DATABASE_PATH) as gui_conn:
+                gui_conn.row_factory = sqlite3.Row
+                mapped_rows = gui_conn.execute(
+                    "SELECT DISTINCT conversation_id FROM source_identity_mappings WHERE status='valid'"
+                ).fetchall()
+                candidate_ids.update(row["conversation_id"] for row in mapped_rows)
+            # Filter by 3-month activity in archive
+            active_ids: list[str] = []
+            with sqlite3.connect(DATABASE_PATH) as archive_conn:
+                archive_conn.row_factory = sqlite3.Row
+                for cid in candidate_ids:
+                    row = archive_conn.execute(
+                        "SELECT MAX(created_at) AS last_at FROM messages WHERE conversation_id=?",
+                        (cid,),
+                    ).fetchone()
+                    if row and row["last_at"] and str(row["last_at"]) >= cutoff:
+                        active_ids.append(cid)
+            if not active_ids:
+                save_roster_gate_watermark(source_id, get_roster_gate_watermark(source_id))
+                duration_ms = _elapsed_ms(started_at)
+                counts = _pipeline_run_counts(source_id)
+                update_pipeline_run(
+                    run["id"],
+                    "checkpoint" if _pipeline_has_unresolved_work(counts) else "noop",
+                    gated_count=0,
+                    duration_delta_ms=duration_ms,
+                    **counts,
+                )
+                record_pipeline_event(
+                    "roster_gate",
+                    "noop",
+                    source_id=source_id,
+                    run_id=run["id"],
+                    duration_ms=duration_ms,
+                    metrics={
+                        **_pipeline_event_metrics(counts),
+                        "gatedCount": 0,
+                        "scopedConversationCount": 0,
+                    },
+                )
+                return {
+                    "sourceId": source_id, "gated": 0, "archived": 0,
+                    "pendingTriage": 0, "scopedConversations": 0,
+                    "directoryVersion": snapshot["version"],
+                    "runId": run["id"],
+                }
+            start_watermark = get_roster_gate_watermark(source_id)
+            package_result = list_candidate_message_packages(
+                start_watermark, limit=500, include_low_value=True,
+                scope_conversation_ids=active_ids,
+            )
+            packages = package_result["packages"]
+            pending = 0
+            for package in packages:
+                remembered = remembered_student_ids(
+                    package["sourceId"], package["conversation"]["id"],
+                    package["conversation"].get("title") or "",
+                    [item.get("sender") or "" for item in package.get("messages") or []],
+                )
+                candidates = exact_name_candidates(package, snapshot, remembered)
+                save_triage_segment(package, {
+                    "decision": "student_related",
+                    "studentNames": [s["name"] for s in candidates["students"]],
+                    "unmatchedStudentNames": candidates["ambiguousNames"],
+                    "relevantMessageIds": [
+                        str(item.get("id") or "")
+                        for item in package.get("messages") or []
+                        if item.get("id")
+                    ],
+                    "reasonCodes": ["roster_gate_pass"],
+                    "classifier": ROSTER_GATE_VERSION,
+                    "modelProfileId": None,
+                    "modelName": None,
+                }, snapshot, override_status="pending_triage")
+                pending += 1
+            # Clean up stale segments: archive existing in-pool segments whose
+            # conversation is no longer in scope (student left roster or inactive).
+            stale_archived = 0
+            stale_statuses = {"pending_triage", "pending_alignment", "other_review", "needs_triage"}
+            with sqlite3.connect(GUI_DATABASE_PATH) as gui_conn:
+                gui_conn.row_factory = sqlite3.Row
+                placeholders = ",".join("?" for _ in stale_statuses)
+                stale_params = tuple(stale_statuses)
+                for row in gui_conn.execute(
+                    f"SELECT id, conversation_id FROM triage_segments WHERE status IN ({placeholders})",
+                    stale_params,
+                ).fetchall():
+                    if row["conversation_id"] not in active_ids:
+                        gui_conn.execute(
+                            "UPDATE triage_segments SET status='archived_only', updated_at=? WHERE id=?",
+                            (datetime.now(timezone.utc).isoformat(), row["id"]),
+                        )
+                        stale_archived += 1
+
+            next_watermark = save_roster_gate_watermark(
+                source_id, package_result["nextWatermark"]
+            )
+            response = {
+                "sourceId": source_id,
+                "gated": pending,
+                "archived": 0,
+                "pendingTriage": pending,
+                "staleArchived": stale_archived,
+                "scopedConversations": len(active_ids),
+                "startWatermark": start_watermark,
+                "nextWatermark": next_watermark,
+                "hasMore": package_result["hasMore"],
+                "directoryVersion": snapshot["version"],
+                "runId": run["id"],
+            }
+            duration_ms = _elapsed_ms(started_at)
+            counts = _pipeline_run_counts(source_id)
+            update_pipeline_run(
+                run["id"],
+                "checkpoint" if _pipeline_has_unresolved_work(counts) else "noop",
+                gated_count=pending,
+                duration_delta_ms=duration_ms,
+                **counts,
+            )
+            record_pipeline_event(
+                "roster_gate",
+                "completed" if pending or stale_archived else "noop",
+                source_id=source_id,
+                run_id=run["id"],
+                item_count=pending,
+                duration_ms=duration_ms,
+                metrics={
+                    **_pipeline_event_metrics(counts),
+                    "gatedCount": pending,
+                    "staleArchivedCount": stale_archived,
+                    "scopedConversationCount": len(active_ids),
+                    "hasMore": bool(package_result["hasMore"]),
+                },
+            )
+            return response
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
+            duration_ms = _elapsed_ms(started_at)
+            error_code = _pipeline_error_code(error)
+            record_pipeline_event(
+                "roster_gate",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error_code,
+                **_pipeline_run_counts(source_id),
+            )
+            raise HTTPException(409, str(error)) from error
+
+    @app.get("/api/v1/roster-gate/progress")
+    def roster_gate_progress():
+        source_id = source_profile()["id"]
+        gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
+        source_segments = [
             item for item in list_triage_segments()
             if item["sourceId"] == source_id
         ]
-        remaining = count_candidate_message_packages(get_triage_watermark(source_id))
-        failures = [
-            item for item in segments
-            if any(str(reason).startswith("model_failed") for reason in item["reasonCodes"])
-        ]
+        pending = sum(1 for item in source_segments if item["status"] == "pending_triage")
         return {
             "sourceId": source_id,
-            "total": len(segments) + remaining,
-            "processed": len(segments),
-            "remaining": remaining,
-            "failed": len(failures),
-            "baselineSecondsPerItem": 3.0,
-            "archiveThresholdMonths": _triage_archive_threshold(),
+            "gatePending": gate_remaining,
+            "pendingTriage": pending,
+            "totalSegments": len(source_segments),
         }
 
     @app.post("/api/v1/triage/archive-policy")
@@ -529,78 +860,216 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/run")
+    @_exclusive_pipeline_operation
     def run_triage(request: TriageRequest):
+        """Run semantic triage on roster-gate-passing segments only."""
+        started_at = perf_counter()
+        source_id = source_profile()["id"]
         stored = load_settings()
         profiles = _model_profiles(stored)
         assignments = stored.get("modelAssignments") or {}
         profile = next((
             item for item in profiles if item.get("id") == assignments.get("triageProfileId")
         ), None)
+        run = _ensure_pipeline_run(source_id, "api-recovery", profile)
         if profile is None:
+            duration_ms = _elapsed_ms(started_at)
+            record_pipeline_event(
+                "semantic_triage",
+                "blocked",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code="model_not_configured",
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code="model_not_configured",
+                **_pipeline_run_counts(source_id),
+            )
             raise HTTPException(409, "a semantic triage model profile must be selected")
         try:
             snapshot = _directory_provider().snapshot()
             save_directory_snapshot(snapshot)
-            source_id = source_profile()["id"]
-            start_watermark = (
-                request.afterWatermark
-                if request.afterWatermark is not None
-                else get_triage_watermark(source_id)
-            )
-            package_result = list_candidate_message_packages(
-                start_watermark, request.limit, include_low_value=True
-            )
-            requested = set(request.packageIds)
-            packages = [
-                item for item in package_result["packages"]
-                if not requested or item["id"] in requested
+            pending = [
+                item for item in list_triage_segments(status="pending_triage")
+                if item["sourceId"] == source_id
             ]
+            requested = set(request.packageIds)
+            targets = [
+                item for item in pending
+                if not requested or item["id"] in requested
+            ][:request.limit]
             output = []
-            for package in packages:
+            for segment in targets:
+                try:
+                    package = load_archived_message_package(
+                        segment["messageIds"], segment["conversationId"]
+                    )
+                except ValueError:
+                    continue
                 remembered = remembered_student_ids(
-                    package["sourceId"], package["conversation"]["id"],
-                    package["conversation"].get("title") or "",
+                    segment["sourceId"], segment["conversationId"],
+                    segment["conversationTitle"],
                     [item.get("sender") or "" for item in package.get("messages") or []],
                 )
                 candidates = exact_name_candidates(package, snapshot, remembered)
-                result = (
-                    roster_whitelist_gate(package, candidates)
-                    or run_semantic_triage(profile, package, candidates["students"])
+                result = run_semantic_triage(
+                    profile,
+                    package,
+                    candidates["students"],
+                    fallback_profiles=profiles,
                 )
                 result["ambiguousNames"] = candidates["ambiguousNames"]
                 output.append(save_triage_segment(package, result, snapshot))
-            next_watermark = save_triage_watermark(
-                source_id, package_result["nextWatermark"]
-            )
-            return {
-                "processed": len(output), "segments": output,
-                "startWatermark": start_watermark,
-                "nextWatermark": next_watermark,
-                "hasMore": package_result["hasMore"],
+            processed = len(output)
+            if processed:
+                max_watermark = max(item.get("sourceWatermark") or 0 for item in output)
+                save_triage_watermark(source_id, max_watermark)
+            response = {
+                "processed": processed, "segments": output,
+                "hasMore": len(pending) > len(targets),
+                "remainingPending": max(0, len(pending) - len(targets)),
                 "directoryVersion": snapshot["version"],
+                "runId": run["id"],
             }
+            duration_ms = _elapsed_ms(started_at)
+            counts = _pipeline_run_counts(source_id)
+            failure_count = sum(item["status"] == "needs_triage" for item in output)
+            run_status = "checkpoint" if _pipeline_has_unresolved_work(counts) else "completed"
+            update_pipeline_run(
+                run["id"],
+                run_status,
+                processed_delta=processed,
+                failed_delta=0,
+                duration_delta_ms=duration_ms,
+                **counts,
+            )
+            record_pipeline_event(
+                "semantic_triage",
+                "checkpoint" if _pipeline_has_unresolved_work(counts) else (
+                    "completed" if processed else "noop"
+                ),
+                source_id=source_id,
+                run_id=run["id"],
+                item_count=processed,
+                duration_ms=duration_ms,
+                metrics={
+                    **_pipeline_event_metrics(counts),
+                    "processedCount": processed,
+                    "remainingCount": response["remainingPending"],
+                    "unresolvedItemCount": failure_count,
+                    "hasMore": response["hasMore"],
+                },
+            )
+            return response
         except (RuntimeError, ValueError, sqlite3.Error) as error:
+            duration_ms = _elapsed_ms(started_at)
+            error_code = _pipeline_error_code(error)
+            record_pipeline_event(
+                "semantic_triage",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error_code,
+                **_pipeline_run_counts(source_id),
+            )
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/{segment_id}/align")
     def align_segment(segment_id: str, request: TriageAlignmentRequest):
+        started_at = perf_counter()
+        source_id = source_profile()["id"]
+        run = _ensure_pipeline_run(source_id, "manual-recovery")
         try:
-            return align_triage_segment(
+            result = align_triage_segment(
                 segment_id, request.studentIds, request.snapshotVersion,
                 request.rememberSource, request.identityKind, request.identityKey,
             )
+            duration_ms = _elapsed_ms(started_at)
+            counts = _pipeline_run_counts(source_id)
+            update_pipeline_run(
+                run["id"],
+                "checkpoint" if _pipeline_has_unresolved_work(counts) else "completed",
+                duration_delta_ms=duration_ms,
+                **counts,
+            )
+            record_pipeline_event(
+                "manual_alignment",
+                "completed",
+                source_id=source_id,
+                run_id=run["id"],
+                item_count=1,
+                duration_ms=duration_ms,
+                metrics={
+                    **_pipeline_event_metrics(counts),
+                    "studentCount": len(request.studentIds),
+                    "rememberSource": request.rememberSource,
+                    "resultingStatus": result["status"],
+                },
+            )
+            return result
         except ValueError as error:
+            duration_ms = _elapsed_ms(started_at)
+            error_code = _pipeline_error_code(error)
+            record_pipeline_event(
+                "manual_alignment",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error_code,
+                **_pipeline_run_counts(source_id),
+            )
             raise HTTPException(400, str(error)) from error
 
     @app.post("/api/v1/triage/{segment_id}/retry")
     def retry_triage_segment(segment_id: str):
+        started_at = perf_counter()
+        source_id = source_profile()["id"]
         stored = load_settings()
         profiles = _model_profiles(stored)
         assignments = stored.get("modelAssignments") or {}
         profile = next((
             item for item in profiles if item.get("id") == assignments.get("triageProfileId")
         ), None)
+        run = _ensure_pipeline_run(source_id, "manual-recovery", profile)
         if profile is None:
+            duration_ms = _elapsed_ms(started_at)
+            record_pipeline_event(
+                "triage_retry",
+                "blocked",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code="model_not_configured",
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code="model_not_configured",
+                **_pipeline_run_counts(source_id),
+            )
             raise HTTPException(409, "a semantic triage model profile must be selected")
         try:
             segment = get_triage_segment(segment_id)
@@ -617,27 +1086,198 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 [item.get("sender") or "" for item in package.get("messages") or []],
             )
             candidates = exact_name_candidates(package, snapshot, remembered)
-            result = (
-                roster_whitelist_gate(package, candidates)
-                or run_semantic_triage(profile, package, candidates["students"])
+            result = run_semantic_triage(
+                profile,
+                package,
+                candidates["students"],
+                fallback_profiles=profiles,
             )
             result["ambiguousNames"] = candidates["ambiguousNames"]
-            return save_triage_segment(package, result, snapshot)
+            saved = save_triage_segment(package, result, snapshot)
+            duration_ms = _elapsed_ms(started_at)
+            counts = _pipeline_run_counts(source_id)
+            unresolved = saved["status"] == "needs_triage"
+            update_pipeline_run(
+                run["id"],
+                "checkpoint" if _pipeline_has_unresolved_work(counts) else "completed",
+                processed_delta=1,
+                failed_delta=0,
+                duration_delta_ms=duration_ms,
+                **counts,
+            )
+            record_pipeline_event(
+                "triage_retry",
+                "blocked" if unresolved else "completed",
+                source_id=source_id,
+                run_id=run["id"],
+                item_count=1,
+                duration_ms=duration_ms,
+                metrics={
+                    **_pipeline_event_metrics(counts),
+                    "processedCount": 1,
+                    "unresolvedItemCount": 1 if unresolved else 0,
+                    "resultingStatus": saved["status"],
+                },
+            )
+            return saved
         except (RuntimeError, ValueError, sqlite3.Error) as error:
+            duration_ms = _elapsed_ms(started_at)
+            error_code = _pipeline_error_code(error)
+            record_pipeline_event(
+                "triage_retry",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error_code,
+                **_pipeline_run_counts(source_id),
+            )
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/{segment_id}/deliver")
     def deliver_segment(segment_id: str):
-        stored = load_settings().get("studentTrack") or {}
-        if not stored.get("enabled") or not ModelKeychain("student-track-integration").exists():
-            raise HTTPException(409, "Student Track API integration is not configured")
+        started_at = perf_counter()
+        source_id = source_profile()["id"]
+        run = _ensure_pipeline_run(source_id, "manual-delivery")
         try:
-            return StudentTrackApiDeliveryAdapter(
+            stored = load_settings().get("studentTrack") or {}
+            if not stored.get("enabled") or not ModelKeychain("student-track-integration").exists():
+                raise RuntimeError("Student Track API integration is not configured")
+            result = StudentTrackApiDeliveryAdapter(
                 stored.get("baseUrl") or "http://127.0.0.1:3000",
                 ModelKeychain("student-track-integration").load(),
             ).deliver(segment_id)
+            duration_ms = _elapsed_ms(started_at)
+            counts = _pipeline_run_counts(source_id)
+            update_pipeline_run(
+                run["id"],
+                "checkpoint" if _pipeline_has_unresolved_work(counts) else "completed",
+                duration_delta_ms=duration_ms,
+                **counts,
+            )
+            record_pipeline_event(
+                "student_track_delivery",
+                "completed",
+                source_id=source_id,
+                run_id=run["id"],
+                item_count=1,
+                duration_ms=duration_ms,
+                metrics={
+                    **_pipeline_event_metrics(counts),
+                    "draftCount": len(result.get("drafts") or []),
+                    "resultingStatus": "delivered",
+                },
+            )
+            return result
+        except StudentTrackDeliveryError as error:
+            duration_ms = _elapsed_ms(started_at)
+            record_pipeline_event(
+                "student_track_delivery",
+                "blocked" if error.scope == "system" else "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error.code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed" if error.scope == "system" else "checkpoint",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error.code,
+                **_pipeline_run_counts(source_id),
+            )
+            status = 409 if error.code == "directory_conflict" else (
+                422 if error.scope == "item" else 503
+            )
+            raise HTTPException(status, {
+                "code": error.code,
+                "scope": error.scope,
+                "retryable": error.retryable,
+                "message": _delivery_error_message(error.code),
+            }) from error
         except (ValueError, RuntimeError) as error:
-            raise HTTPException(409, str(error)) from error
+            duration_ms = _elapsed_ms(started_at)
+            error_code = _pipeline_error_code(error)
+            record_pipeline_event(
+                "student_track_delivery",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error_code,
+                **_pipeline_run_counts(source_id),
+            )
+            raise HTTPException(409, "Student Track delivery validation failed") from error
+
+    @app.post("/api/v1/triage/batch-status")
+    def update_triage_batch_status(request: TriageBatchStatusRequest):
+        started_at = perf_counter()
+        source_id = source_profile()["id"]
+        run = _ensure_pipeline_run(source_id, "manual-recovery")
+        try:
+            result = batch_update_triage_status(
+                request.segmentIds, request.status, request.reasonCode,
+            )
+            duration_ms = _elapsed_ms(started_at)
+            counts = _pipeline_run_counts(source_id)
+            update_pipeline_run(
+                run["id"],
+                "checkpoint" if _pipeline_has_unresolved_work(counts) else "completed",
+                duration_delta_ms=duration_ms,
+                **counts,
+            )
+            record_pipeline_event(
+                "batch_status_update",
+                "completed",
+                source_id=source_id,
+                run_id=run["id"],
+                item_count=result["updated"],
+                duration_ms=duration_ms,
+                metrics={
+                    **_pipeline_event_metrics(counts),
+                    "resultingStatus": result["status"],
+                },
+            )
+            return result
+        except ValueError as error:
+            duration_ms = _elapsed_ms(started_at)
+            error_code = _pipeline_error_code(error)
+            record_pipeline_event(
+                "batch_status_update",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error_code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error_code,
+                **_pipeline_run_counts(source_id),
+            )
+            raise HTTPException(400, str(error)) from error
+
+    @app.get("/api/v1/triage/incomplete")
+    def triage_incomplete():
+        return triage_incomplete_summary(source_profile()["id"])
 
     @app.post("/api/v1/candidates")
     def new_candidate(request: CandidateRequest):

@@ -16,13 +16,33 @@ const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
 ];
 
 let csrf = "";
+class ApiFailure extends Error {
+  code: string;
+  scope: "system" | "item";
+  retryable: boolean;
+
+  constructor(detail: Json, fallback: string) {
+    super(typeof detail?.message === "string" ? detail.message : fallback);
+    this.name = "ApiFailure";
+    this.code = typeof detail?.code === "string" ? detail.code : "internal_error";
+    this.scope = detail?.scope === "item" ? "item" : "system";
+    this.retryable = Boolean(detail?.retryable);
+  }
+}
+
 async function api(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
   if (options.body) headers.set("Content-Type", "application/json");
   if ((options.method ?? "GET") !== "GET") headers.set("X-CSRF-Token", csrf);
   const response = await fetch(path, { ...options, headers });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || `请求失败（${response.status}）`);
+  if (!response.ok) {
+    const detail = data.detail;
+    if (detail && typeof detail === "object") {
+      throw new ApiFailure(detail, `请求失败（${response.status}）`);
+    }
+    throw new Error(typeof detail === "string" ? detail : `请求失败（${response.status}）`);
+  }
   return data;
 }
 
@@ -31,6 +51,9 @@ function App() {
   const [ready, setReady] = useState(false);
   const [dark, setDark] = useState(() => localStorage.getItem("wcc-theme") === "dark" || (!localStorage.getItem("wcc-theme") && matchMedia("(prefers-color-scheme: dark)").matches));
   const [toast, setToast] = useState("");
+  const [backgroundState, setBackgroundState] = useState<Json>({ tasks: [], sync: null });
+  const [pipelineActivity, setPipelineActivity] = useState<Json | null>(null);
+  const [, setClockTick] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -40,13 +63,36 @@ function App() {
     api("/api/v1/security/csrf").then((data) => { csrf = data.token; setReady(true); }).catch((error) => setToast(error.message));
   }, []);
   useEffect(() => { location.hash = page; }, [page]);
+  useEffect(() => {
+    if (!ready) return;
+    let active = true;
+    const refreshBackground = () => api("/api/v1/overview")
+      .then((data) => { if (active) setBackgroundState({ tasks: data.tasks || [], sync: data.sync || null }); })
+      .catch(() => undefined);
+    refreshBackground();
+    const poll = window.setInterval(refreshBackground, 2500);
+    const clock = window.setInterval(() => setClockTick((value) => value + 1), 1000);
+    const source = new EventSource("/api/v1/events");
+    source.addEventListener("task", (event) => {
+      const task = JSON.parse((event as MessageEvent).data);
+      setBackgroundState((old: Json) => ({
+        ...old,
+        tasks: [task, ...(old.tasks || []).filter((item: Json) => item.id !== task.id)].slice(0, 20),
+      }));
+    });
+    return () => {
+      active = false;
+      window.clearInterval(poll);
+      window.clearInterval(clock);
+      source.close();
+    };
+  }, [ready]);
 
   const notify = (message: string) => { setToast(message); window.setTimeout(() => setToast(""), 3600); };
-  const content = !ready ? <Loading /> : page === "overview" ? <Overview onNavigate={setPage} />
+  const content = page === "overview" ? <Overview onNavigate={setPage} />
     : page === "sync" ? <SyncPage notify={notify} />
     : page === "conversations" ? <Conversations />
     : page === "packages" ? <MessagePackages />
-    : page === "pipeline" ? <Pipeline notify={notify} />
     : page === "summaries" ? <Summaries notify={notify} />
     : page === "reports" ? <Reports notify={notify} />
     : page === "settings" ? <Settings notify={notify} />
@@ -68,10 +114,88 @@ function App() {
       <header className="topbar"><div className="crumb">WeComCatch <span>/</span> {nav.find((item) => item.id === page)?.label}</div>
         <button className="icon-button" aria-label="切换主题" onClick={() => setDark(!dark)}>{dark ? "☀" : "◐"}</button>
       </header>
-      <div className="page">{content}</div>
+      {ready && <GlobalActivityBar
+        pipelineActivity={pipelineActivity}
+        backgroundState={backgroundState}
+        onNavigate={setPage}
+      />}
+      <div className="page">
+        {!ready ? <Loading /> : <>
+          <div className={page === "pipeline" ? "persistent-route" : "persistent-route hidden"}>
+            <Pipeline notify={notify} onActivityChange={setPipelineActivity} />
+          </div>
+          {page !== "pipeline" && content}
+        </>}
+      </div>
     </main>
     {toast && <div className="toast">{toast}</div>}
   </div>;
+}
+
+function GlobalActivityBar({
+  pipelineActivity,
+  backgroundState,
+  onNavigate,
+}: {
+  pipelineActivity: Json | null;
+  backgroundState: Json;
+  onNavigate: (page: Page) => void;
+}) {
+  const sync = backgroundState.sync;
+  const batch = sync?.batch || {};
+  const syncDone = Number(batch.completed || 0) + Number(batch.failed || 0) + Number(batch.partial || 0);
+  const syncTotal = Number(batch.task_count || sync?.target_count || 0);
+  const syncActivity = sync?.job_status === "running" ? {
+    kind: "sync",
+    title: "正在拉取企微消息",
+    phase: syncTotal ? `已处理 ${syncDone} / ${syncTotal} 个会话` : "正在扫描并建立归档任务",
+    progress: syncTotal ? Math.min(99, Math.round((syncDone / syncTotal) * 100)) : null,
+    etaSeconds: Number(sync.estimate?.remaining_seconds || 0),
+    startedAt: sync.started_at,
+    page: "sync" as Page,
+  } : null;
+  const runningTask = (backgroundState.tasks || []).find((task: Json) =>
+    task.status === "running"
+    && !(task.command === "sync-start" && syncActivity)
+  );
+  const taskActivity = runningTask ? {
+    kind: runningTask.command,
+    title: runningTask.command === "summarize-batch" ? "正在生成增量摘要"
+      : runningTask.command === "export" ? "正在导出归档"
+        : "正在启动企微同步",
+    phase: runningTask.phase,
+    progress: Number(runningTask.progress || 0),
+    etaSeconds: 0,
+    startedAt: runningTask.startedAt,
+    page: runningTask.command === "summarize-batch" ? "summaries" as Page : "sync" as Page,
+  } : null;
+  const activity = pipelineActivity || syncActivity || taskActivity;
+  if (!activity) return null;
+  const elapsedSeconds = activity.startedAt
+    ? Math.max(0, Math.floor((Date.now() - new Date(activity.startedAt).getTime()) / 1000))
+    : 0;
+  return <button className="global-activity" onClick={() => onNavigate(activity.page)}>
+    <span className="global-activity-orb"><i /></span>
+    <span className="global-activity-copy">
+      <strong>{activity.title}</strong>
+      <small>{activity.phase}</small>
+    </span>
+    <span className="global-activity-time">
+      <small>已运行 {formatElapsed(elapsedSeconds)}</small>
+      <strong>{activity.etaSeconds ? `剩余 ${formatDuration(activity.etaSeconds)}` : "正在运行"}</strong>
+    </span>
+    <span className={`global-activity-progress ${activity.progress == null ? "indeterminate" : ""}`}>
+      <i style={{ width: activity.progress == null ? "32%" : `${activity.progress}%` }} />
+    </span>
+    <b>{activity.progress == null ? "···" : `${activity.progress}%`}</b>
+  </button>;
+}
+
+function formatElapsed(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds < 60) return `${Math.max(0, seconds)} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
 }
 
 function BrandMark() { return <div className="brand-mark"><i /><i /><i /></div>; }
@@ -153,11 +277,12 @@ function MessagePackages() {
   </>;
 }
 
-type PipelineView = "triage" | "align" | "deliver" | "history";
+type PipelineView = "screen" | "triage" | "align" | "history";
 
 const pipelineStatusLabels: Record<string, string> = {
   pending_alignment: "待姓名对齐",
-  ready_delivery: "可交付 ST",
+  ready_delivery: "等待自动入库",
+  delivery_failed: "ST 入库失败",
   other_review: "其他重要信息",
   needs_triage: "模型未判定",
   delivered: "已交付",
@@ -208,28 +333,102 @@ function formatDuration(seconds: number) {
   return `约 ${hours} 小时${rest ? ` ${rest} 分钟` : ""}`;
 }
 
-function Pipeline({ notify }: { notify: (x: string) => void }) {
+function deliveryFailureHint(message: string, code = "") {
+  const known: Record<string, string> = {
+    auth_failed: "Student Track 集成凭据无效，请在设置中重新配置",
+    directory_conflict: "学生身份已变化，需要重新对齐后再入库",
+    invalid_batch: "这一项候选数据未通过校验，已单独隔离",
+    evidence_mismatch: "这一项的模型证据与原始消息不一致，已单独隔离",
+    model_not_found: "Student Track 配置的模型不存在或不可用",
+    model_output_invalid: "这一项的模型结果未通过校验，已单独隔离",
+    service_unavailable: "Student Track 或模型服务暂时不可用",
+    internal_error: "Student Track 返回了无法安全识别的错误",
+  };
+  if (known[code]) return known[code];
+  if (message === "CSRF token rejected") {
+    return "页面安全令牌已过期，请刷新页面后重试";
+  }
+  if (message === "Student Track candidate delivery failed") {
+    return "无法连接 StudentTrack 或 ST 拒绝了候选数据，请确认 ST 正在运行并检查集成配置";
+  }
+  if (message === "Failed to fetch") {
+    return "无法连接本机 WCC 服务，请确认服务仍在运行并刷新页面";
+  }
+  return message || "未知交付错误";
+}
+
+function Pipeline({
+  notify,
+  onActivityChange,
+}: {
+  notify: (x: string) => void;
+  onActivityChange: (activity: Json | null) => void;
+}) {
   const [items, setItems] = useState<Json[]>([]);
   const [directory, setDirectory] = useState<Json | null>(null);
-  const [view, setView] = useState<PipelineView>("align");
+  const [view, setView] = useState<PipelineView>("screen");
   const [historyStatus, setHistoryStatus] = useState("");
   const [alignments, setAlignments] = useState<Record<string, string>>({});
   const [remember, setRemember] = useState<Record<string, boolean>>({});
   const [running, setRunning] = useState(false);
   const [runProgress, setRunProgress] = useState<Json | null>(null);
+  const [scanningQueue, setScanningQueue] = useState(false);
+  const [screenProgress, setScreenProgress] = useState<Json | null>(null);
   const [pipelineStats, setPipelineStats] = useState<Json | null>(null);
   const [hasMore, setHasMore] = useState(false);
-  const [selectedDeliveries, setSelectedDeliveries] = useState<string[]>([]);
-  const [deliveryProgress, setDeliveryProgress] = useState<Json | null>(null);
   const [retrying, setRetrying] = useState("");
   const [selectedRetries, setSelectedRetries] = useState<string[]>([]);
   const [retryProgress, setRetryProgress] = useState<Json | null>(null);
   const [archiveMonths, setArchiveMonths] = useState(6);
+  const [continuousRun, setContinuousRun] = useState(
+    () => localStorage.getItem("wcc-continuous-triage") === "true",
+  );
   const [retiredData, setRetiredData] = useState<Json>({ items: [], archived: [] });
   const [archivingRetired, setArchivingRetired] = useState(false);
   const [rosterStatus, setRosterStatus] = useState<Json | null>(null);
+  const [modelRouting, setModelRouting] = useState<Json | null>(null);
   const [scanningRoster, setScanningRoster] = useState(false);
   const stopRequested = useRef(false);
+  const screenStopRequested = useRef(false);
+
+  useEffect(() => {
+    localStorage.setItem("wcc-continuous-triage", String(continuousRun));
+  }, [continuousRun]);
+  useEffect(() => {
+    if (scanningQueue) {
+      onActivityChange({
+        kind: "deterministic-screen",
+        title: "正在确定性初筛",
+        phase: screenProgress?.phase || "正在按花名册扫描归档",
+        progress: null,
+        etaSeconds: 0,
+        startedAt: screenProgress?.startedAt,
+        page: "pipeline",
+      });
+    } else if (running) {
+      onActivityChange({
+        kind: "llm-ingestion",
+        title: "正在运行 LLM 入库",
+        phase: runProgress?.phase || "正在消费初筛队列",
+        progress: Number(runProgress?.percent || 0),
+        etaSeconds: Number(runProgress?.etaSeconds || 0),
+        startedAt: runProgress?.startedAt,
+        page: "pipeline",
+      });
+    } else {
+      onActivityChange(null);
+    }
+  }, [
+    scanningQueue,
+    screenProgress?.phase,
+    screenProgress?.startedAt,
+    running,
+    runProgress?.phase,
+    runProgress?.percent,
+    runProgress?.etaSeconds,
+    runProgress?.startedAt,
+    onActivityChange,
+  ]);
 
   const refresh = () => Promise.all([
     api("/api/v1/triage"),
@@ -237,14 +436,23 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
     api("/api/v1/triage/progress"),
     api(`/api/v1/triage/retired-eligibility?thresholdMonths=${archiveMonths}`),
     api("/api/v1/directory/refresh-status"),
-  ]).then(([segments, roster, progress, retired, rosterRefresh]) => {
+    api("/api/v1/settings"),
+  ]).then(([segments, roster, progress, retired, rosterRefresh, settings]) => {
     setItems(segments);
     setDirectory(roster);
     setPipelineStats(progress);
     setArchiveMonths(progress.archiveThresholdMonths || 6);
     setRetiredData(retired);
     setRosterStatus(rosterRefresh);
-    setHasMore(progress.remaining > 0);
+    const profiles = settings.modelProfiles || [];
+    const primary = profiles.find((profile: Json) =>
+      profile.id === settings.modelAssignments?.triageProfileId
+    );
+    const cloudFallback = profiles.find((profile: Json) =>
+      profile.id !== primary?.id && profile.enabled !== false && profile.location === "cloud"
+    );
+    setModelRouting({ primary, cloudFallback });
+    setHasMore((progress.pendingTriage || 0) > 0 || (progress.gatePending || 0) > 0);
     return segments;
   }).catch((error) => {
     notify(error.message);
@@ -262,79 +470,270 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
     result[item.status] = (result[item.status] || 0) + 1;
     return result;
   }, {}), [items]);
-  const attentionCount = (counts.pending_alignment || 0) + (counts.needs_triage || 0);
+  const attentionCount = (counts.pending_alignment || 0) + (counts.needs_triage || 0) + (counts.delivery_failed || 0);
   const deliverableCount = counts.ready_delivery || 0;
-  const suggestedView: PipelineView = attentionCount ? "align" : deliverableCount ? "deliver" : "triage";
+  const ingestionCount = (counts.pending_triage || 0) + deliverableCount;
+  const suggestedView: PipelineView = attentionCount ? "align" : ingestionCount ? "triage" : "screen";
 
   useEffect(() => {
     if (!items.length) return;
     setView((current) => current === "align" && !attentionCount ? suggestedView : current);
   }, [items.length, attentionCount, suggestedView]);
 
+  const runDeterministicScreen = async () => {
+    const scanStartedAt = new Date().toISOString();
+    let page = 0;
+    let queued = 0;
+    let staleArchived = 0;
+    let previousWatermark = -1;
+    let scanComplete = false;
+
+    setScanningQueue(true);
+    setView("screen");
+    screenStopRequested.current = false;
+    setScreenProgress({
+      phase: "正在按当前花名册扫描归档",
+      page: 0,
+      queued: 0,
+      staleArchived: 0,
+      complete: false,
+      startedAt: scanStartedAt,
+    });
+
+    try {
+      while (!screenStopRequested.current) {
+        const result = await api("/api/v1/roster-gate/run", {
+          method: "POST",
+          body: "{}",
+        });
+        page += 1;
+        queued += Number(result.gated || 0);
+        staleArchived += Number(result.staleArchived || 0);
+        const nextWatermark = Number(result.nextWatermark ?? previousWatermark);
+        const hasNextPage = Boolean(result.hasMore);
+        scanComplete = !hasNextPage;
+        setScreenProgress({
+          phase: scanComplete ? "确定性初筛已追平" : "已保存一页，继续扫描",
+          page,
+          queued,
+          staleArchived,
+          scopedConversations: Number(result.scopedConversations || 0),
+          complete: scanComplete,
+          startedAt: scanStartedAt,
+        });
+        if (scanComplete) break;
+        if (nextWatermark <= previousWatermark) {
+          throw new Error("扫描水位没有前进，已安全停止以避免重复循环");
+        }
+        previousWatermark = nextWatermark;
+      }
+      await refresh();
+      if (screenStopRequested.current) {
+        notify(`已在安全检查点停止扫描；本次建立 ${queued} 个待处理消息段`);
+      } else {
+        notify(`确定性初筛完成；本次建立 ${queued} 个待处理消息段${staleArchived ? `，归档 ${staleArchived} 个已失效消息段` : ""}`);
+      }
+    } catch (error: any) {
+      setScreenProgress((old: Json) => ({
+        ...old,
+        phase: `已停止：${error.message}`,
+        failed: true,
+      }));
+      notify(error.message);
+    } finally {
+      setScanningQueue(false);
+    }
+  };
+
   const runTriage = async () => {
-    const latestStats = pipelineStats || await api("/api/v1/triage/progress");
-    if (!latestStats.remaining) return notify("当前归档已经全部完成初筛");
-    const target = Math.min(100, latestStats.remaining);
+    const runStartedAt = new Date().toISOString();
+    const runContinuously = continuousRun;
     const chunkSize = 5;
+    const batchLimit = runContinuously ? Number.POSITIVE_INFINITY : 100;
     const startedAt = Date.now();
-    stopRequested.current = false;
+    let completed = 0;
+    let pendingTriage = 0;
+    let enteredReview = 0;
+    let noValue = 0;
+    let deliveryFailed = 0;
+    let needsAttention = 0;
+    let archived = 0;
+    let stoppedWithoutProgress = false;
+    let deliveryFailureMessage = "";
+    const attemptedDeliveries = new Set<string>();
+
     setRunning(true);
     setView("triage");
+    stopRequested.current = false;
     setRunProgress({
       completed: 0,
-      target,
-      phase: "准备模型与学生目录",
-      percent: latestStats.total ? Math.round((latestStats.processed / latestStats.total) * 100) : 0,
-      overallProcessed: latestStats.processed,
-      overallTotal: latestStats.total,
-      remaining: latestStats.remaining,
-      etaSeconds: latestStats.remaining * latestStats.baselineSecondsPerItem,
+      target: 0,
+      continuous: runContinuously,
+      phase: "正在检查待入库队列",
+      percent: 0,
+      startedAt: runStartedAt,
     });
-    let completed = 0;
-    let more = true;
+
     try {
-      while (completed < target && more && !stopRequested.current) {
-        setRunProgress({
+      let latestStats: Json = await api("/api/v1/triage/progress");
+      pendingTriage = Number(latestStats.pendingTriage || 0);
+      let latestItems: Json[] = await api("/api/v1/triage");
+      let ready = latestItems.filter((item: Json) =>
+        item.status === "ready_delivery"
+      );
+      const initialTotal = pendingTriage + ready.length;
+
+      while (completed < batchLimit && !stopRequested.current) {
+        const deliverable = ready.find((item: Json) => !attemptedDeliveries.has(item.id));
+        if (deliverable) {
+          attemptedDeliveries.add(deliverable.id);
+          setRunProgress((old: Json) => ({
+            ...old,
+            phase: `正在将 ${deliverable.students?.[0]?.name || "一项证据"} 送入 ST 待复核池`,
+          }));
+          try {
+            const delivered = await api(`/api/v1/triage/${encodeURIComponent(deliverable.id)}/deliver`, {
+              method: "POST",
+              body: "{}",
+            });
+            if (delivered.status === "no_value") noValue += 1;
+            else enteredReview += Number(delivered.drafts?.length || delivered.draftCount || 1);
+          } catch (error: any) {
+            deliveryFailed += 1;
+            const hint = deliveryFailureHint(error.message, error.code);
+            if (error instanceof ApiFailure && error.scope === "item") {
+              completed += 1;
+              ready = ready.filter((item: Json) => item.id !== deliverable.id);
+              needsAttention += 1;
+              setRunProgress((old: Json) => ({
+                ...old,
+                completed,
+                deliveryFailed,
+                needsAttention,
+                phase: `${hint}；继续处理后续项目`,
+              }));
+              continue;
+            }
+            deliveryFailureMessage = hint;
+            const elapsedSeconds = (Date.now() - startedAt) / 1000;
+            const secondsPerItem = completed ? elapsedSeconds / completed : 0;
+            const remaining = pendingTriage + ready.length;
+            setRunProgress({
+              completed,
+              target: initialTotal,
+              continuous: runContinuously,
+              phase: `已安全停止：${deliveryFailureMessage}`,
+              percent: initialTotal ? Math.min(100, Math.round((completed / initialTotal) * 100)) : 0,
+              remaining,
+              readyRemaining: ready.length,
+              enteredReview,
+              noValue,
+              deliveryFailed,
+              needsAttention,
+              archived,
+              etaSeconds: 0,
+              secondsPerItem,
+              startedAt: runStartedAt,
+              failed: true,
+            });
+            break;
+          }
+          completed += 1;
+          ready = ready.filter((item: Json) => item.id !== deliverable.id);
+          const elapsedSeconds = (Date.now() - startedAt) / 1000;
+          const secondsPerItem = completed ? elapsedSeconds / completed : 0;
+          const remaining = pendingTriage + ready.length;
+          setRunProgress({
+            completed,
+            target: initialTotal,
+            continuous: runContinuously,
+            phase: remaining ? "已保存入库结果，继续处理" : "当前入库队列已清空",
+            percent: initialTotal ? Math.min(100, Math.round((completed / initialTotal) * 100)) : 100,
+            remaining,
+            readyRemaining: ready.length,
+            enteredReview,
+            noValue,
+            deliveryFailed,
+            needsAttention,
+            archived,
+            etaSeconds: remaining * secondsPerItem,
+            secondsPerItem,
+            startedAt: runStartedAt,
+          });
+          continue;
+        }
+
+        if (!pendingTriage) break;
+        const remainingBatchCapacity = batchLimit - completed;
+        const requestLimit = Math.min(chunkSize, pendingTriage, remainingBatchCapacity);
+        setRunProgress((old: Json) => ({
+          ...old,
           completed,
-          target,
-          phase: completed ? "继续读取增量消息并进行语义初筛" : "读取增量消息并进行语义初筛",
-          percent: latestStats.total ? Math.round(((latestStats.processed + completed) / latestStats.total) * 100) : 0,
-        });
+          target: initialTotal,
+          continuous: runContinuously,
+          phase: completed ? "LLM 正在继续判断反馈价值" : "LLM 正在读取已建立的初筛队列",
+          percent: initialTotal ? Math.round((completed / initialTotal) * 100) : 0,
+          remaining: pendingTriage + ready.length,
+        }));
         const result = await api("/api/v1/triage/run", {
           method: "POST",
-          body: JSON.stringify({ limit: Math.min(chunkSize, target - completed) }),
+          body: JSON.stringify({ limit: requestLimit }),
         });
-        completed += result.processed || 0;
-        more = Boolean(result.hasMore);
-        setHasMore(more);
+        const processed = Number(result.processed || 0);
+        pendingTriage = Number(result.remainingPending ?? Math.max(0, pendingTriage - processed));
+        for (const segment of result.segments || []) {
+          if (segment.status === "ready_delivery") {
+            ready.push(segment);
+          } else {
+            completed += 1;
+            if (segment.status === "needs_triage" || segment.status === "pending_alignment") {
+              needsAttention += 1;
+            } else {
+              archived += 1;
+            }
+          }
+        }
         const secondsPerItem = completed
           ? (Date.now() - startedAt) / 1000 / completed
-          : latestStats.baselineSecondsPerItem;
-        const overallProcessed = latestStats.processed + completed;
-        const remaining = Math.max(0, latestStats.remaining - completed);
-        setPipelineStats({ ...latestStats, processed: overallProcessed, remaining });
+          : Number(latestStats.baselineSecondsPerItem || 3);
+        const remaining = pendingTriage + ready.length;
         setRunProgress({
           completed,
-          target,
-          phase: more ? "本批结果已保存" : "已追平当前归档",
-          percent: latestStats.total ? Math.round((overallProcessed / latestStats.total) * 100) : 100,
-          overallProcessed,
-          overallTotal: latestStats.total,
+          target: initialTotal,
+          continuous: runContinuously,
+          phase: remaining ? "LLM 判断结果已保存，继续入库" : "当前入库队列已清空",
+          percent: initialTotal ? Math.min(100, Math.round((completed / initialTotal) * 100)) : 100,
           remaining,
+          readyRemaining: ready.length,
+          enteredReview,
+          noValue,
+          deliveryFailed,
+          needsAttention,
+          archived,
           etaSeconds: remaining * secondsPerItem,
           secondsPerItem,
+          startedAt: runStartedAt,
         });
-        if (!result.processed) break;
+        setHasMore(pendingTriage > 0 || ready.length > 0);
+        if (!processed) {
+          stoppedWithoutProgress = true;
+          break;
+        }
       }
       const latest = await refresh();
       const unresolved = latest.filter((item: Json) =>
-        item.status === "pending_alignment" || item.status === "needs_triage"
+        item.status === "pending_alignment" || item.status === "needs_triage" || item.status === "delivery_failed"
       ).length;
-      notify(stopRequested.current
-        ? `已在安全检查点停止，本次完成 ${completed} 个消息段`
-        : `初筛完成 ${completed} 个消息段${more ? "，仍有后续增量" : "，已追平归档"}`);
-      if (unresolved) setView("align");
-      else if (latest.some((item: Json) => item.status === "ready_delivery")) setView("deliver");
+      if (deliveryFailureMessage) {
+        notify(`ST 交付失败，已立即停止；剩余队列完整保留。${deliveryFailureMessage}`);
+      } else if (stopRequested.current) {
+        notify(`已在安全检查点停止；本次处理 ${completed} 项，${enteredReview} 项进入 ST 待复核`);
+      } else if (stoppedWithoutProgress) {
+        notify(`LLM 入库在无法继续推进的位置停止；本次处理 ${completed} 项`);
+      } else {
+        notify(`LLM 入库完成 ${completed} 项：${enteredReview} 项进入 ST 待复核，${noValue} 项判定为无需长期保留${deliveryFailed ? `，${deliveryFailed} 项交付失败` : ""}`);
+      }
+      if (unresolved && !deliveryFailureMessage) setView("align");
     } catch (error: any) {
       setRunProgress((old: Json) => ({ ...old, phase: `已停止：${error.message}`, failed: true }));
       notify(error.message);
@@ -347,7 +746,7 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
     const studentId = alignments[item.id];
     if (!studentId || !directory?.version) return notify("请先选择学生");
     try {
-      await api(`/api/v1/triage/${encodeURIComponent(item.id)}/align`, {
+      const aligned = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/align`, {
         method: "POST",
         body: JSON.stringify({
           studentIds: [studentId],
@@ -356,7 +755,17 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
           identityKind: "conversation",
         }),
       });
-      notify(remember[item.id] ? "已确认姓名并记住这个私聊会话" : "当前消息段已完成姓名对齐");
+      if (aligned.status === "ready_delivery") {
+        const delivered = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+          method: "POST",
+          body: "{}",
+        });
+        notify(delivered.status === "no_value"
+          ? "姓名已确认；ST 判断没有需要长期保留的反馈事实"
+          : `姓名已确认并进入 ST 教师待复核池：${delivered.drafts?.length || 0} 项`);
+      } else {
+        notify(remember[item.id] ? "已确认姓名并记住这个私聊会话" : "当前消息段已完成姓名对齐");
+      }
       refresh();
     } catch (error: any) {
       notify(error.message);
@@ -366,14 +775,25 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
   const retryTriage = async (item: Json) => {
     setRetrying(item.id);
     try {
-      const result = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/retry`, {
+      let result = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/retry`, {
         method: "POST",
         body: "{}",
       });
+      if (result.status === "ready_delivery") {
+        const delivered = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+          method: "POST",
+          body: "{}",
+        });
+        result = { ...result, delivered };
+      }
       await refresh();
       notify(result.status === "needs_triage"
         ? "模型仍无法稳定判定，项目继续安全保留"
-        : `重新初筛完成：${pipelineStatusLabels[result.status] || result.status}`);
+        : result.delivered?.status === "no_value"
+          ? "重新判断完成；ST 未发现值得长期保留的反馈事实"
+          : result.delivered
+            ? `重新判断完成，已进入 ST 待复核：${result.delivered.drafts?.length || 0} 项`
+            : `重新判断完成：${pipelineStatusLabels[result.status] || result.status}`);
     } catch (error: any) {
       notify(error.message);
     } finally {
@@ -381,8 +801,27 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
     }
   };
 
+  const retryDelivery = async (item: Json) => {
+    setRetrying(item.id);
+    try {
+      const delivered = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+        method: "POST",
+        body: "{}",
+      });
+      await refresh();
+      notify(delivered.status === "no_value"
+        ? "重新入库完成；ST 判断没有需要长期保留的反馈事实"
+        : `重新入库完成，已进入 ST 待复核：${delivered.drafts?.length || 0} 项`);
+    } catch (error: any) {
+      await refresh();
+      notify(deliveryFailureHint(error.message, error.code));
+    } finally {
+      setRetrying("");
+    }
+  };
+
   const retrySelected = async () => {
-    if (!selectedRetries.length) return notify("请先勾选要重新初筛的项目");
+    if (!selectedRetries.length) return notify("请先勾选要重新运行 LLM 入库的项目");
     const selected = items.filter((item) => selectedRetries.includes(item.id)).slice(0, 50);
     setRetryProgress({ completed: 0, total: selected.length, resolved: 0, failed: 0 });
     let resolved = 0;
@@ -393,7 +832,15 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
           method: "POST",
           body: "{}",
         });
-        if (result.status !== "needs_triage") resolved += 1;
+        if (result.status === "ready_delivery") {
+          await api(`/api/v1/triage/${encodeURIComponent(selected[index].id)}/deliver`, {
+            method: "POST",
+            body: "{}",
+          });
+          resolved += 1;
+        } else if (result.status !== "needs_triage") {
+          resolved += 1;
+        }
       } catch {
         failed += 1;
       }
@@ -401,7 +848,7 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
     }
     setSelectedRetries([]);
     await refresh();
-    notify(`批量重试完成：${resolved} 项已重新分类${failed ? `，${failed} 项调用失败` : ""}`);
+    notify(`批量重试完成：${resolved} 项已完成判断或进入 ST 待复核${failed ? `，${failed} 项调用失败` : ""}`);
   };
 
   const archiveEligibleRetired = async () => {
@@ -468,95 +915,62 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
     }
   };
 
-  const deliverOne = async (item: Json, quiet = false) => {
-    const result = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
-      method: "POST",
-      body: "{}",
-    });
-    if (!quiet) {
-      notify(result.status === "no_value"
-        ? "ST 未提取到需要长期保留的事实"
-        : `已进入 ST 教师复核：${result.drafts?.length || 0} 项`);
-      refresh();
-    }
-    return result;
-  };
-
-  const deliverSelected = async () => {
-    if (!selectedDeliveries.length) return notify("请先勾选要交付的消息段");
-    const selected = items.filter((item) => selectedDeliveries.includes(item.id));
-    setDeliveryProgress({ completed: 0, total: selected.length, failed: 0 });
-    let failed = 0;
-    for (let index = 0; index < selected.length; index += 1) {
-      try {
-        await deliverOne(selected[index], true);
-      } catch {
-        failed += 1;
-      }
-      setDeliveryProgress({ completed: index + 1, total: selected.length, failed });
-    }
-    setSelectedDeliveries([]);
-    await refresh();
-    notify(`交付完成 ${selected.length - failed} 项${failed ? `，失败 ${failed} 项` : ""}`);
-  };
-
   const visibleItems = useMemo(() => {
     if (view === "align") {
       return items.filter((item) =>
-        item.status === "pending_alignment" || item.status === "needs_triage"
+        item.status === "pending_alignment" || item.status === "needs_triage" || item.status === "delivery_failed"
       );
     }
-    if (view === "deliver") return items.filter((item) => item.status === "ready_delivery");
     if (view === "history") {
       return historyStatus ? items.filter((item) => item.status === historyStatus) : items;
     }
     return [];
   }, [items, view, historyStatus]);
 
-  const viewTitle = view === "align" ? "需要你确认"
-    : view === "deliver" ? "等待交给 StudentTrack"
-      : view === "history" ? "全部处理记录" : "运行语义初筛";
+  const viewTitle = view === "screen" ? "确定性初筛"
+    : view === "align" ? "需要你确认"
+      : view === "history" ? "全部处理记录" : "LLM 入库";
   const viewHelp = view === "align"
-    ? "这里只显示无法自动完成的项目。姓名明确时确认学生；模型失败项保留在此，不会自动发给 ST。"
-    : view === "deliver"
-      ? "这些消息段已经完成唯一姓名对齐。可逐项交付，也可勾选后批量交给 ST 生成教师复核草稿。"
+    ? "这里只显示无法自动完成的项目。姓名、模型或单条交付失败都在这里单独处理，不会堵住自动队列。"
       : view === "history"
         ? "历史记录用于追溯，不要求逐项操作。"
-        : "初筛只做四类分流，不生成 StudentTrack 业务记录。你可以运行一批，也可以停在当前检查点。";
+        : view === "screen"
+          ? "不调用 LLM，只用当前花名册、已确认映射和消息水位建立完整待处理队列。缺漏只提示，不阻塞后续。"
+          : "本地 LLM 判断反馈价值后，自动交给 StudentTrack 做证据化提取；这里只进入待复核池，不生成正式学生记录。";
 
   return <>
     <PageTitle
       eyebrow="工作台"
-      title="今天从哪里开始？"
-      description="三个步骤彼此独立。先选你现在想做的事情，页面下方只显示对应操作。"
-      action={<Pill tone={attentionCount ? "amber" : deliverableCount ? "green" : "blue"}>
+      title="三层消息入库流水线"
+      description="先一次性建立完整队列，再让 LLM 连续入库，最后只处理少量例外；每层都可单独停止和恢复。"
+      action={<Pill tone={attentionCount ? "amber" : ingestionCount ? "green" : "blue"}>
         {attentionCount ? `建议先处理 ${attentionCount} 个待确认项`
-          : deliverableCount ? `下一步：交付 ${deliverableCount} 项`
-            : "下一步：检查新增消息"}
+          : ingestionCount ? `下一步：LLM 入库 ${ingestionCount} 项`
+            : "下一步：确定性扫描"}
       </Pill>}
     />
 
     <section className="pipeline-actions">
-      <button className={`pipeline-action ${view === "triage" ? "active" : ""}`} onClick={() => setView("triage")}>
+      <button className={`pipeline-action ${view === "screen" ? "active" : ""}`} onClick={() => setView("screen")}>
         <span className="pipeline-action-number">01</span>
         <div className="pipeline-action-icon">⌁</div>
-        <div><strong>筛选新增消息</strong><p>先过 ST 花名册白名单，再调用轻量模型。</p></div>
-        <span className="pipeline-action-count">{pipelineStats ? `${pipelineStats.processed} / ${pipelineStats.total} 已处理` : `${items.length} 已处理`}</span>
+        <div><strong>确定性初筛</strong><p>按花名册一次性扫描归档，不调用任何模型。</p></div>
+        <span className="pipeline-action-count">{screenProgress?.complete ? "完整队列已建立" : pipelineStats ? `${pipelineStats.gatePending || 0} 个可能新增` : "等待检查"}</span>
+        <b>{view === "screen" ? "正在查看" : "打开"} →</b>
+      </button>
+      <button className={`pipeline-action ${view === "triage" ? "active" : ""}`} onClick={() => setView("triage")}>
+        <span className="pipeline-action-number">02</span>
+        <div className="pipeline-action-icon green">⇥</div>
+        <div><strong>LLM 入库</strong><p>判断反馈价值，并自动进入 ST 教师待复核池。</p></div>
+        <span className="pipeline-action-count">{ingestionCount} 待入库</span>
         <b>{view === "triage" ? "正在查看" : "打开"} →</b>
       </button>
       <button className={`pipeline-action ${view === "align" ? "active" : ""}`} onClick={() => setView("align")}>
-        <span className="pipeline-action-number">02</span>
+        <span className="pipeline-action-number">03</span>
         <div className="pipeline-action-icon amber">◎</div>
-        <div><strong>处理未自动完成的项目</strong><p>确认重名、无匹配或模型未判定的内容。</p></div>
+        <div><strong>人工处理例外</strong><p>只处理重名、无法匹配或模型未能判定的内容。</p></div>
         <span className={`pipeline-action-count ${attentionCount ? "attention" : ""}`}>{attentionCount} 待处理</span>
         <b>{view === "align" ? "正在查看" : "打开"} →</b>
-      </button>
-      <button className={`pipeline-action ${view === "deliver" ? "active" : ""}`} onClick={() => setView("deliver")}>
-        <span className="pipeline-action-number">03</span>
-        <div className="pipeline-action-icon green">⇥</div>
-        <div><strong>交给 StudentTrack 复核</strong><p>仅交付已对齐内容，由 ST 提取业务事实。</p></div>
-        <span className="pipeline-action-count">{deliverableCount} 可交付</span>
-        <b>{view === "deliver" ? "正在查看" : "打开"} →</b>
       </button>
     </section>
 
@@ -568,18 +982,18 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
         </button>
       </div>
 
-      {view === "triage" && <div className="roster-gate">
+      {view === "screen" && <div className="roster-gate">
         <div>
           <span className="eyebrow">Student Track 白名单</span>
-          <h3>只筛选当前花名册学生</h3>
-          <p>唯一姓名或已确认映射命中花名册后才调用轻量模型；未命中的消息段直接归档，不消耗模型调用。重名仍进入人工确认。</p>
+          <h3>先确认本次扫描使用哪份花名册</h3>
+          <p>这里只更新 StudentTrack 花名册快照，不扫描聊天消息。名单准确后，再在下方建立完整初筛队列。</p>
         </div>
         <div className="roster-gate-stats">
           <span><small>当前花名册</small><strong>{rosterStatus?.studentCount || directory?.students?.length || 0}</strong></span>
           <span><small>待确认建议</small><strong>{rosterStatus?.pendingSuggestionCount || 0}</strong></span>
           <span><small>最近扫描</small><strong>{rosterStatus?.lastSuccessfulAt ? new Date(rosterStatus.lastSuccessfulAt).toLocaleString() : "尚未扫描"}</strong></span>
         </div>
-        <button className="secondary" disabled={scanningRoster} onClick={scanRoster}>{scanningRoster ? "正在读取 ST 花名册…" : "立即扫描花名册"}</button>
+        <button className="secondary" disabled={scanningRoster || scanningQueue || running} onClick={scanRoster}>{scanningRoster ? "正在读取 ST 花名册…" : "更新花名册"}</button>
         {rosterStatus?.lastError && <div className="inline-note warning-note">上次自动扫描失败：{rosterStatus.lastError}</div>}
         {(rosterStatus?.suggestions || []).filter((item: Json) => item.status === "pending").slice(0, 10).map((suggestion: Json) =>
           <div className="roster-suggestion" key={suggestion.id}>
@@ -589,26 +1003,69 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
         )}
       </div>}
 
+      {view === "screen" && <div className="triage-runner deterministic-screen-runner">
+        <div className="runner-copy">
+          <span className="runner-kicker">零模型调用 · 完整建队列</span>
+          <h3>{scanningQueue ? "正在确定性扫描" : screenProgress?.phase || "准备建立完整初筛队列"}</h3>
+          <p>系统沿消息水位逐页扫描，只保留当前花名册姓名或已确认会话映射命中的内容。扫描与 LLM 完全分离，队列会先完整建立，之后再决定何时启动入库。</p>
+          <div className="button-row">
+            <button className="primary" disabled={scanningQueue || running || scanningRoster} onClick={runDeterministicScreen}>
+              {screenProgress?.complete ? "再次扫描新增消息" : "开始确定性初筛"}
+            </button>
+            {scanningQueue && <button className="warning" onClick={() => { screenStopRequested.current = true; }}>完成当前页后停止</button>}
+          </div>
+        </div>
+        <div className={`runner-progress ${scanningQueue ? "scanning" : ""} ${screenProgress?.failed ? "failed" : ""}`}>
+          <div className="triage-stat-grid">
+            <span><small>扫描页数</small><strong>{screenProgress?.page || 0}</strong></span>
+            <span><small>本次入队</small><strong>{screenProgress?.queued || 0}</strong></span>
+            <span><small>当前待入库</small><strong>{pipelineStats?.pendingTriage ?? "—"}</strong></span>
+            <span><small>扫描范围</small><strong className="eta">{screenProgress?.scopedConversations ? `${screenProgress.scopedConversations} 个会话` : "当前花名册"}</strong></span>
+          </div>
+          <div className="runner-progress-top"><strong>{screenProgress?.phase || "等待启动"}</strong><span>{scanningQueue ? "扫描中" : screenProgress?.complete ? "100%" : "0%"}</span></div>
+          <div className="progress large"><i style={{ width: scanningQueue ? "34%" : screenProgress?.complete ? "100%" : "0%" }} /></div>
+          <div className="runner-progress-meta"><span>每页完成后保存水位，可安全停止</span><span>{screenProgress?.staleArchived ? `同步归档 ${screenProgress.staleArchived} 个失效段` : "不会调用 LLM 或写入 ST"}</span></div>
+        </div>
+      </div>}
+
       {view === "triage" && <div className="triage-runner">
         <div className="runner-copy">
-          <span className="runner-kicker">每批最多处理 100 个消息段</span>
-          <h3>{running ? "正在处理增量消息" : runProgress ? runProgress.phase : "准备运行一批语义初筛"}</h3>
-          <p>程序先执行花名册白名单：没有唯一在册姓名、已确认映射或重名候选的消息段直接归档，不调用模型；命中后才进入 LLM。系统每 5 项保存一次检查点。</p>
+          <span className="runner-kicker">{continuousRun ? "持续入库已开启" : "单批最多处理 100 个消息段"}</span>
+          <h3>{running ? "正在运行 LLM 入库" : runProgress ? runProgress.phase : "准备消费已建立的初筛队列"}</h3>
+          <p>本地 LLM 先判断内容是否对课后反馈有用；有用内容随后自动交给 ST 做证据化提取，并停在教师待复核池。这里不会扫描新消息，也不会生成正式学生记录。</p>
+          {modelRouting?.cloudFallback && <div className="amber-banner slim">
+            <span>!</span>
+            <div>
+              <strong>本机模型失败时可能使用云端备用模型</strong>
+              <p>{modelRouting.primary?.name || "主模型"} 无法完成结构化判断时，本次消息段最多交给 {modelRouting.cloudFallback.name || "云端备用模型"} 一次；调用去向会写入安全日志。</p>
+            </div>
+          </div>}
+          <label className={`continuous-run-option ${continuousRun ? "enabled" : ""}`}>
+            <input
+              type="checkbox"
+              checked={continuousRun}
+              disabled={running}
+              onChange={(event) => setContinuousRun(event.target.checked)}
+            />
+            <span><strong>持续入库</strong><small>开启后连续消费完整队列，直到清空或你主动停止。</small></span>
+          </label>
           <div className="button-row">
-            <button className="primary" disabled={running} onClick={runTriage}>{hasMore ? "继续下一批" : "开始处理新增消息"}</button>
+            <button className="primary" disabled={running || scanningQueue || !ingestionCount} onClick={runTriage}>
+              {continuousRun ? "开始持续入库" : hasMore || ingestionCount ? "继续下一批" : "当前没有待入库内容"}
+            </button>
             {running && <button className="warning" onClick={() => { stopRequested.current = true; }}>完成当前小批后停止</button>}
           </div>
         </div>
         <div className={`runner-progress ${runProgress?.failed ? "failed" : ""}`}>
           <div className="triage-stat-grid">
-            <span><small>总量</small><strong>{runProgress?.overallTotal ?? pipelineStats?.total ?? "—"}</strong></span>
-            <span><small>已处理</small><strong>{runProgress?.overallProcessed ?? pipelineStats?.processed ?? "—"}</strong></span>
-            <span><small>剩余</small><strong>{runProgress?.remaining ?? pipelineStats?.remaining ?? "—"}</strong></span>
-            <span><small>预计时间</small><strong className="eta">{formatDuration(runProgress?.etaSeconds ?? ((pipelineStats?.remaining || 0) * (pipelineStats?.baselineSecondsPerItem || 3)))}</strong></span>
+            <span><small>进入 ST 待复核</small><strong>{runProgress?.enteredReview ?? 0}</strong></span>
+            <span><small>无需长期保留</small><strong>{runProgress?.noValue ?? 0}</strong></span>
+            <span><small>剩余待入库</small><strong>{runProgress?.remaining ?? ingestionCount}</strong></span>
+            <span><small>预计时间</small><strong className="eta">{formatDuration(runProgress?.etaSeconds ?? ((pipelineStats?.pendingTriage || 0) * (pipelineStats?.baselineSecondsPerItem || 3)))}</strong></span>
           </div>
-          <div className="runner-progress-top"><strong>{runProgress?.phase || "等待启动"}</strong><span>{runProgress?.percent ?? (pipelineStats?.total ? Math.round((pipelineStats.processed / pipelineStats.total) * 100) : 0)}%</span></div>
-          <div className="progress large"><i style={{ width: `${runProgress?.percent ?? (pipelineStats?.total ? Math.round((pipelineStats.processed / pipelineStats.total) * 100) : 0)}%` }} /></div>
-          <div className="runner-progress-meta"><span>本批完成 <b>{runProgress?.completed || 0}</b> / {runProgress?.target || Math.min(100, pipelineStats?.remaining || 100)}</span><span>{runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
+          <div className="runner-progress-top"><strong>{runProgress?.phase || "等待启动"}</strong><span>{runProgress?.percent ?? 0}%</span></div>
+          <div className="progress large"><i style={{ width: `${runProgress?.percent ?? 0}%` }} /></div>
+          <div className="runner-progress-meta"><span>{runProgress?.continuous ? "本次持续入库" : "本批完成"} <b>{runProgress?.completed || 0}</b> / {runProgress?.target || ingestionCount || 0}</span><span>{runProgress?.deliveryFailed ? `交付失败 ${runProgress.deliveryFailed} 项` : runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
         </div>
       </div>}
 
@@ -616,7 +1073,7 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
         <label><input type="checkbox" checked={selectedRetries.length > 0 && selectedRetries.length === Math.min(50, visibleItems.filter((item) => item.status === "needs_triage").length)} onChange={() => setSelectedRetries(selectedRetries.length ? [] : visibleItems.filter((item) => item.status === "needs_triage").slice(0, 50).map((item) => item.id))} />已选 {selectedRetries.length} / 50 个待重试项</label>
         <div className="queue-toolbar-actions">
           {retryProgress && <span>重试 {retryProgress.completed}/{retryProgress.total} · 已重新分类 {retryProgress.resolved}{retryProgress.failed ? ` · 调用失败 ${retryProgress.failed}` : ""}</span>}
-          <button className="warning" disabled={!selectedRetries.length || Boolean(retryProgress && retryProgress.completed < retryProgress.total)} onClick={retrySelected}>批量重新初筛</button>
+          <button className="warning" disabled={!selectedRetries.length || Boolean(retryProgress && retryProgress.completed < retryProgress.total)} onClick={retrySelected}>批量重新运行入库</button>
         </div>
       </div>}
 
@@ -635,30 +1092,20 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
         {(retiredData.items || []).some((item: Json) => item.eligible) && <div className="retired-preview">将归档：{(retiredData.items || []).filter((item: Json) => item.eligible).slice(0, 16).map((item: Json) => `${item.studentName}（最后 ${new Date(item.lastMessageAt).toLocaleDateString()}）`).join("、")}{(retiredData.items || []).filter((item: Json) => item.eligible).length > 16 ? "…" : ""}</div>}
       </div>}
 
-      {view === "deliver" && visibleItems.length > 0 && <div className="queue-toolbar">
-        <label><input type="checkbox" checked={selectedDeliveries.length === visibleItems.length} onChange={() => setSelectedDeliveries(selectedDeliveries.length ? [] : visibleItems.slice(0, 50).map((item) => item.id))} />已选 {selectedDeliveries.length} / 50</label>
-        <div className="queue-toolbar-actions">
-          {deliveryProgress && <span>交付 {deliveryProgress.completed}/{deliveryProgress.total}{deliveryProgress.failed ? ` · ${deliveryProgress.failed} 失败` : ""}</span>}
-          <button className="primary" disabled={!selectedDeliveries.length || Boolean(deliveryProgress && deliveryProgress.completed < deliveryProgress.total)} onClick={deliverSelected}>批量交给 ST</button>
-        </div>
-      </div>}
-
       {view === "history" && <div className="queue-toolbar">
         <label>状态<select value={historyStatus} onChange={(event) => setHistoryStatus(event.target.value)}><option value="">全部记录</option>{Object.entries(pipelineStatusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <span>{visibleItems.length} 个消息段</span>
       </div>}
 
-      {view !== "triage" && <div className="pipeline-queue">
+      {(view === "align" || view === "history") && <div className="pipeline-queue">
         {visibleItems.map((item) => {
-          const selected = selectedDeliveries.includes(item.id);
           const retrySelected = selectedRetries.includes(item.id);
           const reasons = readableReasons(item);
-          return <article className={`pipeline-item ${selected || retrySelected ? "selected" : ""}`} key={item.id}>
-            {view === "deliver" && <input type="checkbox" checked={selected} onChange={() => setSelectedDeliveries((old) => old.includes(item.id) ? old.filter((id) => id !== item.id) : old.length < 50 ? [...old, item.id] : old)} />}
+          return <article className={`pipeline-item ${retrySelected ? "selected" : ""}`} key={item.id}>
             {view === "align" && item.status === "needs_triage" && <input type="checkbox" checked={retrySelected} onChange={() => setSelectedRetries((old) => old.includes(item.id) ? old.filter((id) => id !== item.id) : old.length < 50 ? [...old, item.id] : old)} />}
             <div className="pipeline-item-main">
               <div className="review-meta">
-                <Pill tone={item.status === "ready_delivery" ? "green" : item.status === "pending_alignment" || item.status === "needs_triage" ? "amber" : "blue"}>{pipelineStatusLabels[item.status] || item.status}</Pill>
+                <Pill tone={item.status === "ready_delivery" ? "green" : item.status === "pending_alignment" || item.status === "needs_triage" || item.status === "delivery_failed" ? "amber" : "blue"}>{pipelineStatusLabels[item.status] || item.status}</Pill>
                 <strong>{item.conversationTitle || "未命名会话"}</strong>
                 <span>{item.messageIds.length} 条消息</span>
                 <span>{item.semesterId ? "已建议学期" : "课次与学期由 ST 复核"}</span>
@@ -676,15 +1123,23 @@ function Pipeline({ notify }: { notify: (x: string) => void }) {
               </div>}
               {item.status === "needs_triage" && <div className="retry-row">
                 <div className="inline-note">模型未能稳定判定，这项已安全保留且不会交付。可以只重试这一项，不影响其他结果。</div>
-                <button className="warning" disabled={retrying === item.id} onClick={() => retryTriage(item)}>{retrying === item.id ? "重新初筛中…" : "重新初筛这一项"}</button>
+                <button className="warning" disabled={retrying === item.id} onClick={() => retryTriage(item)}>{retrying === item.id ? "重新判断并入库中…" : "重新运行这一项"}</button>
+              </div>}
+              {item.status === "delivery_failed" && <div className="retry-row">
+                <div className="inline-note">
+                  {deliveryFailureHint("", item.delivery?.errorCode)}
+                  {item.delivery?.attemptCount ? ` · 已尝试 ${item.delivery.attemptCount} 次` : ""}
+                </div>
+                <button className="warning" disabled={retrying === item.id} onClick={() => retryDelivery(item)}>
+                  {retrying === item.id ? "重新入库中…" : "仅重试这一项"}
+                </button>
               </div>}
             </div>
-            {view === "deliver" && <button className="secondary" onClick={() => deliverOne(item)}>单独交付</button>}
           </article>;
         })}
         {!visibleItems.length && <Empty
-          title={view === "align" ? "没有需要人工确认的项目" : view === "deliver" ? "当前没有可交付项目" : "没有符合条件的记录"}
-          body={view === "align" ? "姓名明确的消息段会自动进入可交付队列。" : view === "deliver" ? "先运行初筛，并完成必要的姓名对齐。" : "尝试切换状态筛选。"}
+          title={view === "align" ? "没有需要人工确认的项目" : "没有符合条件的记录"}
+          body={view === "align" ? "姓名明确且模型可判定的消息会自动进入 ST 待复核池。" : "尝试切换状态筛选。"}
         />}
       </div>}
     </section>

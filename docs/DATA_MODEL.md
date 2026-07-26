@@ -66,7 +66,17 @@ delivery state. Each package contains a source profile ID and archive-local
 watermark, conversation ID/title, Shanghai-time range, archive completeness,
 generic classification, stable fingerprint and the normalized source messages.
 It deliberately contains no student ID, lesson/session, communication record or
-other downstream business field.
+other downstream business field. Semantic triage persists feedback category and
+priority in the existing reason-code JSON, so no archive or GUI schema migration
+is required. Delivery rebuilds only the selected supporting messages from the
+local archive; unrelated messages remain in WCC and do not cross into
+StudentTrack.
+
+Model-facing message references are ephemeral and are never stored. The
+`delivery_ledger` stores only an allowlisted error code, safe scope/status,
+attempt count and timestamp. A repeated failure increments attempts but remains
+one quarantined segment, so queue counts describe unique work rather than model
+or network attempts.
 
 Messages are split when the Shanghai calendar day changes, the gap exceeds four
 hours, or a segment reaches 80 messages. Empty messages, system notices,

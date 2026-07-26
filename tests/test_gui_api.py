@@ -109,16 +109,11 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual("task-local-summary", response.json()["id"])
 
-    def test_triage_run_accepts_limit_and_after_watermark(self):
+    def test_triage_run_accepts_limit_and_uses_pending_gate_queue(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
         directory = Mock()
         directory.snapshot.return_value = {"version": "directory-v1", "students": []}
-        package_result = {
-            "packages": [],
-            "nextWatermark": 42,
-            "hasMore": False,
-        }
         settings = {
             "modelProfiles": [{"id": "local-triage", "model": "test-model"}],
             "modelAssignments": {"triageProfileId": "local-triage"},
@@ -127,9 +122,9 @@ class GuiApiSecurityTest(unittest.TestCase):
              patch.object(gui_api, "_directory_provider", return_value=directory), \
              patch.object(gui_api, "save_directory_snapshot"), \
              patch.object(gui_api, "source_profile", return_value={"id": "source-1"}), \
-             patch.object(gui_api, "list_candidate_message_packages",
-                          return_value=package_result) as list_packages, \
-             patch.object(gui_api, "save_triage_watermark", return_value=42):
+             patch.object(
+                 gui_api, "list_triage_segments", return_value=[]
+             ) as list_segments:
             response = self.client.post(
                 "/api/v1/triage/run",
                 headers=headers,
@@ -137,8 +132,31 @@ class GuiApiSecurityTest(unittest.TestCase):
             )
 
         self.assertEqual(200, response.status_code)
-        self.assertEqual(17, response.json()["startWatermark"])
-        list_packages.assert_called_once_with(17, 5, include_low_value=True)
+        self.assertEqual(0, response.json()["processed"])
+        self.assertEqual(0, response.json()["remainingPending"])
+        self.assertFalse(response.json()["hasMore"])
+        list_segments.assert_called_once_with(status="pending_triage")
+        pipeline_log = gui_database.pipeline_log_snapshot()
+        self.assertEqual("completed", pipeline_log["runs"][0]["status"])
+        self.assertEqual("semantic_triage", pipeline_log["events"][0]["operation"])
+        self.assertEqual("noop", pipeline_log["events"][0]["outcome"])
+
+    def test_pipeline_start_reuses_the_single_process_lock(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        gui_api.PIPELINE_OPERATION_LOCK.acquire()
+        try:
+            response = self.client.post(
+                "/api/v1/triage/run",
+                headers=headers,
+                json={"limit": 1},
+            )
+        finally:
+            gui_api.PIPELINE_OPERATION_LOCK.release()
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("pipeline_busy", response.json()["detail"]["code"])
+        self.assertEqual("system", response.json()["detail"]["scope"])
 
 
 class MessagePackageApiTest(unittest.TestCase):

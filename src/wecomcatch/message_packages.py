@@ -41,11 +41,16 @@ def list_candidate_message_packages(
     limit: int = 100,
     conversation_id: str = "",
     include_low_value: bool = False,
+    scope_conversation_ids: list[str] = None,
 ) -> dict:
     """Return candidate packages and an incremental source watermark.
 
     `after_watermark` is an archive-local cursor. Consumers must also retain the
     source ID, because cursors from different source profiles are not comparable.
+
+    When `scope_conversation_ids` is provided, only messages from those
+    conversation IDs are considered; the roster whitelist gate is skipped
+    because all packages from such scoped runs are in-scope by definition.
     """
     initialize_archive()
     bounded_limit = max(1, min(int(limit), 250))
@@ -53,7 +58,13 @@ def list_candidate_message_packages(
     source = source_profile()
     parameters = [bounded_watermark]
     conversation_clause = ""
-    if conversation_id:
+    if scope_conversation_ids:
+        ids = list(dict.fromkeys(str(item).strip() for item in scope_conversation_ids if item))
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            conversation_clause = f" AND m.conversation_id IN ({placeholders})"
+            parameters.extend(ids)
+    if conversation_id and not scope_conversation_ids:
         conversation_clause = "AND m.conversation_id=?"
         parameters.append(conversation_id)
     parameters.append(10000)
