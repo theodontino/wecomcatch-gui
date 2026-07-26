@@ -41,9 +41,9 @@ The primary processing workspace has three explicit checkpoints:
 1. Refresh the StudentTrack roster when needed, then run **确定性初筛**. It scans
    to the current archive watermark and builds the complete pending queue without
    calling an LLM.
-2. Run **LLM 入库**. Continuous mode consumes the complete queue until empty;
+2. Run **LLM 筛选**. Continuous mode consumes the complete queue until empty;
    single-batch mode stops after at most 100 segments. Feedback-relevant results
-   are automatically submitted to StudentTrack's pending-review pool.
+   are atomically published to the local Student Track relay.
 3. Use **人工处理例外** only for ambiguous identity matches and model failures.
 
 Stopping the deterministic scan waits for the current page checkpoint. Stopping
@@ -79,12 +79,17 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For v0.1.2 the supported downstream pair is Student Track v0.20.8 or newer.
-Directory hashes from the older SQLite provider may differ from the API provider
-even when the roster is identical. Delivery therefore revalidates stable student
-identity instead of requiring hash equality. A true identity mismatch returns to
-manual alignment; `delivery_failed` items remain outside the automatic queue and
-must be retried explicitly.
+For v0.2.0 the recommended downstream pair is Student Track v0.21.1 or newer.
+The neutral relay root defaults to
+`~/Library/Application Support/WCC Student Track Exchange` and can be changed
+with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCC writes only `v1/packages`; Student Track
+writes only `v1/receipts`. JSON is atomically renamed first and its SHA-256 marker
+is written last. Published packages are immutable and are never moved or deleted
+by either application.
+
+The GUI “中转仓库” page shows ready packages and Student Track receipts. Existing
+loopback API delivery remains available as an explicit compatibility fallback,
+but the normal pipeline no longer requires Student Track to be online.
 
 Before a live sync, confirm no other profile owns the WeCom control lease. A
 second profile exits before inspecting or moving the WeCom window. The FastAPI

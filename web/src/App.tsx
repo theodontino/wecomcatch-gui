@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type Json = Record<string, any>;
-type Page = "overview" | "sync" | "conversations" | "packages" | "pipeline" | "summaries" | "reports" | "settings" | "about";
+type Page = "overview" | "sync" | "conversations" | "packages" | "pipeline" | "handoff" | "summaries" | "reports" | "settings" | "about";
 
 const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
   { id: "overview", label: "概览", glyph: "◇" },
@@ -9,6 +9,7 @@ const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
   { id: "conversations", label: "会话", glyph: "▱" },
   { id: "packages", label: "候选消息包", glyph: "⌁" },
   { id: "pipeline", label: "处理流水线", glyph: "⇥" },
+  { id: "handoff", label: "中转仓库", glyph: "⇄" },
   { id: "summaries", label: "批量增量摘要", glyph: "≋", group: "附加工具" },
   { id: "reports", label: "日报与周报", glyph: "▤" },
   { id: "settings", label: "设置与隐私", glyph: "⚙", group: "系统" },
@@ -93,6 +94,7 @@ function App() {
     : page === "sync" ? <SyncPage notify={notify} />
     : page === "conversations" ? <Conversations />
     : page === "packages" ? <MessagePackages />
+    : page === "handoff" ? <HandoffPage notify={notify} />
     : page === "summaries" ? <Summaries notify={notify} />
     : page === "reports" ? <Reports notify={notify} />
     : page === "settings" ? <Settings notify={notify} />
@@ -281,14 +283,71 @@ type PipelineView = "screen" | "triage" | "align" | "history";
 
 const pipelineStatusLabels: Record<string, string> = {
   pending_alignment: "待姓名对齐",
-  ready_delivery: "等待自动入库",
-  delivery_failed: "ST 入库失败",
+  ready_delivery: "等待发布",
+  delivery_failed: "转交失败",
   other_review: "其他重要信息",
   needs_triage: "模型未判定",
   delivered: "已交付",
+  handoff_published: "已发布到中转仓库",
   archived_only: "仅归档",
   retired_archived: "过去学生 · 停止追踪",
 };
+
+function HandoffPage({ notify }: { notify: (message: string) => void }) {
+  const [data, setData] = useState<Json | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const refresh = () => api("/api/v1/handoff").then(setData).catch((error) => notify(error.message));
+  useEffect(() => { refresh(); }, []);
+  const publish = async () => {
+    setPublishing(true);
+    try {
+      const result = await api("/api/v1/handoff/publish", {
+        method: "POST",
+        body: JSON.stringify({ limit: 200 }),
+      });
+      notify(`已发布 ${result.published} 项${result.duplicates ? `，跳过重复 ${result.duplicates} 项` : ""}${result.failed ? `，失败 ${result.failed} 项` : ""}`);
+      await refresh();
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setPublishing(false);
+    }
+  };
+  return <>
+    <PageTitle
+      eyebrow="离线转交"
+      title="Student Track 中转仓库"
+      description="WCC 只写入经过筛选的证据包；Student Track 可在 WCC 关闭后继续读取并写回安全回执。"
+      action={<button className="primary" disabled={publishing || !data?.readyCount} onClick={publish}>
+        {publishing ? "正在发布…" : `发布待转交项目${data?.readyCount ? `（${data.readyCount}）` : ""}`}
+      </button>}
+    />
+    <div className="card table-card">
+      <div className="card-head"><div><span className="eyebrow">共享目录</span><h2>文件交接状态</h2></div><button className="secondary" onClick={refresh}>刷新回执</button></div>
+      <p className="muted">目录由配置项 <code>WECOMCATCH_ST_EXCHANGE_ROOT</code> 指定。WCC 不移动、不覆盖、不删除已发布文件。</p>
+      <div className="contract-stats">
+        <span><strong>{data?.readyCount || 0}</strong> 待发布</span>
+        <span><strong>{data?.publishedCount || 0}</strong> 已落盘</span>
+        <span><strong>v1</strong> 文件协议</span>
+      </div>
+      <div className="table-wrap"><table><thead><tr><th>会话</th><th>消息</th><th>ST 回执</th><th>发布时间</th></tr></thead><tbody>
+        {(data?.packages || []).map((item: Json) => <tr key={`${item.sourceId}-${item.packageId}`}>
+          <td><strong>{item.conversationTitle}</strong><small>{item.packageId}</small></td>
+          <td>{item.messageCount}</td>
+          <td><Pill tone={item.receipt?.status === "accepted" || item.receipt?.status === "duplicate" ? "green" : item.receipt ? "amber" : "blue"}>
+            {item.receipt?.status === "accepted" ? "已接收"
+              : item.receipt?.status === "duplicate" ? "重复已跳过"
+                : item.receipt?.status === "rejected" ? "需人工处理"
+                  : item.receipt?.status === "retryable_failure" ? "稍后重试"
+                    : "等待 ST"}
+          </Pill></td>
+          <td>{item.producedAt ? new Date(item.producedAt).toLocaleString("zh-CN") : "—"}</td>
+        </tr>)}
+      </tbody></table></div>
+      {!data?.packages?.length && <Empty title="中转仓库为空" body="处理流水线完成初筛后，在这里一次性发布准备好的证据包。" />}
+    </div>
+  </>;
+}
 
 const reasonLabels: Record<string, string> = {
   student_specific_fact: "学生具体信息",
@@ -408,7 +467,7 @@ function Pipeline({
     } else if (running) {
       onActivityChange({
         kind: "llm-ingestion",
-        title: "正在运行 LLM 入库",
+        title: "正在运行 LLM 筛选",
         phase: runProgress?.phase || "正在消费初筛队列",
         progress: Number(runProgress?.percent || 0),
         etaSeconds: Number(runProgress?.etaSeconds || 0),
@@ -589,15 +648,14 @@ function Pipeline({
           attemptedDeliveries.add(deliverable.id);
           setRunProgress((old: Json) => ({
             ...old,
-            phase: `正在将 ${deliverable.students?.[0]?.name || "一项证据"} 送入 ST 待复核池`,
+            phase: `正在将 ${deliverable.students?.[0]?.name || "一项证据"} 发布到中转仓库`,
           }));
           try {
-            const delivered = await api(`/api/v1/triage/${encodeURIComponent(deliverable.id)}/deliver`, {
+            const delivered = await api(`/api/v1/handoff/publish/${encodeURIComponent(deliverable.id)}`, {
               method: "POST",
               body: "{}",
             });
-            if (delivered.status === "no_value") noValue += 1;
-            else enteredReview += Number(delivered.drafts?.length || delivered.draftCount || 1);
+            enteredReview += delivered.status === "published" || delivered.status === "duplicate" ? 1 : 0;
           } catch (error: any) {
             deliveryFailed += 1;
             const hint = deliveryFailureHint(error.message, error.code);
@@ -725,13 +783,13 @@ function Pipeline({
         item.status === "pending_alignment" || item.status === "needs_triage" || item.status === "delivery_failed"
       ).length;
       if (deliveryFailureMessage) {
-        notify(`ST 交付失败，已立即停止；剩余队列完整保留。${deliveryFailureMessage}`);
+        notify(`中转仓库发布失败，已立即停止；剩余队列完整保留。${deliveryFailureMessage}`);
       } else if (stopRequested.current) {
-        notify(`已在安全检查点停止；本次处理 ${completed} 项，${enteredReview} 项进入 ST 待复核`);
+        notify(`已在安全检查点停止；本次处理 ${completed} 项，${enteredReview} 项已发布到中转仓库`);
       } else if (stoppedWithoutProgress) {
         notify(`LLM 入库在无法继续推进的位置停止；本次处理 ${completed} 项`);
       } else {
-        notify(`LLM 入库完成 ${completed} 项：${enteredReview} 项进入 ST 待复核，${noValue} 项判定为无需长期保留${deliveryFailed ? `，${deliveryFailed} 项交付失败` : ""}`);
+        notify(`LLM 筛选完成 ${completed} 项：${enteredReview} 项已发布到中转仓库，${noValue} 项无需长期保留${deliveryFailed ? `，${deliveryFailed} 项发布失败` : ""}`);
       }
       if (unresolved && !deliveryFailureMessage) setView("align");
     } catch (error: any) {
@@ -756,13 +814,13 @@ function Pipeline({
         }),
       });
       if (aligned.status === "ready_delivery") {
-        const delivered = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+        const delivered = await api(`/api/v1/handoff/publish/${encodeURIComponent(item.id)}`, {
           method: "POST",
           body: "{}",
         });
-        notify(delivered.status === "no_value"
-          ? "姓名已确认；ST 判断没有需要长期保留的反馈事实"
-          : `姓名已确认并进入 ST 教师待复核池：${delivered.drafts?.length || 0} 项`);
+        notify(delivered.status === "duplicate"
+          ? "姓名已确认；该证据包已存在于中转仓库"
+          : "姓名已确认并发布到中转仓库");
       } else {
         notify(remember[item.id] ? "已确认姓名并记住这个私聊会话" : "当前消息段已完成姓名对齐");
       }
@@ -780,7 +838,7 @@ function Pipeline({
         body: "{}",
       });
       if (result.status === "ready_delivery") {
-        const delivered = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+        const delivered = await api(`/api/v1/handoff/publish/${encodeURIComponent(item.id)}`, {
           method: "POST",
           body: "{}",
         });
@@ -789,10 +847,10 @@ function Pipeline({
       await refresh();
       notify(result.status === "needs_triage"
         ? "模型仍无法稳定判定，项目继续安全保留"
-        : result.delivered?.status === "no_value"
-          ? "重新判断完成；ST 未发现值得长期保留的反馈事实"
+        : result.delivered?.status === "duplicate"
+          ? "重新判断完成；中转仓库中已有相同证据包"
           : result.delivered
-            ? `重新判断完成，已进入 ST 待复核：${result.delivered.drafts?.length || 0} 项`
+            ? "重新判断完成，已发布到中转仓库"
             : `重新判断完成：${pipelineStatusLabels[result.status] || result.status}`);
     } catch (error: any) {
       notify(error.message);
@@ -804,14 +862,14 @@ function Pipeline({
   const retryDelivery = async (item: Json) => {
     setRetrying(item.id);
     try {
-      const delivered = await api(`/api/v1/triage/${encodeURIComponent(item.id)}/deliver`, {
+      const delivered = await api(`/api/v1/handoff/publish/${encodeURIComponent(item.id)}`, {
         method: "POST",
         body: "{}",
       });
       await refresh();
-      notify(delivered.status === "no_value"
-        ? "重新入库完成；ST 判断没有需要长期保留的反馈事实"
-        : `重新入库完成，已进入 ST 待复核：${delivered.drafts?.length || 0} 项`);
+      notify(delivered.status === "duplicate"
+        ? "中转仓库已有相同证据包"
+        : "已重新发布到中转仓库");
     } catch (error: any) {
       await refresh();
       notify(deliveryFailureHint(error.message, error.code));
@@ -833,7 +891,7 @@ function Pipeline({
           body: "{}",
         });
         if (result.status === "ready_delivery") {
-          await api(`/api/v1/triage/${encodeURIComponent(selected[index].id)}/deliver`, {
+          await api(`/api/v1/handoff/publish/${encodeURIComponent(selected[index].id)}`, {
             method: "POST",
             body: "{}",
           });
@@ -848,7 +906,7 @@ function Pipeline({
     }
     setSelectedRetries([]);
     await refresh();
-    notify(`批量重试完成：${resolved} 项已完成判断或进入 ST 待复核${failed ? `，${failed} 项调用失败` : ""}`);
+    notify(`批量重试完成：${resolved} 项已完成判断或发布到中转仓库${failed ? `，${failed} 项调用失败` : ""}`);
   };
 
   const archiveEligibleRetired = async () => {
@@ -961,8 +1019,8 @@ function Pipeline({
       <button className={`pipeline-action ${view === "triage" ? "active" : ""}`} onClick={() => setView("triage")}>
         <span className="pipeline-action-number">02</span>
         <div className="pipeline-action-icon green">⇥</div>
-        <div><strong>LLM 入库</strong><p>判断反馈价值，并自动进入 ST 教师待复核池。</p></div>
-        <span className="pipeline-action-count">{ingestionCount} 待入库</span>
+        <div><strong>LLM 筛选</strong><p>判断反馈价值，并自动发布到本地中转仓库。</p></div>
+        <span className="pipeline-action-count">{ingestionCount} 待筛选或发布</span>
         <b>{view === "triage" ? "正在查看" : "打开"} →</b>
       </button>
       <button className={`pipeline-action ${view === "align" ? "active" : ""}`} onClick={() => setView("align")}>
@@ -1047,25 +1105,25 @@ function Pipeline({
               disabled={running}
               onChange={(event) => setContinuousRun(event.target.checked)}
             />
-            <span><strong>持续入库</strong><small>开启后连续消费完整队列，直到清空或你主动停止。</small></span>
+            <span><strong>持续筛选与发布</strong><small>开启后连续消费完整队列，直到清空或你主动停止。</small></span>
           </label>
           <div className="button-row">
             <button className="primary" disabled={running || scanningQueue || !ingestionCount} onClick={runTriage}>
-              {continuousRun ? "开始持续入库" : hasMore || ingestionCount ? "继续下一批" : "当前没有待入库内容"}
+              {continuousRun ? "开始持续筛选" : hasMore || ingestionCount ? "继续下一批" : "当前没有待处理内容"}
             </button>
             {running && <button className="warning" onClick={() => { stopRequested.current = true; }}>完成当前小批后停止</button>}
           </div>
         </div>
         <div className={`runner-progress ${runProgress?.failed ? "failed" : ""}`}>
           <div className="triage-stat-grid">
-            <span><small>进入 ST 待复核</small><strong>{runProgress?.enteredReview ?? 0}</strong></span>
+            <span><small>发布到中转仓库</small><strong>{runProgress?.enteredReview ?? 0}</strong></span>
             <span><small>无需长期保留</small><strong>{runProgress?.noValue ?? 0}</strong></span>
-            <span><small>剩余待入库</small><strong>{runProgress?.remaining ?? ingestionCount}</strong></span>
+            <span><small>剩余待处理</small><strong>{runProgress?.remaining ?? ingestionCount}</strong></span>
             <span><small>预计时间</small><strong className="eta">{formatDuration(runProgress?.etaSeconds ?? ((pipelineStats?.pendingTriage || 0) * (pipelineStats?.baselineSecondsPerItem || 3)))}</strong></span>
           </div>
           <div className="runner-progress-top"><strong>{runProgress?.phase || "等待启动"}</strong><span>{runProgress?.percent ?? 0}%</span></div>
           <div className="progress large"><i style={{ width: `${runProgress?.percent ?? 0}%` }} /></div>
-          <div className="runner-progress-meta"><span>{runProgress?.continuous ? "本次持续入库" : "本批完成"} <b>{runProgress?.completed || 0}</b> / {runProgress?.target || ingestionCount || 0}</span><span>{runProgress?.deliveryFailed ? `交付失败 ${runProgress.deliveryFailed} 项` : runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
+          <div className="runner-progress-meta"><span>{runProgress?.continuous ? "本次持续筛选" : "本批完成"} <b>{runProgress?.completed || 0}</b> / {runProgress?.target || ingestionCount || 0}</span><span>{runProgress?.deliveryFailed ? `发布失败 ${runProgress.deliveryFailed} 项` : runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
         </div>
       </div>}
 
@@ -1139,7 +1197,7 @@ function Pipeline({
         })}
         {!visibleItems.length && <Empty
           title={view === "align" ? "没有需要人工确认的项目" : "没有符合条件的记录"}
-          body={view === "align" ? "姓名明确且模型可判定的消息会自动进入 ST 待复核池。" : "尝试切换状态筛选。"}
+          body={view === "align" ? "姓名明确且模型可判定的消息会自动进入本地中转仓库。" : "尝试切换状态筛选。"}
         />}
       </div>}
     </section>
