@@ -8,8 +8,57 @@ from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .feedback_triage import feedback_use_from_reason_codes, infer_legacy_feedback_use
 from .gui_database import get_triage_segment, list_candidates, record_delivery, update_candidate_status
 from .paths import DATABASE_PATH, EXPORTS_DIR
+
+
+DELIVERY_ERROR_CODES = {
+    "auth_failed",
+    "directory_conflict",
+    "invalid_batch",
+    "evidence_mismatch",
+    "model_not_found",
+    "model_output_invalid",
+    "service_unavailable",
+    "internal_error",
+}
+
+
+class StudentTrackDeliveryError(RuntimeError):
+    """A privacy-safe Student Track failure suitable for queue routing."""
+
+    def __init__(
+        self,
+        code: str,
+        scope: str,
+        retryable: bool,
+        http_status: int = 0,
+    ):
+        self.code = code if code in DELIVERY_ERROR_CODES else "internal_error"
+        self.scope = scope if scope in {"system", "item"} else "system"
+        self.retryable = bool(retryable)
+        self.http_status = max(0, int(http_status or 0))
+        super().__init__(self.code)
+
+
+def _http_delivery_error(error: HTTPError) -> StudentTrackDeliveryError:
+    try:
+        raw = error.read(16384).decode("utf-8")
+        payload = json.loads(raw)
+        detail = payload.get("error") if isinstance(payload, dict) else None
+        code = str(detail.get("code") or "") if isinstance(detail, dict) else ""
+        scope = str(detail.get("scope") or "") if isinstance(detail, dict) else ""
+        retryable = bool(detail.get("retryable")) if isinstance(detail, dict) else False
+        if code in DELIVERY_ERROR_CODES and scope in {"system", "item"}:
+            return StudentTrackDeliveryError(code, scope, retryable, error.code)
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        pass
+    if error.code in {401, 403}:
+        return StudentTrackDeliveryError("auth_failed", "system", False, error.code)
+    if error.code in {408, 429} or error.code >= 500:
+        return StudentTrackDeliveryError("service_unavailable", "system", True, error.code)
+    return StudentTrackDeliveryError("internal_error", "system", False, error.code)
 
 
 class StudentTrackLegacyJsonAdapter:
@@ -32,6 +81,8 @@ class StudentTrackLegacyJsonAdapter:
                 errors.append({"candidateId": prefix, "code": "invalid_session"})
             if not candidate.get("summary", "").strip():
                 errors.append({"candidateId": prefix, "code": "empty_summary"})
+            if infer_legacy_feedback_use(candidate.get("summary") or "") is None:
+                errors.append({"candidateId": prefix, "code": "not_feedback_relevant"})
             message_ids = candidate.get("sourceMessageIds") or []
             if not message_ids:
                 errors.append({"candidateId": prefix, "code": "missing_message_ids"})
@@ -111,6 +162,7 @@ class StudentTrackLegacyJsonAdapter:
         confidence = candidate.get("confidence")
         if confidence not in {"high", "medium", "low"}:
             confidence = "medium"
+        feedback_use = infer_legacy_feedback_use(candidate.get("summary") or "")
         return {
             "candidateId": candidate["id"],
             "kind": "communication",
@@ -131,6 +183,7 @@ class StudentTrackLegacyJsonAdapter:
             "target": candidate.get("target") or "家长",
             "summary": candidate["summary"],
             "summaryForStudentTrack": candidate["summary"],
+            "feedbackUse": feedback_use,
             "evidence": candidate.get("evidence") or [],
             "feedbackContext": {"toneHint": "", "nextAction": ""},
             "attentionSignals": [],
@@ -158,6 +211,12 @@ class StudentTrackApiDeliveryAdapter:
             raise ValueError("only aligned student-related segments can be delivered")
         if not segment["students"]:
             raise ValueError("delivery requires at least one aligned student")
+        feedback_use = feedback_use_from_reason_codes(
+            segment.get("reasonCodes") or [],
+            segment.get("decision") or "",
+        )
+        if feedback_use is None:
+            raise ValueError("delivery requires feedback-relevant triage")
         messages = self._messages(segment["conversationId"], segment["messageIds"])
         batch_id = segment["id"]
         payload = {
@@ -174,6 +233,7 @@ class StudentTrackApiDeliveryAdapter:
             "triage": {
                 "classifier": segment["classifier"], "modelName": segment.get("modelName"),
                 "reasonCodes": segment.get("reasonCodes") or [],
+                "feedbackUse": feedback_use,
             },
         }
         request = Request(
@@ -187,9 +247,45 @@ class StudentTrackApiDeliveryAdapter:
                 result = json.loads(response.read().decode("utf-8"))
             record_delivery(segment_id, batch_id, "delivered", result.get("status") or "accepted")
             return result
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
-            record_delivery(segment_id, batch_id, "delivery_failed", error=type(error).__name__)
-            raise RuntimeError("Student Track candidate delivery failed") from error
+        except HTTPError as error:
+            failure = _http_delivery_error(error)
+            ledger_status = (
+                "pending_alignment"
+                if failure.code == "directory_conflict"
+                else "delivery_failed"
+                if failure.scope == "item"
+                else "system_blocked"
+            )
+            record_delivery(
+                segment_id,
+                batch_id,
+                ledger_status,
+                remote_status=f"{failure.scope}:{failure.http_status}",
+                error=failure.code,
+            )
+            raise failure from error
+        except (URLError, TimeoutError) as error:
+            failure = StudentTrackDeliveryError(
+                "service_unavailable", "system", True, 0
+            )
+            record_delivery(
+                segment_id,
+                batch_id,
+                "system_blocked",
+                remote_status="system:0",
+                error=failure.code,
+            )
+            raise failure from error
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            failure = StudentTrackDeliveryError("internal_error", "system", False, 0)
+            record_delivery(
+                segment_id,
+                batch_id,
+                "system_blocked",
+                remote_status="system:0",
+                error=failure.code,
+            )
+            raise failure from error
 
     @staticmethod
     def _messages(conversation_id: str, message_ids: list) -> list:

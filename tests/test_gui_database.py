@@ -9,6 +9,91 @@ from wecomcatch import gui_database
 
 
 class GuiDatabaseTest(unittest.TestCase):
+    def test_666_item_queue_counts_unique_failures_not_attempts(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            gui_database.initialize_gui_database()
+            rows = [(
+                f"segment-{index}",
+                "test-source",
+                index,
+                f"conversation-{index}",
+                "测试会话",
+                "[]",
+                f"sha256:test-{index}",
+                "student_related",
+                "ready_delivery",
+                "[]",
+                "semantic-feedback-triage-v3",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            ) for index in range(666)]
+            with gui_database.connect_gui() as connection:
+                connection.executemany(
+                    """INSERT INTO triage_segments
+                       (id, source_id, source_watermark, conversation_id,
+                        conversation_title, message_ids_json, fingerprint, decision,
+                        status, reason_codes_json, classifier, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+            for _attempt in range(7):
+                gui_database.record_delivery(
+                    "segment-333",
+                    "segment-333",
+                    "delivery_failed",
+                    remote_status="item:422",
+                    error="evidence_mismatch",
+                )
+            counts = gui_database.triage_incomplete_summary("test-source")
+            item = gui_database.get_triage_segment("segment-333")
+            self.assertEqual(665, counts["readyDelivery"])
+            self.assertEqual(1, counts["deliveryFailed"])
+            self.assertEqual(7, item["delivery"]["attemptCount"])
+
+    def test_delivery_status_routes_item_failure_and_preserves_safe_metadata(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            snapshot = {
+                "version": "snapshot-delivery", "source": "test", "scope": {},
+                "classes": [], "semesters": [], "sessions": [],
+                "students": [{
+                    "id": "student-1", "studentId": "S001",
+                    "name": "张三", "classId": "class-1",
+                }],
+            }
+            package = {
+                "id": "pkg-delivery", "sourceId": "source-1", "sourceWatermark": 1,
+                "conversation": {"id": "chat-1", "title": "测试会话"},
+                "timeRange": {
+                    "start": "2026-01-01T09:00:00+08:00",
+                    "end": "2026-01-01T09:01:00+08:00",
+                },
+                "messages": [{"id": "message-1"}],
+                "fingerprint": "sha256:delivery",
+            }
+            gui_database.save_triage_segment(package, {
+                "decision": "student_related",
+                "studentNames": ["张三"],
+                "relevantMessageIds": ["message-1"],
+                "reasonCodes": [
+                    "feedback_category_parent_concern",
+                    "feedback_priority_high",
+                ],
+                "classifier": "semantic-feedback-triage-v3",
+            }, snapshot)
+            gui_database.record_delivery(
+                "pkg-delivery",
+                "pkg-delivery",
+                "delivery_failed",
+                remote_status="item:422",
+                error="evidence_mismatch",
+            )
+            item = gui_database.get_triage_segment("pkg-delivery")
+            self.assertEqual("delivery_failed", item["status"])
+            self.assertEqual("evidence_mismatch", item["delivery"]["errorCode"])
+            self.assertEqual(1, item["delivery"]["attemptCount"])
+
     def test_unmatched_past_student_can_be_archived_as_a_retired_identity(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
@@ -56,6 +141,48 @@ class GuiDatabaseTest(unittest.TestCase):
                 "relevantMessageIds": ["message-2"],
             }, snapshot)
             self.assertEqual("retired_archived", second["status"])
+
+    def test_semantic_triage_replaces_gate_message_ids_and_classifier(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            snapshot = {
+                "version": "snapshot-1", "source": "test", "scope": {},
+                "classes": [], "semesters": [], "sessions": [],
+                "students": [{
+                    "id": "student-1", "studentId": "S001",
+                    "name": "张三", "classId": "class-1",
+                }],
+            }
+            package = {
+                "id": "pkg-1", "sourceId": "source-1", "sourceWatermark": 2,
+                "conversation": {"id": "chat-1", "title": "张三家长"},
+                "timeRange": {
+                    "start": "2026-07-24T09:00:00+08:00",
+                    "end": "2026-07-24T09:01:00+08:00",
+                },
+                "messages": [{"id": "noise-1"}, {"id": "useful-1"}],
+                "fingerprint": "sha256:pkg-1",
+            }
+            gui_database.save_triage_segment(package, {
+                "decision": "student_related",
+                "studentNames": ["张三"],
+                "relevantMessageIds": ["noise-1", "useful-1"],
+                "reasonCodes": ["roster_gate_pass"],
+                "classifier": "roster-whitelist-v1",
+            }, snapshot, override_status="pending_triage")
+            updated = gui_database.save_triage_segment(package, {
+                "decision": "student_related",
+                "studentNames": ["张三"],
+                "relevantMessageIds": ["useful-1"],
+                "reasonCodes": [
+                    "feedback_category_learning_progress",
+                    "feedback_priority_medium",
+                ],
+                "classifier": "semantic-feedback-triage-v2",
+            }, snapshot)
+            self.assertEqual(["useful-1"], updated["messageIds"])
+            self.assertEqual("semantic-feedback-triage-v2", updated["classifier"])
+            self.assertEqual("ready_delivery", updated["status"])
 
     def test_schema_initialization_is_safe_under_parallel_gui_requests(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -209,6 +336,7 @@ class GuiDatabaseTest(unittest.TestCase):
                 {
                     "candidates": 1, "mappings": 1, "snapshots": 1,
                     "summaries": 0, "reports": 0, "triageSegments": 0,
+                    "pipelineRuns": 0, "pipelineEvents": 0,
                 },
                 gui_database.delete_review_data(),
             )

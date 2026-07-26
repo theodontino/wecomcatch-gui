@@ -50,6 +50,12 @@ def main(argv=None) -> int:
     summarize_parser.add_argument("conversation_id")
     subparsers.add_parser("repair-time", help="repair missing absolute message timestamps")
     subparsers.add_parser("status", help="show database status")
+    pipeline_log_parser = subparsers.add_parser(
+        "pipeline-log",
+        help="show privacy-safe GUI pipeline runs and events",
+    )
+    pipeline_log_parser.add_argument("--runs", type=int, default=20)
+    pipeline_log_parser.add_argument("--events", type=int, default=100)
     gui_parser = subparsers.add_parser("gui", help="start the local WeComCatch GUI")
     gui_parser.add_argument("--no-browser", action="store_true")
 
@@ -64,6 +70,7 @@ def main(argv=None) -> int:
             "summarize": lambda: command_summarize(args.conversation_id),
             "repair-time": command_repair_time,
             "status": command_status,
+            "pipeline-log": lambda: command_pipeline_log(args.runs, args.events),
             "gui": lambda: command_gui(open_browser=not args.no_browser),
         }
         return commands[args.command]()
@@ -279,6 +286,17 @@ def command_repair_time() -> int:
 
 def command_status() -> int:
     print(json.dumps(database_status(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def command_pipeline_log(run_limit: int = 20, event_limit: int = 100) -> int:
+    from .gui_database import pipeline_log_snapshot
+
+    print(json.dumps(
+        pipeline_log_snapshot(run_limit, event_limit),
+        ensure_ascii=False,
+        indent=2,
+    ))
     return 0
 
 

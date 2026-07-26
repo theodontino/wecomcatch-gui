@@ -19,6 +19,51 @@ CANDIDATE_STATUSES = {
     "ignored",
 }
 
+PIPELINE_RUN_STATUSES = {
+    "running",
+    "checkpoint",
+    "completed",
+    "failed",
+    "noop",
+}
+PIPELINE_EVENT_OPERATIONS = {
+    "roster_gate",
+    "semantic_triage",
+    "triage_retry",
+    "manual_alignment",
+    "student_track_delivery",
+    "batch_status_update",
+}
+PIPELINE_EVENT_OUTCOMES = {
+    "completed",
+    "checkpoint",
+    "failed",
+    "blocked",
+    "noop",
+}
+PIPELINE_SAFE_METRIC_KEYS = {
+    "gatedCount",
+    "staleArchivedCount",
+    "scopedConversationCount",
+    "processedCount",
+    "remainingCount",
+    "pendingCount",
+    "readyCount",
+    "archivedCount",
+    "needsTriageCount",
+    "pendingAlignmentCount",
+    "deliveredCount",
+    "deliveryFailedCount",
+    "attemptFailureCount",
+    "failedCount",
+    "unresolvedItemCount",
+    "studentCount",
+    "draftCount",
+    "rememberSource",
+    "hasMore",
+    "resultingStatus",
+}
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -198,6 +243,56 @@ CREATE TABLE IF NOT EXISTS triage_source_watermarks (
     source_watermark INTEGER NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS roster_gate_watermarks (
+    source_id TEXT PRIMARY KEY,
+    source_watermark INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    status TEXT NOT NULL,
+    model_profile_id TEXT,
+    model_name TEXT,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT,
+    gated_count INTEGER NOT NULL DEFAULT 0,
+    processed_count INTEGER NOT NULL DEFAULT 0,
+    pending_count INTEGER NOT NULL DEFAULT 0,
+    ready_count INTEGER NOT NULL DEFAULT 0,
+    archived_count INTEGER NOT NULL DEFAULT 0,
+    needs_triage_count INTEGER NOT NULL DEFAULT 0,
+    pending_alignment_count INTEGER NOT NULL DEFAULT 0,
+    delivered_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_source_time
+    ON pipeline_runs(source_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status_time
+    ON pipeline_runs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS pipeline_events (
+    id TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES pipeline_runs(id) ON DELETE SET NULL,
+    source_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    metrics_json TEXT NOT NULL,
+    error_code TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_events_run_time
+    ON pipeline_events(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_events_operation_time
+    ON pipeline_events(operation, created_at DESC);
 """
 
 _SCHEMA_LOCK = threading.Lock()
@@ -529,6 +624,36 @@ def save_triage_watermark(source_id: str, source_watermark: int) -> int:
     return int(row["source_watermark"])
 
 
+def get_roster_gate_watermark(source_id: str) -> int:
+    """Return the last message rowid processed by the roster whitelist gate."""
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT source_watermark FROM roster_gate_watermarks WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+    return int(row["source_watermark"]) if row else 0
+
+
+def save_roster_gate_watermark(source_id: str, source_watermark: int) -> int:
+    initialize_gui_database()
+    bounded = max(0, int(source_watermark))
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO roster_gate_watermarks
+               (source_id, source_watermark, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(source_id) DO UPDATE SET
+                 source_watermark=MAX(source_watermark, excluded.source_watermark),
+                 updated_at=excluded.updated_at""",
+            (source_id, bounded, utc_now()),
+        )
+        row = connection.execute(
+            "SELECT source_watermark FROM roster_gate_watermarks WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+    return int(row["source_watermark"])
+
+
 def save_conversation_summary(payload: dict) -> dict:
     initialize_gui_database()
     summary_id = payload.get("id") or f"summary-{uuid.uuid4()}"
@@ -737,7 +862,15 @@ def delete_review_data() -> dict:
             "triageSegments": connection.execute(
                 "SELECT COUNT(*) FROM triage_segments"
             ).fetchone()[0],
+            "pipelineRuns": connection.execute(
+                "SELECT COUNT(*) FROM pipeline_runs"
+            ).fetchone()[0],
+            "pipelineEvents": connection.execute(
+                "SELECT COUNT(*) FROM pipeline_events"
+            ).fetchone()[0],
         }
+        connection.execute("DELETE FROM pipeline_events")
+        connection.execute("DELETE FROM pipeline_runs")
         connection.execute("DELETE FROM summary_reports")
         connection.execute("DELETE FROM conversation_summary_versions")
         connection.execute("DELETE FROM extraction_candidates")
@@ -748,16 +881,17 @@ def delete_review_data() -> dict:
         connection.execute("DELETE FROM retired_student_identities")
         connection.execute("DELETE FROM triage_segments")
         connection.execute("DELETE FROM triage_source_watermarks")
+        connection.execute("DELETE FROM roster_gate_watermarks")
         connection.execute("DELETE FROM source_identity_mappings")
         connection.execute("DELETE FROM directory_snapshots")
     return counts
 
 
-def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
+def save_triage_segment(package: dict, result: dict, directory: dict, override_status: str = "") -> dict:
     """Persist routing metadata while source message bodies remain in the archive DB."""
     initialize_gui_database()
     now = utc_now()
-    decision = result["decision"]
+    decision = result.get("decision") or "pending_triage" if override_status else result["decision"]
     exact_students = {
         str(item.get("name") or ""): item for item in directory.get("students") or []
     }
@@ -775,7 +909,9 @@ def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
                 "SELECT student_name FROM retired_student_identities"
             ).fetchall()
         }
-    if result.get("archiveAsPastStudent"):
+    if override_status:
+        status = override_status
+    elif result.get("archiveAsPastStudent"):
         status = "retired_archived"
     elif decision == "student_related":
         if linked:
@@ -803,7 +939,9 @@ def save_triage_segment(package: dict, result: dict, directory: dict) -> dict:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(fingerprint) DO UPDATE SET
                  decision=excluded.decision, status=excluded.status,
+                 message_ids_json=excluded.message_ids_json,
                  reason_codes_json=excluded.reason_codes_json,
+                 classifier=excluded.classifier,
                  model_profile_id=excluded.model_profile_id, model_name=excluded.model_name,
                  directory_version=excluded.directory_version, updated_at=excluded.updated_at""",
             (
@@ -874,6 +1012,11 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
         output = []
         for row in rows:
             item = dict(row)
+            delivery = connection.execute(
+                """SELECT status, attempt_count, remote_status, last_error, updated_at
+                   FROM delivery_ledger WHERE segment_id=?""",
+                (item["id"],),
+            ).fetchone()
             links = connection.execute(
                 "SELECT * FROM triage_student_links WHERE segment_id=? ORDER BY student_name",
                 (item["id"],),
@@ -903,6 +1046,13 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
                     "matchMethod": link["match_method"], "matchStatus": link["match_status"],
                 } for link in links],
                 "unmatchedStudentNames": unmatched_names,
+                "delivery": {
+                    "status": delivery["status"],
+                    "attemptCount": delivery["attempt_count"],
+                    "remoteStatus": delivery["remote_status"],
+                    "errorCode": delivery["last_error"],
+                    "updatedAt": delivery["updated_at"],
+                } if delivery else None,
                 "createdAt": item["created_at"], "updatedAt": item["updated_at"],
             })
     return output
@@ -1132,12 +1282,298 @@ def record_delivery(segment_id: str, batch_id: str, status: str, remote_status: 
                  updated_at=excluded.updated_at""",
             (segment_id, batch_id, status, remote_status, error[:500], delivered_at, now),
         )
-        if status == "delivered":
+        next_segment_status = {
+            "delivered": "delivered",
+            "delivery_failed": "delivery_failed",
+            "pending_alignment": "pending_alignment",
+        }.get(status)
+        if next_segment_status:
             connection.execute(
-                "UPDATE triage_segments SET status='delivered', updated_at=? WHERE id=?",
-                (now, segment_id),
+                "UPDATE triage_segments SET status=?, updated_at=? WHERE id=?",
+                (next_segment_status, now, segment_id),
             )
         row = connection.execute(
             "SELECT * FROM delivery_ledger WHERE segment_id=?", (segment_id,)
         ).fetchone()
     return dict(row)
+
+
+def batch_update_triage_status(segment_ids: list[str], status: str, reason_code: str = "") -> dict:
+    """Apply a status and optional reason code to a batch of triage segments."""
+    allowed = {"archived_only", "needs_triage"}
+    if status not in allowed:
+        raise ValueError(f"batch status must be one of {allowed}")
+    initialize_gui_database()
+    ids = list(dict.fromkeys(str(item).strip() for item in segment_ids if item))[:200]
+    if not ids:
+        raise ValueError("at least one segment ID is required")
+    now = utc_now()
+    with connect_gui() as connection:
+        placeholders = ",".join("?" for _item in ids)
+        connection.execute(
+            f"UPDATE triage_segments SET status=?, updated_at=? WHERE id IN ({placeholders})",
+            (status, now, *ids),
+        )
+        if reason_code:
+            rows = connection.execute(
+                f"SELECT id, reason_codes_json FROM triage_segments WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            for row in rows:
+                codes = json.loads(row["reason_codes_json"])
+                if reason_code not in codes:
+                    codes.append(reason_code)
+                connection.execute(
+                    "UPDATE triage_segments SET reason_codes_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(codes, ensure_ascii=False), now, row["id"]),
+                )
+        count_row = connection.execute(
+            f"SELECT COUNT(*) AS cnt FROM triage_segments WHERE id IN ({placeholders})",
+            ids,
+        ).fetchone()
+    return {"updated": int(count_row["cnt"]), "status": status, "reasonCode": reason_code}
+
+
+def triage_incomplete_summary(source_id: str = "") -> dict:
+    """Return per-status counts for the triage pipeline overview."""
+    initialize_gui_database()
+    source_clause = "WHERE source_id=?" if source_id else ""
+    params = (source_id,) if source_id else ()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            f"SELECT status, COUNT(*) AS cnt FROM triage_segments {source_clause} GROUP BY status",
+            params,
+        ).fetchall()
+    counts = {row["status"]: row["cnt"] for row in rows}
+    return {
+        "pendingTriage": counts.get("pending_triage", 0),
+        "pendingAlignment": counts.get("pending_alignment", 0),
+        "readyDelivery": counts.get("ready_delivery", 0),
+        "otherReview": counts.get("other_review", 0),
+        "needsTriage": counts.get("needs_triage", 0),
+        "deliveryFailed": counts.get("delivery_failed", 0),
+        "archivedOnly": counts.get("archived_only", 0),
+        "retiredArchived": counts.get("retired_archived", 0),
+        "delivered": counts.get("delivered", 0),
+    }
+
+
+def _safe_pipeline_text(value: str, max_length: int = 120) -> str:
+    text = str(value or "")[:max_length]
+    if text and not all(
+        character.isalnum() or character in {"_", "-", ".", ":", "/"}
+        for character in text
+    ):
+        raise ValueError("pipeline log text contains unsupported characters")
+    return text
+
+
+def _sanitize_pipeline_metrics(metrics: dict) -> dict:
+    sanitized = {}
+    for key, value in (metrics or {}).items():
+        if key not in PIPELINE_SAFE_METRIC_KEYS:
+            raise ValueError(f"pipeline metric is not allowed: {key}")
+        if isinstance(value, bool):
+            sanitized[key] = value
+        elif isinstance(value, int):
+            sanitized[key] = max(0, value)
+        elif isinstance(value, float):
+            sanitized[key] = max(0.0, round(value, 3))
+        elif key == "resultingStatus":
+            sanitized[key] = _safe_pipeline_text(value, 80)
+        else:
+            raise ValueError(f"pipeline metric has an unsupported value: {key}")
+    return sanitized
+
+
+def start_pipeline_run(
+    source_id: str,
+    trigger: str = "gui",
+    model_profile_id: str = "",
+    model_name: str = "",
+) -> dict:
+    """Start a privacy-safe processing run without storing conversation identifiers."""
+    initialize_gui_database()
+    now = utc_now()
+    run_id = "pipeline-" + uuid.uuid4().hex
+    source = _safe_pipeline_text(source_id, 80)
+    safe_trigger = _safe_pipeline_text(trigger, 40)
+    profile = _safe_pipeline_text(model_profile_id, 80)
+    model = _safe_pipeline_text(model_name, 120)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=180)).isoformat()
+    with connect_gui() as connection:
+        connection.execute("DELETE FROM pipeline_events WHERE created_at < ?", (cutoff,))
+        connection.execute(
+            """DELETE FROM pipeline_runs
+               WHERE updated_at < ? AND status IN ('completed', 'failed', 'noop')""",
+            (cutoff,),
+        )
+        connection.execute(
+            """INSERT INTO pipeline_runs
+               (id, source_id, trigger, status, model_profile_id, model_name,
+                started_at, updated_at)
+               VALUES (?, ?, ?, 'running', ?, ?, ?, ?)""",
+            (run_id, source, safe_trigger, profile or None, model or None, now, now),
+        )
+        row = connection.execute(
+            "SELECT * FROM pipeline_runs WHERE id=?", (run_id,)
+        ).fetchone()
+    return dict(row)
+
+
+def latest_open_pipeline_run(source_id: str) -> Optional[dict]:
+    """Return only a recent run so a restart cannot attach work to an old session."""
+    initialize_gui_database()
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    with connect_gui() as connection:
+        row = connection.execute(
+            """SELECT * FROM pipeline_runs
+               WHERE source_id=? AND status IN ('running', 'checkpoint', 'failed')
+                 AND updated_at>=?
+               ORDER BY started_at DESC LIMIT 1""",
+            (_safe_pipeline_text(source_id, 80), cutoff),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_pipeline_run(
+    run_id: str,
+    status: str,
+    *,
+    gated_count: Optional[int] = None,
+    processed_delta: int = 0,
+    pending_count: Optional[int] = None,
+    ready_count: Optional[int] = None,
+    archived_count: Optional[int] = None,
+    needs_triage_count: Optional[int] = None,
+    pending_alignment_count: Optional[int] = None,
+    delivered_count: Optional[int] = None,
+    failed_delta: int = 0,
+    duration_delta_ms: int = 0,
+    error_code: str = "",
+) -> dict:
+    if status not in PIPELINE_RUN_STATUSES:
+        raise ValueError("invalid pipeline run status")
+    initialize_gui_database()
+    now = utc_now()
+    completed_at = now if status in {"completed", "failed", "noop"} else None
+    safe_error = _safe_pipeline_text(error_code, 120) if error_code else ""
+    values = {
+        "gated_count": gated_count,
+        "pending_count": pending_count,
+        "ready_count": ready_count,
+        "archived_count": archived_count,
+        "needs_triage_count": needs_triage_count,
+        "pending_alignment_count": pending_alignment_count,
+        "delivered_count": delivered_count,
+    }
+    assignments = ["status=?", "updated_at=?", "completed_at=?"]
+    parameters = [status, now, completed_at]
+    for column, value in values.items():
+        if value is not None:
+            assignments.append(f"{column}=?")
+            parameters.append(max(0, int(value)))
+    assignments.extend([
+        "processed_count=processed_count+?",
+        "failed_count=failed_count+?",
+        "duration_ms=duration_ms+?",
+        "last_error_code=?",
+    ])
+    parameters.extend([
+        max(0, int(processed_delta)),
+        max(0, int(failed_delta)),
+        max(0, int(duration_delta_ms)),
+        safe_error or None,
+        run_id,
+    ])
+    with connect_gui() as connection:
+        cursor = connection.execute(
+            f"UPDATE pipeline_runs SET {', '.join(assignments)} WHERE id=?",
+            parameters,
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("pipeline run not found")
+        row = connection.execute(
+            "SELECT * FROM pipeline_runs WHERE id=?", (run_id,)
+        ).fetchone()
+    return dict(row)
+
+
+def record_pipeline_event(
+    operation: str,
+    outcome: str,
+    *,
+    source_id: str,
+    run_id: str = "",
+    item_count: int = 0,
+    duration_ms: int = 0,
+    metrics: dict = None,
+    error_code: str = "",
+) -> dict:
+    """Append a privacy-safe event. Message bodies and business identifiers are rejected."""
+    if operation not in PIPELINE_EVENT_OPERATIONS:
+        raise ValueError("invalid pipeline event operation")
+    if outcome not in PIPELINE_EVENT_OUTCOMES:
+        raise ValueError("invalid pipeline event outcome")
+    initialize_gui_database()
+    event_id = "event-" + uuid.uuid4().hex
+    now = utc_now()
+    safe_error = _safe_pipeline_text(error_code, 120) if error_code else ""
+    sanitized_metrics = _sanitize_pipeline_metrics(metrics or {})
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO pipeline_events
+               (id, run_id, source_id, operation, outcome, item_count, duration_ms,
+                metrics_json, error_code, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                event_id,
+                run_id or None,
+                _safe_pipeline_text(source_id, 80),
+                operation,
+                outcome,
+                max(0, int(item_count)),
+                max(0, int(duration_ms)),
+                json.dumps(sanitized_metrics, ensure_ascii=False, sort_keys=True),
+                safe_error or None,
+                now,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM pipeline_events WHERE id=?", (event_id,)
+        ).fetchone()
+    result = dict(row)
+    result["metrics"] = json.loads(result.pop("metrics_json"))
+    return result
+
+
+def pipeline_log_snapshot(run_limit: int = 20, event_limit: int = 100) -> dict:
+    """Return recent structured records for CLI/agent inspection."""
+    initialize_gui_database()
+    safe_run_limit = max(1, min(int(run_limit), 100))
+    safe_event_limit = max(0, min(int(event_limit), 1000))
+    with connect_gui() as connection:
+        run_rows = connection.execute(
+            "SELECT * FROM pipeline_runs ORDER BY started_at DESC LIMIT ?",
+            (safe_run_limit,),
+        ).fetchall()
+        event_rows = connection.execute(
+            "SELECT * FROM pipeline_events ORDER BY created_at DESC LIMIT ?",
+            (safe_event_limit,),
+        ).fetchall() if safe_event_limit else []
+    runs = [dict(row) for row in run_rows]
+    events = []
+    for row in event_rows:
+        event = dict(row)
+        event["metrics"] = json.loads(event.pop("metrics_json"))
+        events.append(event)
+    return {
+        "generatedAt": utc_now(),
+        "privacy": {
+            "containsMessageBodies": False,
+            "containsStudentOrConversationIdentifiers": False,
+            "retentionDays": 180,
+        },
+        "runs": runs,
+        "events": events,
+    }

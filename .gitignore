@@ -8,6 +8,8 @@ __pycache__/
 .DS_Store
 web/node_modules/
 web/dist/
+web/test-results/
+web/playwright-report/
 web/*.tsbuildinfo
 web/vite.config.js
 web/vite.config.d.ts
