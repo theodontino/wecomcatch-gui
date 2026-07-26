@@ -1286,6 +1286,7 @@ def record_delivery(segment_id: str, batch_id: str, status: str, remote_status: 
             "delivered": "delivered",
             "delivery_failed": "delivery_failed",
             "pending_alignment": "pending_alignment",
+            "handoff_published": "handoff_published",
         }.get(status)
         if next_segment_status:
             connection.execute(

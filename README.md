@@ -85,11 +85,12 @@ StudentTrack 待复核池。第三层只人工处理重名、无法匹配、模�
 该事实的最小消息 ID，并只允许按 StudentTrack 目录中的唯一精确姓名自动对齐。
 重名、简称或无法对齐的信息留在 WCC 人工队列，绝不由模型猜测身份。
 
-已完成姓名对齐且具有中高反馈价值的消息段由“LLM 入库”通过
-`wcc.student-track-candidates.v1` API 自动交给 StudentTrack。
-WCC 只附带班级和按发生时间建议的学期，不推断课次或业务记录；StudentTrack 自动
-提取沟通事实和证据，教师选择实际课次并确认后才正式入库。`source_profile` 可为每个
-账号或数据源配置稳定 ID，不同运行档案的水位不可混用。
+具有中高反馈价值的消息段由“LLM 筛选”发布为
+`wcc.student-track-file.v1` 本地文件包。WCC 不在包内写 Student Track 学生 ID、
+课次、评分或业务记录；Student Track 从中立中转目录独立读取、重新匹配学生、提取
+沟通事实和证据，教师选择实际课次并确认后才正式入库。原
+`wcc.student-track-candidates.v1` 回环 API 保留为兼容回退。`source_profile`
+可为每个账号或数据源配置稳定 ID，不同运行档案的水位不可混用。
 
 “批量增量摘要”是附加工具，不参与候选消息包筛选或交付契约。它可筛选并选择最多
 50 个已归档会话。每个会话保存最后处理消息

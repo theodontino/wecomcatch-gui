@@ -114,7 +114,7 @@ test("item failure is quarantined while the queue continues and activity survive
         },
       });
     }
-    const deliveryMatch = path.match(/^\/api\/v1\/triage\/([^/]+)\/deliver$/);
+    const deliveryMatch = path.match(/^\/api\/v1\/handoff\/publish\/([^/]+)$/);
     if (deliveryMatch && request.method() === "POST") {
       const id = decodeURIComponent(deliveryMatch[1]);
       attempts.push(id);
@@ -139,10 +139,10 @@ test("item failure is quarantined while the queue continues and activity survive
           }),
         });
       }
-      item.status = "delivered";
+      item.status = "handoff_published";
       return route.fulfill({
         status: 200,
-        json: { status: "pending_review", drafts: [{ id: `draft-${id}` }] },
+        json: { status: "published", packageId: id },
       });
     }
     return route.fulfill({ status: 404, json: { detail: "unhandled test route" } });
@@ -150,18 +150,18 @@ test("item failure is quarantined while the queue continues and activity survive
 
   await page.goto("/#pipeline");
   await expect(page.getByRole("heading", { name: "三层消息入库流水线" })).toBeVisible();
-  await page.getByRole("button", { name: /02.*LLM 入库/ }).click();
-  await page.getByRole("checkbox", { name: /持续入库/ }).check();
-  await page.getByRole("button", { name: "开始持续入库" }).click();
+  await page.getByRole("button", { name: /02.*LLM 筛选/ }).click();
+  await page.getByRole("checkbox", { name: /持续筛选与发布/ }).check();
+  await page.getByRole("button", { name: "开始持续筛选" }).click();
   await page.getByRole("button", { name: /概览/ }).click();
-  const activeTask = page.getByRole("button", { name: /正在运行 LLM 入库/ });
+  const activeTask = page.getByRole("button", { name: /正在运行 LLM 筛选/ });
   await expect(activeTask).toBeVisible();
   await activeTask.click();
 
   await expect.poll(() => attempts).toEqual(["good-1", "bad-1", "good-2"]);
-  await expect(page.getByText("ST 入库失败")).toBeVisible();
+  await expect(page.getByText("转交失败")).toBeVisible();
   await expect(page.getByText(/原始消息不一致/)).toBeVisible();
   await page.getByRole("button", { name: "仅重试这一项" }).click();
   await expect.poll(() => attempts.filter((id) => id === "bad-1").length).toBe(2);
-  await expect(page.getByText("ST 入库失败")).toHaveCount(0);
+  await expect(page.getByText("转交失败")).toHaveCount(0);
 });

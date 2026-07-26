@@ -65,6 +65,7 @@ from .gui_database import (
     update_candidate_status,
 )
 from .gui_tasks import TASKS
+from .handoff import HandoffError, handoff_overview, publish_ready, publish_segment
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
 from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
@@ -280,6 +281,11 @@ class TriageRequest(BaseModel):
     packageIds: list[str] = Field(default_factory=list, max_length=100)
     afterWatermark: Optional[int] = Field(default=None, ge=0)
     limit: int = Field(default=100, ge=1, le=100)
+
+
+class HandoffPublishRequest(BaseModel):
+    segmentIds: list[str] = Field(default_factory=list, max_length=200)
+    limit: int = Field(default=100, ge=1, le=200)
 
 
 class RetiredArchiveRequest(BaseModel):
@@ -572,6 +578,43 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/triage")
     def triage_segments(status: str = ""):
         return list_triage_segments(status)
+
+    @app.get("/api/v1/handoff")
+    def local_handoff_overview():
+        return handoff_overview()
+
+    @app.post("/api/v1/handoff/publish")
+    def publish_local_handoff(request: HandoffPublishRequest):
+        try:
+            if request.segmentIds:
+                results = [publish_segment(segment_id) for segment_id in request.segmentIds]
+                return {
+                    "published": sum(item["status"] == "published" for item in results),
+                    "duplicates": sum(item["status"] == "duplicate" for item in results),
+                    "failed": 0,
+                    "items": results,
+                    "errors": [],
+                }
+            return publish_ready(request.limit)
+        except HandoffError as error:
+            raise HTTPException(409, {
+                "code": error.code,
+                "scope": "item",
+                "retryable": error.code != "package_conflict",
+                "message": str(error),
+            }) from error
+
+    @app.post("/api/v1/handoff/publish/{segment_id}")
+    def publish_local_handoff_segment(segment_id: str):
+        try:
+            return publish_segment(segment_id)
+        except HandoffError as error:
+            raise HTTPException(409, {
+                "code": error.code,
+                "scope": "item",
+                "retryable": error.code != "package_conflict",
+                "message": str(error),
+            }) from error
 
     @app.get("/api/v1/triage/progress")
     def triage_progress():

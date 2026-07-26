@@ -51,7 +51,8 @@ WeCom source profile
   -> system/ad/no-body filtering
   -> feedback-value triage and minimal supporting message IDs
   -> wcc.candidate-message-package.v1
-  -> downstream API consumer
+  -> local relay package + SHA-256 completion marker
+  -> downstream consumer + privacy-safe receipt
 ```
 
 For StudentTrack, the GUI pipeline is deliberately staged: a deterministic roster
