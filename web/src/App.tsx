@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type Json = Record<string, any>;
-type Page = "overview" | "sync" | "conversations" | "packages" | "pipeline" | "handoff" | "summaries" | "reports" | "settings" | "about";
+type Page = "overview" | "sync" | "conversations" | "handoff" | "exceptions" | "summaries" | "reports" | "settings" | "about" | "tools";
 
 const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
   { id: "overview", label: "概览", glyph: "◇" },
   { id: "sync", label: "同步与日志", glyph: "↻", group: "工作流" },
   { id: "conversations", label: "会话", glyph: "▱" },
-  { id: "packages", label: "候选消息包", glyph: "⌁" },
-  { id: "pipeline", label: "处理流水线", glyph: "⇥" },
+  { id: "exceptions", label: "异常中心", glyph: "△" },
   { id: "handoff", label: "中转仓库", glyph: "⇄" },
   { id: "summaries", label: "批量增量摘要", glyph: "≋", group: "附加工具" },
   { id: "reports", label: "日报与周报", glyph: "▤" },
@@ -93,11 +92,12 @@ function App() {
   const content = page === "overview" ? <Overview onNavigate={setPage} />
     : page === "sync" ? <SyncPage notify={notify} />
     : page === "conversations" ? <Conversations />
-    : page === "packages" ? <MessagePackages />
+    : page === "exceptions" ? <ExceptionsPage notify={notify} />
     : page === "handoff" ? <HandoffPage notify={notify} />
     : page === "summaries" ? <Summaries notify={notify} />
     : page === "reports" ? <Reports notify={notify} />
-    : page === "settings" ? <Settings notify={notify} />
+    : page === "settings" ? <Settings notify={notify} onNavigate={setPage as (page: string) => void} />
+    : page === "tools" ? <ToolsDiagnostics notify={notify} onNavigate={setPage as (page: string) => void} onPipelineActivity={setPipelineActivity} />
     : <About />;
 
   return <div className="app-shell">
@@ -123,10 +123,7 @@ function App() {
       />}
       <div className="page">
         {!ready ? <Loading /> : <>
-          <div className={page === "pipeline" ? "persistent-route" : "persistent-route hidden"}>
-            <Pipeline notify={notify} onActivityChange={setPipelineActivity} />
-          </div>
-          {page !== "pipeline" && content}
+          {content}
         </>}
       </div>
     </main>
@@ -213,7 +210,7 @@ function Overview({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const conversations = data.archive?.conversations ?? {};
   const latestTask = data.tasks?.[0];
   return <>
-    <PageTitle eyebrow="WCC 理想工作流" title="把散落的企微消息，变成下游可直接处理的信息流" description="WeComCatch 负责采集、整理和减负：发现新增消息，保存可追溯原文，完成去重、切段与基础过滤，再交付通用候选消息包。" action={<div className="button-row"><button className="secondary" onClick={() => onNavigate("packages")}>查看候选包</button><button className="primary" onClick={() => onNavigate("sync")}>立即同步 <span>→</span></button></div>} />
+    <PageTitle eyebrow="WCC 理想工作流" title="把散落的企微消息，变成下游可直接处理的信息流" description="WeComCatch 负责采集、整理和减负：发现新增消息，保存可追溯原文，完成去重、切段与基础过滤，再交付通用候选消息包。" action={<div className="button-row"><button className="secondary" onClick={() => onNavigate("tools")}>查看诊断页</button><button className="primary" onClick={() => onNavigate("sync")}>立即同步 <span>→</span></button></div>} />
     <section className="core-answer card"><div><span className="eyebrow">一句话理解</span><h2>WCC 是企业微信消息的本机整理与对齐层</h2><p>输入是企业微信原始消息，输出是去重、按时间切段、经过语义减负并按唯一精确姓名对齐的候选包。业务事实、课次和正式入库仍由 StudentTrack 负责。</p></div><div className="contract-stamp"><span>核心输出</span><strong>{data.packageContract||'wcc.candidate-message-package.v2'}</strong><small>{data.source?.label||'本机企业微信'} · 可追溯消息 ID</small></div></section>
     <section className="ideal-flow card">
       <div className="card-head"><div><span className="eyebrow">从左到右的一条主链</span><h2>一次理想工作流</h2></div><Pill tone="green">无自动外发</Pill></div>
@@ -224,7 +221,7 @@ function Overview({ onNavigate }: { onNavigate: (page: Page) => void }) {
         <span className="flow-arrow">→</span>
         <button className="workflow-stage" onClick={()=>onNavigate('conversations')}><span className="stage-number">03</span><div className="stage-icon">≡</div><strong>归档与整理</strong><p>保留原文、发送者、时间、消息 ID；去重并按会话时间切段。</p><small>{data.archive.messages??0} 条可追溯消息</small></button>
         <span className="flow-arrow">→</span>
-        <button className="workflow-stage" onClick={()=>onNavigate('packages')}><span className="stage-number">04</span><div className="stage-icon">⇥</div><strong>交付候选消息包</strong><p>排除系统通知、广告和无正文内容，用通用信号降低噪音。</p><small>API + 增量水位 + 内容指纹</small></button>
+        <button className="workflow-stage" onClick={()=>onNavigate('tools')}><span className="stage-number">04</span><div className="stage-icon">⇥</div><strong>交付候选消息包</strong><p>排除系统通知、广告和无正文内容，用通用信号降低噪音。</p><small>在「高级诊断 → 候选消息包」冷处理查看</small></button>
       </div>
       <div className="downstream-lane"><span>WCC 对齐后下游接手</span><strong>StudentTrack</strong><p>业务提取 → 证据校验 → 课次选择 → 教师复核 → 沟通记录 / 学生画像 / VPS 证据 / AI 反馈</p></div>
     </section>
@@ -1261,10 +1258,10 @@ function Mappings({ notify }: { notify: (x: string) => void }) {
 }
 
 function Summaries({ notify }: { notify: (x: string) => void }) {
-  const [targets,setTargets]=useState<Json[]>([]); const [settings,setSettings]=useState<Json>({}); const [selected,setSelected]=useState<string[]>([]); const [query,setQuery]=useState(''); const [scope,setScope]=useState('new'); const [fromDate,setFromDate]=useState(''); const [toDate,setToDate]=useState(''); const [force,setForce]=useState(false); const [ack,setAck]=useState(false); const [plan,setPlan]=useState<Json|null>(null); const [task,setTask]=useState<Json|null>(null);
-  const refresh=()=>Promise.all([api('/api/v1/summaries/targets?limit=500'),api('/api/v1/settings'),api('/api/v1/overview')]).then(([t,s,o])=>{setTargets(t);setSettings({...s.model,keychainConfigured:s.keychainConfigured,authenticationRequired:s.modelAuthenticationRequired});const running=(o.tasks||[]).find((x:Json)=>x.command==='summarize-batch'&&x.status==='running');if(running)setTask(running)});
-  useEffect(()=>{refresh();const source=new EventSource('/api/v1/events');source.addEventListener('task',(event)=>{const next=JSON.parse((event as MessageEvent).data);if(next.command==='summarize-batch'){setTask(next);if(next.status!=='running')refresh()}});return()=>source.close()},[]);
-  const filtered=targets.filter(item=>{const hay=`${item.conversationTitle} ${item.subtitle||''}`.toLowerCase();const day=(item.lastMessageAt||'').slice(0,10);return hay.includes(query.toLowerCase())&&(scope!=='new'||item.newMessageCount>0)&&(!fromDate||day>=fromDate)&&(!toDate||day<=toDate)});
+  const [targets,setTargets]=useState<Json[]>([]); const [settings,setSettings]=useState<Json>({}); const [selected,setSelected]=useState<string[]>([]); const [query,setQuery]=useState(''); const [scope,setScope]=useState('feedback_only'); const [fromDate,setFromDate]=useState(''); const [toDate,setToDate]=useState(''); const [force,setForce]=useState(false); const [ack,setAck]=useState(false); const [plan,setPlan]=useState<Json|null>(null); const [task,setTask]=useState<Json|null>(null); const [scopeOptions,setScopeOptions]=useState<Json[]>([]);
+  const refresh=()=>Promise.all([api(`/api/v1/summaries/targets?limit=500&scope=${encodeURIComponent(scope)}`),api('/api/v1/settings'),api('/api/v1/overview')]).then(([t,s,o])=>{setTargets(t.items||t);setScopeOptions(t.validScopes||[]);setSettings({...s.model,keychainConfigured:s.keychainConfigured,authenticationRequired:s.modelAuthenticationRequired});const running=(o.tasks||[]).find((x:Json)=>x.command==='summarize-batch'&&x.status==='running');if(running)setTask(running)});
+  useEffect(()=>{refresh();const source=new EventSource('/api/v1/events');source.addEventListener('task',(event)=>{const next=JSON.parse((event as MessageEvent).data);if(next.command==='summarize-batch'){setTask(next);if(next.status!=='running')refresh()}});return()=>source.close()},[scope]);
+  const filtered=targets.filter(item=>{const hay=`${item.conversationTitle} ${item.subtitle||''}`.toLowerCase();const day=(item.lastMessageAt||'').slice(0,10);return hay.includes(query.toLowerCase())&&(scope==='all'||item.newMessageCount>0||item.inScope)&&(!fromDate||day>=fromDate)&&(!toDate||day<=toDate)});
   const visibleTargets=filtered.slice(0,100);
   const toggle=(id:string)=>setSelected(old=>old.includes(id)?old.filter(x=>x!==id):old.length>=50?(notify('每批最多 50 个会话'),old):[...old,id]);
   const selectVisible=()=>setSelected(filtered.slice(0,50).map(x=>x.conversationId));
@@ -1272,19 +1269,21 @@ function Summaries({ notify }: { notify: (x: string) => void }) {
   const start=async()=>{if(!selected.length)return notify('请先选择会话');if(!settings.cloudModelEnabled)return notify('请先在设置中启用模型');if(settings.authenticationRequired&&!settings.keychainConfigured)return notify('远端模型需要先配置 Keychain 密钥');if(!ack)return notify('请确认本批消息正文的数据边界');try{const next=await api('/api/v1/summaries/batch',{method:'POST',body:JSON.stringify({conversationIds:selected,force,startDate:fromDate,acknowledgeExternalData:ack})});setTask(next);notify(`已启动 ${selected.length} 个会话的增量摘要`)}catch(e:any){notify(e.message)}};
   const retryFailures=()=>{const ids=(task?.failures||[]).map((x:Json)=>x.conversationId).slice(0,50);setSelected(ids);setPlan(null);notify(`已重新选择 ${ids.length} 个失败会话`)};
   const selectedMessages=targets.filter(x=>selected.includes(x.conversationId)).reduce((sum,x)=>sum+(x.newMessageCount||0),0);
+  const scopeLabels: Record<string, string> = { feedback_only: "仅反馈相关", important: "全部重要内容", all: "完整会话" };
   return <><PageTitle eyebrow="附加工具 · 不进入交付契约" title="批量增量摘要" description="可选地按会话水位摘要新增消息；它不参与候选消息包筛选，也不承担 StudentTrack 业务提取。" action={<div className="button-row"><button className="secondary" onClick={preview}>影响预览</button><button className="warning" disabled={task?.status==='running'} onClick={start}>{task?.status==='running'?'摘要运行中…':'启动所选摘要'}</button></div>} />
     <div className="amber-banner"><span>!</span><div><strong>批量模型调用</strong><p>正文只在你启动后发送到已配置服务。失败策略为继续处理其余会话；每批最多 50 个会话，可单独重试失败项。</p></div></div>
-    <div className="summary-layout"><section className="card summary-picker"><div className="summary-filters"><div className="search"><span>⌕</span><input placeholder="搜索会话" value={query} onChange={e=>setQuery(e.target.value)}/></div><select value={scope} onChange={e=>setScope(e.target.value)}><option value="new">仅有新增消息</option><option value="all">全部已归档会话</option></select><input type="date" value={fromDate} onChange={e=>{setFromDate(e.target.value);setPlan(null)}} title="首次摘要起始日期；同时过滤会话"/><input type="date" value={toDate} onChange={e=>setToDate(e.target.value)} title="会话筛选结束日期"/></div><div className="batch-bar"><label><input type="checkbox" checked={filtered.length>0&&selected.length===Math.min(filtered.length,50)} onChange={()=>selected.length?setSelected([]):selectVisible()}/> 已选 {selected.length} / 50</label><span>显示 {visibleTargets.length} / {filtered.length} 个结果 · {selectedMessages} 条待处理消息</span></div><div className="summary-targets">{visibleTargets.map(item=><label className={`summary-target ${selected.includes(item.conversationId)?'selected':''}`} key={item.conversationId}><input type="checkbox" checked={selected.includes(item.conversationId)} onChange={()=>toggle(item.conversationId)}/><div><strong>{item.conversationTitle||'未命名会话'}</strong><p>{item.summary?.summary||item.subtitle||'尚无摘要'}</p><small>{item.messageCount} 条归档消息 · 水位 {item.watermarkSequence} · {item.lastMessageAt||'时间未知'}</small></div><Pill tone={item.newMessageCount?'amber':'green'}>{item.newMessageCount?`${item.newMessageCount} 条新增`:'已追平'}</Pill></label>)}{!filtered.length&&<Empty title="没有符合条件的会话" body="调整增量或日期筛选条件。"/>}</div></section>
+    <div className="summary-layout"><section className="card summary-picker"><div className="summary-filters"><div className="search"><span>⌕</span><input placeholder="搜索会话" value={query} onChange={e=>setQuery(e.target.value)}/></div><label className="inline-scope">有效消息池<select value={scope} onChange={e=>setScope(e.target.value)}>{(scopeOptions.length?scopeOptions:['feedback_only','important','all']).map((option:any)=><option key={option} value={option}>{scopeLabels[option] || option}</option>)}</select></label><input type="date" value={fromDate} onChange={e=>{setFromDate(e.target.value);setPlan(null)}} title="首次摘要起始日期；同时过滤会话"/><input type="date" value={toDate} onChange={e=>setToDate(e.target.value)} title="会话筛选结束日期"/></div><div className="batch-bar"><label><input type="checkbox" checked={filtered.length>0&&selected.length===Math.min(filtered.length,50)} onChange={()=>selected.length?setSelected([]):selectVisible()}/> 已选 {selected.length} / 50</label><span>显示 {visibleTargets.length} / {filtered.length} 个结果 · {selectedMessages} 条待处理消息 · 数据范围 {scopeLabels[scope] || scope}</span></div><div className="summary-targets">{visibleTargets.map(item=><label className={`summary-target ${selected.includes(item.conversationId)?'selected':''}`} key={item.conversationId}><input type="checkbox" checked={selected.includes(item.conversationId)} onChange={()=>toggle(item.conversationId)}/><div><strong>{item.conversationTitle||'未命名会话'}</strong><p>{item.summary?.summary||item.subtitle||'尚无摘要'}</p><small>{item.messageCount} 条归档消息 · 水位 {item.watermarkSequence} · {item.lastMessageAt||'时间未知'}{item.decision?` · ${item.decision}`:''}</small></div><Pill tone={item.newMessageCount?'amber':'green'}>{item.newMessageCount?`${item.newMessageCount} 条新增`:'已追平'}</Pill></label>)}{!filtered.length&&<Empty title="没有符合条件的会话" body={`当前数据范围为「${scopeLabels[scope] || scope}」，调整范围或日期筛选条件。`}/>}</div></section>
       <aside className="card summary-impact"><div className="card-head"><div><span className="eyebrow">调用影响</span><h2>本批计划</h2></div><Pill tone={settings.cloudModelEnabled?'amber':'neutral'}>{settings.cloudModelEnabled?'模型已启用':'模型关闭'}</Pill></div>{plan?<><div className="contract-stats"><span><strong>{plan.conversationCount}</strong> 会话</span><span><strong>{plan.items.reduce((n:number,x:Json)=>n+x.pendingMessageCount,0)}</strong> 消息</span><span><strong>{plan.estimatedModelCalls}</strong> 预计调用</span></div><div className="plan-items">{plan.items.map((x:Json)=><div key={x.conversationId}><span>{x.conversationTitle}</span><strong>{x.pendingMessageCount} 条 · {x.estimatedModelCalls} 次{x.invalidationReason?' · 重建':''}</strong></div>)}</div></>:<Empty title="尚未预览" body="先选择会话，再检查消息数量、重建状态和预计模型调用量。"/>}<label className="check-row"><input type="checkbox" checked={force} onChange={e=>{setForce(e.target.checked);setPlan(null)}}/><div><strong>强制从头重建</strong><p>忽略当前水位并创建新摘要版本；高影响操作。</p></div></label><label className="check-row"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/><div><strong>确认外部数据边界</strong><p>本批所选消息正文可能发送到已配置的模型服务。</p></div></label>{task&&<div className="summary-task"><div><strong>{task.phase}</strong><span>{task.progress}%</span></div><div className="progress"><i style={{width:`${task.progress}%`}}/></div><p>完成 {task.completedCount||0} · 失败 {task.failedCount||0} · 其余继续</p>{task.failures?.length>0&&<button className="warning full" onClick={retryFailures}>重新选择失败项</button>}</div>}</aside></div>
   </>;
 }
 
 function Reports({notify}:{notify:(x:string)=>void}) {
-  const today=new Date().toLocaleDateString('sv-SE'); const [periodType,setPeriodType]=useState('daily'); const [anchorDate,setAnchorDate]=useState(today); const [items,setItems]=useState<Json[]>([]); const [selected,setSelected]=useState<Json|null>(null);
+  const today=new Date().toLocaleDateString('sv-SE'); const [periodType,setPeriodType]=useState('daily'); const [anchorDate,setAnchorDate]=useState(today); const [items,setItems]=useState<Json[]>([]); const [selected,setSelected]=useState<Json|null>(null); const [scope,setScope]=useState('feedback_only'); const [scopeOptions,setScopeOptions]=useState<Json[]>([]);
   const refresh=()=>api('/api/v1/reports').then((data)=>{setItems(data);setSelected((old:Json|null)=>old?data.find((x:Json)=>x.id===old.id)||data[0]||null:data[0]||null)});useEffect(()=>{refresh()},[]);
-  const generate=async()=>{try{const report=await api('/api/v1/reports',{method:'POST',body:JSON.stringify({periodType,anchorDate})});setSelected(report);await refresh();notify(`${periodType==='daily'?'日报':'周报'}已生成，未发生额外模型调用`)}catch(e:any){notify(e.message)}};
+  const generate=async()=>{try{const report=await api(`/api/v1/reports?scope=${encodeURIComponent(scope)}`,{method:'POST',body:JSON.stringify({periodType,anchorDate})});setSelected(report);await refresh();notify(`${periodType==='daily'?'日报':'周报'}已生成，未发生额外模型调用`)}catch(e:any){notify(e.message)}};
   const exportReport=async()=>{if(!selected)return;try{const result=await api(`/api/v1/reports/${encodeURIComponent(selected.id)}/export`,{method:'POST',body:'{}'});notify(`已导出：${result.markdownPath}`)}catch(e:any){notify(e.message)}};
-  return <><PageTitle eyebrow="附加工具 · 确定性聚合" title="日报与周报" description="从可选增量摘要聚合，不额外调用模型，也不进入候选消息包或 StudentTrack 业务链。" action={<button className="primary" onClick={generate}>生成报表</button>}/><div className="report-controls card"><label>周期<select value={periodType} onChange={e=>setPeriodType(e.target.value)}><option value="daily">日报</option><option value="weekly">周报（周一开始）</option></select></label><label>锚点日期<input type="date" value={anchorDate} onChange={e=>setAnchorDate(e.target.value)}/></label><div><strong>数据口径</strong><p>只纳入消息时间落在周期内的增量摘要版本。</p></div></div><div className="report-layout"><section className="card report-list"><div className="card-head"><div><span className="eyebrow">历史报表</span><h2>{items.length} 份</h2></div></div>{items.map(item=><button className={selected?.id===item.id?'selected':''} key={item.id} onClick={()=>setSelected(item)}><div><strong>{item.title}</strong><small>{item.summaryIds.length} 个摘要版本 · {new Date(item.createdAt).toLocaleString()}</small></div><Pill tone="blue">{item.periodType==='daily'?'日报':'周报'}</Pill></button>)}{!items.length&&<Empty title="还没有报表" body="先完成至少一轮增量摘要，再生成日报或周报。"/>}</section><section className="card report-preview"><div className="card-head"><div><span className="eyebrow">Markdown 预览</span><h2>{selected?.title||'选择报表'}</h2></div><button className="secondary" disabled={!selected} onClick={exportReport}>导出 Markdown + JSON</button></div>{selected?<pre>{selected.contentMarkdown}</pre>:<Empty title="没有可预览内容" body="左侧选择或生成一份报表。"/>}</section></div></>;
+  const scopeLabels: Record<string, string> = { feedback_only: "仅反馈相关", important: "全部重要内容", all: "完整会话" };
+  return <><PageTitle eyebrow="附加工具 · 确定性聚合" title="日报与周报" description="从可选增量摘要聚合，不额外调用模型，也不进入候选消息包或 StudentTrack 业务链。" action={<button className="primary" onClick={generate}>生成报表</button>}/><div className="report-controls card"><label>周期<select value={periodType} onChange={e=>setPeriodType(e.target.value)}><option value="daily">日报</option><option value="weekly">周报（周一开始）</option></select></label><label>锚点日期<input type="date" value={anchorDate} onChange={e=>setAnchorDate(e.target.value)}/></label><label>有效消息池<select value={scope} onChange={e=>setScope(e.target.value)}>{(scopeOptions.length?scopeOptions:['feedback_only','important','all']).map((option:any)=><option key={option} value={option}>{scopeLabels[option] || option}</option>)}</select></label><div><strong>数据口径</strong><p>只纳入消息时间落在周期内、且属于「{scopeLabels[scope] || scope}」的增量摘要版本。</p></div></div><div className="report-layout"><section className="card report-list"><div className="card-head"><div><span className="eyebrow">历史报表</span><h2>{items.length} 份</h2></div></div>{items.map(item=><button className={selected?.id===item.id?'selected':''} key={item.id} onClick={()=>setSelected(item)}><div><strong>{item.title}</strong><small>{item.summaryIds.length} 个摘要版本 · {item.scope ? scopeLabels[item.scope] || item.scope : '反馈相关'} · {new Date(item.createdAt).toLocaleString()}</small></div><Pill tone="blue">{item.periodType==='daily'?'日报':'周报'}</Pill></button>)}{!items.length&&<Empty title="还没有报表" body="先完成至少一轮增量摘要，再生成日报或周报。"/>}</section><section className="card report-preview"><div className="card-head"><div><span className="eyebrow">Markdown 预览</span><h2>{selected?.title||'选择报表'}</h2></div><button className="secondary" disabled={!selected} onClick={exportReport}>导出 Markdown + JSON</button></div>{selected?<pre>{selected.contentMarkdown}</pre>:<Empty title="没有可预览内容" body="左侧选择或生成一份报表。"/>}</section></div></>;
 }
 
 function Extract({ notify }: { notify: (x: string) => void }) {
@@ -1318,7 +1317,200 @@ function ExportPage({notify}:{notify:(x:string)=>void}) {
   </>;
 }
 
-function Settings({notify}:{notify:(x:string)=>void}) {
+function ExceptionsPage({ notify }: { notify: (x: string) => void }) {
+  const [data, setData] = useState<Json | null>(null);
+  const [activeCategory, setActiveCategory] = useState<string>("needs_human");
+  const [activeScope, setActiveScope] = useState<string>("active");
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [busy, setBusy] = useState<string>("");
+
+  const refresh = (category = activeCategory, scope = activeScope) => {
+    return api(`/api/v1/exceptions?category=${encodeURIComponent(category)}&scope=${encodeURIComponent(scope)}&limit=200`)
+      .then(setData)
+      .catch((error) => notify(error.message));
+  };
+  useEffect(() => { refresh(activeCategory, activeScope); }, [activeCategory, activeScope]);
+
+  const counts = data?.counts || {};
+  const items = data?.items || [];
+  const labels = data?.labels || {};
+  const filtered = items.filter((item: Json) => {
+    const hay = `${item.title || ""} ${item.conversationId || ""} ${(item.students || []).map((s: Json) => s.name).join(" ")}`.toLowerCase();
+    return hay.includes(query.toLowerCase());
+  });
+
+  const toggle = (id: string) => setSelected((old) => old.includes(id) ? old.filter((x) => x !== id) : old.length < 200 ? [...old, id] : (notify("单批最多 200 项"), old));
+  const selectVisible = () => setSelected(filtered.slice(0, 200).map((x: Json) => x.id));
+  const clearSelection = () => setSelected([]);
+
+  const call = (path: string, ids: string[], body: Json = {}) => {
+    const target = ids.length === 1 ? `/api/v1/exceptions/${encodeURIComponent(ids[0])}/${path}` : `/api/v1/exceptions/${path}`;
+    const method = ids.length === 1 ? "POST" : "POST";
+    const payload = ids.length === 1 ? body : { ...body, segmentIds: ids };
+    return api(target, { method, body: JSON.stringify(payload) });
+  };
+
+  const runAction = async (action: string) => {
+    if (!selected.length) return notify("请先勾选要处理的项目");
+    setBusy(action);
+    try {
+      await call(action, selected);
+      notify(`已对 ${selected.length} 项执行「${action}」`);
+      setSelected([]);
+      await refresh();
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runOne = async (id: string, action: string) => {
+    setBusy(`${action}:${id}`);
+    try {
+      await call(action, [id]);
+      await refresh();
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const categoryKeys: string[] = ["needs_human", "retryable", "trash", "system_blocking"];
+  const scopeLabels: Record<string, string> = { active: "处理中", trashed: "已归档", deferred: "已暂缓", all: "全部" };
+  const isTrashScope = activeScope === "trashed";
+  const isDeferredScope = activeScope === "deferred";
+
+  return <>
+    <PageTitle
+      eyebrow="v0.3.0 异常处理"
+      title="异常中心"
+      description="把确定性初筛、LLM 筛选和中转发布三类失败统一成四个分类。所有动作都可撤销；归档不会删除原始消息。"
+    />
+    <div className="exception-toolbar card">
+      <div className="exception-categories">
+        {categoryKeys.map((key) => (
+          <button
+            key={key}
+            className={`exception-category ${activeCategory === key ? "active" : ""} ${key}`}
+            onClick={() => { setActiveCategory(key); setSelected([]); }}
+          >
+            <span className="exception-category-count">{counts[key] || 0}</span>
+            <strong>{labels[key] || key}</strong>
+            <small>{data && activeCategory === key ? "当前分类" : "切换查看"}</small>
+          </button>
+        ))}
+      </div>
+      <div className="exception-toolbar-row">
+        <div className="search"><span>⌕</span><input placeholder="搜索会话、学生或 conversation id" value={query} onChange={(event) => setQuery(event.target.value)} /></div>
+        <label className="inline-scope">可见范围
+          <select value={activeScope} onChange={(event) => { setActiveScope(event.target.value); setSelected([]); }}>
+            {Object.entries(scopeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
+        <div className="exception-actions">
+          {activeCategory === "needs_human" && <>
+            <button className="secondary" disabled={!selected.length || !!busy} onClick={() => runAction("defer")}>暂缓所选</button>
+            <button className="warning" disabled={!selected.length || !!busy} onClick={() => runAction("trash")}>归档到垃圾桶</button>
+          </>}
+          {activeCategory === "retryable" && <>
+            <button className="secondary" disabled={!selected.length || !!busy} onClick={() => runAction("defer")}>暂缓所选</button>
+            <button className="warning" disabled={!selected.length || !!busy} onClick={() => runAction("trash")}>归档到垃圾桶</button>
+          </>}
+          {activeCategory === "trash" && <>
+            <button className="primary" disabled={!selected.length || !!busy} onClick={() => runAction("restore")}>撤销归档</button>
+          </>}
+          {activeCategory === "system_blocking" && <>
+            <button className="secondary" disabled={!selected.length || !!busy} onClick={() => runAction("defer")}>暂缓所选</button>
+          </>}
+          {isDeferredScope && <button className="primary" disabled={!selected.length || !!busy} onClick={() => runAction("resume")}>恢复所选</button>}
+          {isTrashScope && <button className="primary" disabled={!selected.length || !!busy} onClick={() => runAction("restore")}>恢复所选</button>}
+        </div>
+      </div>
+    </div>
+    <div className="batch-bar">
+      <label>
+        <input
+          type="checkbox"
+          checked={filtered.length > 0 && selected.length === Math.min(200, filtered.length)}
+          onChange={() => selected.length ? clearSelection() : selectVisible()}
+        />
+        已选 {selected.length} / {Math.min(200, filtered.length)}
+      </label>
+      <span>共 {data?.total ?? 0} 项 · 数据范围 {scopeLabels[activeScope] || activeScope}{busy ? ` · 正在执行 ${busy.split(":")[0]} …` : ""}</span>
+    </div>
+    {filtered.length ? <div className="exception-list">{filtered.map((item: Json) => {
+      const isDeferred = Boolean(item.deferredAt);
+      const isTrashed = Boolean(item.trashedAt);
+      return <article className={`exception-item ${selected.includes(item.id) ? "selected" : ""} ${item.category}`} key={item.id}>
+        <input type="checkbox" checked={selected.includes(item.id)} onChange={() => toggle(item.id)} />
+        <div className="exception-item-main">
+          <div className="exception-item-head">
+            <Pill tone={item.category === "needs_human" ? "amber" : item.category === "retryable" ? "blue" : item.category === "trash" ? "neutral" : "amber"}>
+              {labels[item.category] || item.category}
+            </Pill>
+            <strong>{item.title || "未命名会话"}</strong>
+            <span>·</span>
+            <span>{item.stage || "人工处理例外"}</span>
+            {isTrashed && <Pill tone="neutral">已归档 {item.trashedAt ? new Date(item.trashedAt).toLocaleString() : ""}</Pill>}
+            {isDeferred && <Pill tone="amber">已暂缓 {item.deferredAt ? new Date(item.deferredAt).toLocaleString() : ""}</Pill>}
+            <span className="exception-item-error">{item.errorCode || ""}</span>
+          </div>
+          <p className="exception-item-action">{item.recommendedAction}</p>
+          <div className="exception-item-meta">
+            <span>{(item.students || []).map((s: Json) => s.name).join("、") || "无关联学生"}</span>
+            {(item.unmatchedStudentNames || []).map((name: string) => <Pill tone="amber" key={name}>未入库：{name}</Pill>)}
+            <span>{item.messageCount || 0} 条消息</span>
+            <small>更新 {item.updatedAt ? new Date(item.updatedAt).toLocaleString() : "—"}</small>
+          </div>
+          {(item.reasonCodes || []).length > 0 && <div className="exception-item-reasons">{(item.reasonCodes || []).slice(0, 4).map((code: string) => <Pill key={code}>{code}</Pill>)}</div>}
+        </div>
+        <div className="exception-item-actions">
+          {!isTrashed && <button className="secondary" disabled={!!busy} onClick={() => runOne(item.id, isDeferred ? "resume" : "defer")}>{isDeferred ? "恢复" : "暂缓"}</button>}
+          {!isTrashed && <button className="warning" disabled={!!busy} onClick={() => runOne(item.id, "trash")}>归档到垃圾桶</button>}
+          {isTrashed && <button className="primary" disabled={!!busy} onClick={() => runOne(item.id, "restore")}>撤销归档</button>}
+        </div>
+      </article>;
+    })}</div> : <Empty title="当前没有需要处理的项目" body={activeCategory === "needs_human" ? "所有需要人工确认的内容都已处理完成。" : activeCategory === "retryable" ? "没有暂时性失败；可稍后再看。" : activeCategory === "trash" ? "垃圾桶是空的。" : "系统运行正常，没有阻塞性故障。"} />}
+  </>;
+}
+
+function ToolsDiagnostics({ notify, onNavigate, onPipelineActivity }: { notify: (x: string) => void; onNavigate: (page: string) => void; onPipelineActivity: (activity: Json | null) => void }) {
+  const [view, setView] = useState<"overview" | "packages" | "pipeline">("overview");
+  return <>
+    <PageTitle eyebrow="高级 · 冷处理" title="诊断与冷处理工具" description="这些页面主要用于冷处理：候选消息包和处理流水线平时不需要进入主工作流；当某次例外卡住排查时再到这里查看。" />
+    <div className="tools-tabs card">
+      <button className={`tools-tab ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}>
+        <strong>概览</strong><small>从哪开始排查</small>
+      </button>
+      <button className={`tools-tab ${view === "packages" ? "active" : ""}`} onClick={() => setView("packages")}>
+        <strong>候选消息包</strong><small>等待花名册门控的原始消息段</small>
+      </button>
+      <button className={`tools-tab ${view === "pipeline" ? "active" : ""}`} onClick={() => setView("pipeline")}>
+        <strong>处理流水线</strong><small>三层消息入库工作台</small>
+      </button>
+    </div>
+    {view === "overview" && <div className="tools-overview card">
+      <div className="card-head"><div><span className="eyebrow">何时来这</span><h2>大多数工作流不需要进入这里</h2></div></div>
+      <ul>
+        <li><b>遇到需要逐条排查的失败：</b>先到「异常中心」批量暂缓或归档；只有当某条特别卡住需要查看完整流水线状态时再打开「处理流水线」。</li>
+        <li><b>想看原始消息段：</b>使用「候选消息包」按会话和上海时区浏览；这里只做确定性清洗，不进入下游交付。</li>
+        <li><b>回到主工作流：</b>点击左侧「会话」「中转仓库」「日报与周报」继续日常交付。</li>
+      </ul>
+      <div className="tools-overview-actions">
+        <button className="secondary" onClick={() => onNavigate("exceptions")}>打开异常中心 →</button>
+        <button className="secondary" onClick={() => setView("packages")}>查看候选消息包 →</button>
+        <button className="secondary" onClick={() => setView("pipeline")}>查看处理流水线 →</button>
+      </div>
+    </div>}
+    {view === "packages" && <div className="card"><MessagePackages /></div>}
+    {view === "pipeline" && <div className="card pipeline-card-host"><Pipeline notify={notify} onActivityChange={onPipelineActivity} /></div>}
+  </>;
+}
+
+function Settings({ notify, onNavigate }: { notify: (x: string) => void; onNavigate: (page: string) => void }) {
   const [data,setData]=useState<Json|null>(null); const [apiKey,setApiKey]=useState(''); const [profileKey,setProfileKey]=useState(''); const [integrationToken,setIntegrationToken]=useState(''); const [deleteConfirmation,setDeleteConfirmation]=useState(''); const [profile,setProfile]=useState<Json>({id:'triage-local',name:'轻量初筛',baseUrl:'http://127.0.0.1:1234/v1',model:'',location:'local',enabled:true,timeoutSeconds:60,reasoningEffort:'none'}); useEffect(()=>{api('/api/v1/settings').then(setData)},[]); if(!data)return<Loading/>; const model=data.model; const privacy=data.privacy; const policy=data.conversationPolicy; const studentTrack=data.studentTrack; const rosterPolicy=data.rosterPolicy;
   const change=(group:string,key:string,value:any)=>setData({...data,[group]:{...data[group],[key]:value}}); const save=async()=>{try{await api('/api/v1/settings',{method:'POST',body:JSON.stringify({...model,...privacy})});if(apiKey){await api('/api/v1/settings/model-key',{method:'POST',body:JSON.stringify({apiKey})});setApiKey('');setData({...data,keychainConfigured:true})}notify('设置已保存在 WCC 本机数据库')}catch(e:any){notify(e.message)}};
   const exportPrivate=async()=>{try{const result=await api('/api/v1/privacy/export',{method:'POST',body:'{}'});notify(`WCC 数据已导出：${result.path}`)}catch(e:any){notify(e.message)}};
@@ -1328,7 +1520,7 @@ function Settings({notify}:{notify:(x:string)=>void}) {
   const saveStudentTrack=async()=>{try{const saved=await api('/api/v1/settings/student-track',{method:'POST',body:JSON.stringify({...studentTrack,token:integrationToken})});setData({...data,studentTrack:saved});setIntegrationToken('');notify('StudentTrack 本机 API 已配置')}catch(e:any){notify(e.message)}};
   const saveRosterPolicy=async()=>{try{const saved=await api('/api/v1/settings/roster-policy',{method:'POST',body:JSON.stringify(rosterPolicy)});setData({...data,rosterPolicy:saved});notify('花名册白名单与刷新策略已保存')}catch(e:any){notify(e.message)}};
   const lines=(value:string[])=>value.join('\n'); const parseLines=(value:string)=>value.split('\n').map(x=>x.trim()).filter(Boolean);
-  return <><PageTitle eyebrow="本机配置" title="设置与隐私" description="WCC 独立管理路径、保留策略与模型边界；密钥不进入配置导出。" action={<button className="primary" onClick={save}>保存设置</button>} />
+  return <><PageTitle eyebrow="本机配置" title="设置与隐私" description="WCC 独立管理路径、保留策略与模型边界；密钥不进入配置导出。" action={<div className="button-row"><button className="secondary" onClick={() => onNavigate("tools")}>打开高级诊断</button><button className="primary" onClick={save}>保存设置</button></div>} />
     <div className="settings-grid"><section className="card settings-card"><div className="card-head"><div><span className="eyebrow">附加工具模型</span><h2>OpenAI-compatible</h2></div><label className="switch"><input type="checkbox" checked={model.cloudModelEnabled} onChange={e=>change('model','cloudModelEnabled',e.target.checked)}/><i/></label></div>{model.cloudModelEnabled&&<div className="amber-banner slim"><span>!</span><div><strong>数据可能离开本机</strong><p>摘要所选消息正文可能发送到配置的模型服务；核心候选消息包生成不依赖该模型。</p></div></div>}<label>服务地址<input value={model.baseUrl} onChange={e=>change('model','baseUrl',e.target.value)} placeholder="https://example.com/v1" /></label><label>模型名称<input value={model.model} onChange={e=>change('model','model',e.target.value)} placeholder="保持空白则不启用" /></label><label>推理模式<select value={model.reasoningEffort||'none'} onChange={e=>change('model','reasoningEffort',e.target.value)}><option value="none">关闭（初筛推荐）</option><option value="auto">由模型决定</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label><label>API 密钥<input type="password" autoComplete="new-password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={data.keychainConfigured?'已存入 Keychain；留空保持不变':'本机无鉴权服务可留空'} /></label><div className="keychain-row"><div><strong>macOS Keychain</strong><p>远端模型必须配置密钥；本机回环地址允许无密钥</p></div><Pill tone={data.keychainConfigured?'green':'neutral'}>{data.keychainConfigured?'已配置':'本机免密'}</Pill></div></section>
       <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">主链模型</span><h2>多个 LLM 配置</h2></div><Pill tone="blue">{data.modelProfiles?.length||0} 个</Pill></div><label>配置 ID<input value={profile.id} onChange={e=>setProfile({...profile,id:e.target.value})}/></label><label>显示名称<input value={profile.name} onChange={e=>setProfile({...profile,name:e.target.value})}/></label><label>服务地址<input value={profile.baseUrl} onChange={e=>setProfile({...profile,baseUrl:e.target.value})}/></label><label>模型名称<input value={profile.model} onChange={e=>setProfile({...profile,model:e.target.value})}/></label><label>运行位置<select value={profile.location} onChange={e=>setProfile({...profile,location:e.target.value})}><option value="local">本机模型</option><option value="cloud">云端模型</option></select></label><label>推理模式<select value={profile.reasoningEffort||'none'} onChange={e=>setProfile({...profile,reasoningEffort:e.target.value})}><option value="none">关闭（初筛推荐）</option><option value="auto">由模型决定</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label><label>独立 API 密钥<input type="password" value={profileKey} onChange={e=>setProfileKey(e.target.value)} placeholder={profile.location==='local'?'本机无鉴权服务可留空':'仅进入该配置的 Keychain 项'}/></label><button className="primary" onClick={saveProfile}>保存并设为初筛模型</button>{(data.modelProfiles||[]).map((item:Json)=><div className="keychain-row" key={item.id}><div><strong>{item.name}</strong><p>{item.model} · {item.location==='local'?'本机':'云端'} · 推理{item.reasoningEffort==='none'?'关闭':item.reasoningEffort||'自动'}</p></div><Pill tone={data.modelAssignments?.triageProfileId===item.id?'green':'neutral'}>{data.modelAssignments?.triageProfileId===item.id?'初筛使用':'已保存'}</Pill></div>)}</section>
       <section className="card settings-card"><div className="card-head"><div><span className="eyebrow">扫描提速</span><h2>会话黑白名单</h2></div><button className="secondary" onClick={savePolicy}>保存范围</button></div><label className="check-row"><input type="checkbox" checked={policy.enabled} onChange={e=>setData({...data,conversationPolicy:{...policy,enabled:e.target.checked}})}/><div><strong>启用会话范围控制</strong><p>在打开会话和滚动消息前过滤。</p></div></label><label>模式<select value={policy.mode} onChange={e=>setData({...data,conversationPolicy:{...policy,mode:e.target.value}})}><option value="all_except_denylist">全部采集，排除黑名单</option><option value="allowlist_only">仅采集白名单</option></select></label><label>白名单会话 ID（每行一个）<textarea rows={4} value={lines(policy.allowConversationIds)} onChange={e=>setData({...data,conversationPolicy:{...policy,allowConversationIds:parseLines(e.target.value)}})}/></label><label>黑名单会话 ID（每行一个）<textarea rows={4} value={lines(policy.denyConversationIds)} onChange={e=>setData({...data,conversationPolicy:{...policy,denyConversationIds:parseLines(e.target.value)}})}/></label><label>标题排除正则（每行一个）<textarea rows={3} value={lines(policy.excludeTitlePatterns)} onChange={e=>setData({...data,conversationPolicy:{...policy,excludeTitlePatterns:parseLines(e.target.value)}})}/></label></section>
