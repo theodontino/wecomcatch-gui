@@ -1,0 +1,99 @@
+import { expect, test } from "./fixtures";
+
+// Settings 隐私删除是 v0.3.0 唯一会"清掉附加工具数据"的破坏性操作。
+// 必须确认：
+//   1. 不输入 DELETE 时按钮禁用
+//   2. 输入 DELETE 后按钮启用、点击调 DELETE /api/v1/privacy/data
+//      body 是 { confirmation: "DELETE" }
+//   3. 归档数据库路径在 UI 中显示（path-box），且与 GET 响应一致
+//
+// 关键路径：input 初始值与 placeholder 都是 "DELETE"，区分大小写。
+
+const settingsWithPath = (archivePath: string) => ({
+  model: { cloudModelEnabled: false, baseUrl: "", model: "", reasoningEffort: "none" },
+  keychainConfigured: false,
+  authenticationRequired: false,
+  modelProfiles: [],
+  modelAssignments: {},
+  privacy: { retentionDays: 30, noticeRead: false },
+  // 前端 Settings 读 camelCase；用 snake_case 会让 `.allowConversationIds.join()` 崩
+  conversationPolicy: {
+    enabled: false,
+    mode: "all_except_denylist",
+    allowConversationIds: [],
+    denyConversationIds: [],
+    includeTitlePatterns: [],
+    excludeTitlePatterns: [],
+    excludeSubtitlePatterns: [],
+  },
+  studentTrack: { enabled: false, baseUrl: "", tokenConfigured: false },
+  rosterPolicy: { enabled: false, refreshIntervalHours: 24, bindingMode: "suggest" },
+  paths: { archiveDatabase: archivePath },
+});
+
+test.describe("Settings 隐私", () => {
+  test("删除二次确认：未输入 DELETE 时按钮禁用；输入后启用并调对的 path + body", async ({ page, apiCalls }) => {
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await route.fulfill({ json: settingsWithPath("/tmp/archive.sqlite3") });
+    });
+    await page.route("**/api/v1/privacy/data", async (route) => {
+      if (route.request().method() !== "DELETE") return route.fallback();
+      await route.fulfill({
+        json: {
+          deleted: { candidates: 0, summaries: 2, reports: 1 },
+          archivePreserved: true,
+          studentTrackPreserved: true,
+        },
+      });
+    });
+
+    await page.goto("/#settings");
+    await expect(page.getByRole("heading", { name: "设置与隐私", level: 1 })).toBeVisible();
+
+    const input = page.getByPlaceholder("DELETE");
+    const button = page.getByRole("button", { name: "删除附加数据" });
+
+    // 初始禁用
+    await expect(button).toBeDisabled();
+    // 输入错的字符串（区分大小写）依旧禁用
+    await input.fill("delete");
+    await expect(button).toBeDisabled();
+    // 输入正确才启用
+    await input.fill("DELETE");
+    await expect(button).toBeEnabled();
+    await button.click();
+
+    const deleteCall = apiCalls.find((c) => c.method === "DELETE" && c.path === "/api/v1/privacy/data");
+    expect(deleteCall).toBeTruthy();
+    expect(deleteCall?.body).toBe(JSON.stringify({ confirmation: "DELETE" }));
+    // 成功后输入框清空，toast 显示已删除项数
+    await expect(input).toHaveValue("");
+    await expect(page.locator(".toast")).toContainText("已删除");
+    await expect(page.locator(".toast")).toContainText("候选");
+    await expect(page.locator(".toast")).toContainText("摘要");
+    await expect(page.locator(".toast")).toContainText("报表");
+  });
+
+  test("归档数据库路径与 settings 响应一致；不在 settings POST 中被改", async ({ page, apiCalls }) => {
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await route.fulfill({ json: settingsWithPath("/Users/example/Private/wcc-archive.sqlite3") });
+    });
+
+    await page.goto("/#settings");
+    await expect(page.getByRole("heading", { name: "设置与隐私", level: 1 })).toBeVisible();
+    const pathBox = page.locator(".path-box");
+    await expect(pathBox).toContainText("归档数据库");
+    await expect(pathBox.locator("code")).toHaveText("/Users/example/Private/wcc-archive.sqlite3");
+
+    // 触发一次 settings POST（保存），确认 paths 没有被写入请求体
+    await page.getByRole("button", { name: "保存设置" }).click();
+    const saveCall = apiCalls.find((c) => c.method === "POST" && c.path === "/api/v1/settings");
+    if (saveCall?.body) {
+      const payload = JSON.parse(saveCall.body);
+      expect(payload).not.toHaveProperty("paths");
+      expect(payload).not.toHaveProperty("archiveDatabase");
+    }
+  });
+});

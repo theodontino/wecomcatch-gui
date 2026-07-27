@@ -48,7 +48,7 @@ jobs:
         run: python3 scripts/check_privacy.py --all
 
   web:
-    name: Web (typecheck + build + privacy)
+    name: Web (typecheck + build + e2e)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +63,12 @@ jobs:
       - name: Type check + production build
         working-directory: web
         run: npm run build
+      - name: Install Playwright browsers (chromium + webkit)
+        working-directory: web
+        run: npx playwright install chromium webkit
+      - name: End-to-end tests
+        working-directory: web
+        run: npm run test:e2e
       - name: Privacy / sensitive-path gate (web tree)
         working-directory: web
         run: python3 ../scripts/check_privacy.py --all
