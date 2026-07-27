@@ -1,0 +1,343 @@
+"""Tiered exception center for WCC triage segments.
+
+The exception center (issue #3 in the v0.3.0 roadmap) unifies the four places
+where the pipeline can fail or stall and exposes them as one navigable list
+with consistent actions:
+
+* ``needs_human``  — segments that need a teacher to disambiguate (重名,
+  无法匹配, 历史学生, 多学生归属不清, 证据矛盾, handoff 失败).
+* ``retryable``    — segments that the model couldn't decide but might be able
+  to once a transient error clears (model_unavailable, model_not_configured,
+  timeout, rate_limit, json_format, temp_path).
+* ``trash``        — segments that the model or roster gate has judged to have
+  no feedback value (ad, system notice, empty body, chitchat, exact duplicate,
+  past student without a current roster hit). These can be hidden behind a
+  ``trashed`` flag without ever deleting the underlying archive.
+* ``system_blocking`` — segments or system events where the failure stops the
+  whole batch (exchange root unwritable, protocol incompatible, database
+  exception, unknown exception, concurrent task conflict).
+
+The classification is intentionally read-only: it never moves a segment on its
+own. All state changes go through ``set_segment_exception_state`` /
+``bulk_set_segment_exception_state`` so the defer / trash / untrash actions
+remain reversible and never touch the message archive.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Optional
+
+from .gui_database import (
+    bulk_set_segment_exception_state,
+    list_triage_segments,
+    set_segment_exception_state,
+)
+
+# ---------------------------------------------------------------------------
+# Classification
+# ---------------------------------------------------------------------------
+
+# Reason-code prefixes / values that we map into the four exception buckets.
+# These are derived from existing triage / roster-gate / delivery reason
+# codes; adding a new code is a one-line change here.
+NEEDS_HUMAN_REASONS: frozenset[str] = frozenset(
+    {
+        "duplicate_exact_name",
+        "ambiguous_context",
+        "evidence_mismatch",
+        "name_not_in_directory",
+        "directory_conflict",
+    }
+)
+
+RETRYABLE_REASONS: frozenset[str] = frozenset(
+    {
+        "model_failed:http_429",
+        "model_failed:http_5",
+        "model_failed:timeout",
+        "model_failed:connection",
+        "model_failed:invalid_json",
+        "model_failed:invalid_output",
+        "model_failed:invalid_message_reference",
+        "model_failed:missing_evidence",
+        "model_not_configured",
+        "model_not_found",
+        "model_disabled",
+        "retryable_failure",
+    }
+)
+
+TRASH_REASONS: frozenset[str] = frozenset(
+    {
+        "advertising",
+        "system_notice",
+        "empty_or_attachment",
+        "generic_acknowledgement",
+        "operational_notice",
+        "name_not_in_directory",
+        "past_student_archived",
+        "past_message_without_current_student",
+        "not_in_current_roster",
+        "low_value",
+    }
+)
+
+SYSTEM_BLOCKING_REASONS: frozenset[str] = frozenset(
+    {
+        "exchange_unwritable",
+        "protocol_incompatible",
+        "database_error",
+        "concurrent_task_conflict",
+        "unknown_error",
+        "service_unavailable",
+        "internal_error",
+    }
+)
+
+# Segments whose status alone implies an exception bucket even without a
+# matching reason code.
+STATUS_TO_DEFAULT_CATEGORY: dict[str, str] = {
+    "pending_alignment": "needs_human",
+    "delivery_failed": "needs_human",
+    "needs_triage": "retryable",
+    "other_review": "needs_human",
+    "retired_archived": "trash",
+}
+
+# Final / successful statuses never surface in the exception center.
+TERMINAL_SEGMENT_STATUSES: frozenset[str] = frozenset(
+    {"delivered", "handoff_published", "archived_only"}
+)
+
+VALID_CATEGORIES: frozenset[str] = frozenset(
+    {"needs_human", "retryable", "trash", "system_blocking"}
+)
+
+CATEGORY_LABELS: dict[str, str] = {
+    "needs_human": "需要你确认",
+    "retryable": "可直接重试",
+    "trash": "建议进入垃圾桶",
+    "system_blocking": "系统级阻塞",
+}
+
+# Recommended action per category; surfaced in the UI alongside each row.
+CATEGORY_RECOMMENDED_ACTION: dict[str, str] = {
+    "needs_human": "选择唯一学生、对齐姓名或直接忽略",
+    "retryable": "等待错误恢复后重新运行，或忽略",
+    "trash": "确认无反馈价值后归档，可随时撤销",
+    "system_blocking": "整批已停止；修复环境后逐条恢复",
+}
+
+# Stage label per category, used in the per-row exception badge.
+CATEGORY_STAGE: dict[str, str] = {
+    "needs_human": "人工处理例外",
+    "retryable": "LLM 筛选 / 中转发布",
+    "trash": "确定性初筛 / LLM 筛选",
+    "system_blocking": "中转仓库 / 协议 / 数据库",
+}
+
+
+def _starts_with(code: str, prefix: str) -> bool:
+    return code.startswith(prefix)
+
+
+def _match_reason(reason: str, candidates: Iterable[str]) -> bool:
+    if reason in candidates:
+        return True
+    for candidate in candidates:
+        if candidate.endswith("*") and _starts_with(reason, candidate[:-1]):
+            return True
+    return False
+
+
+def _categorize_reason(reason: str) -> Optional[str]:
+    if _match_reason(reason, SYSTEM_BLOCKING_REASONS):
+        return "system_blocking"
+    if _match_reason(reason, NEEDS_HUMAN_REASONS):
+        return "needs_human"
+    if _match_reason(reason, RETRYABLE_REASONS):
+        return "retryable"
+    if _match_reason(reason, TRASH_REASONS):
+        return "trash"
+    return None
+
+
+def classify_segment(segment: dict) -> str:
+    """Map a single segment into one of the four exception buckets.
+
+    The algorithm is: reason codes win, fall back to the segment's status.
+    Trashed or deferred segments keep their original bucket (so the UI can
+    filter by ``trashed`` / ``deferred`` flags without losing the bucket).
+    """
+    reasons = list(segment.get("reasonCodes") or [])
+    for reason in reasons:
+        bucket = _categorize_reason(reason)
+        if bucket:
+            return bucket
+    status = segment.get("status") or ""
+    if status in TERMINAL_SEGMENT_STATUSES:
+        return "trash" if status == "archived_only" else "needs_human"
+    return STATUS_TO_DEFAULT_CATEGORY.get(status, "needs_human")
+
+
+def _is_retryable(segment: dict) -> bool:
+    return classify_segment(segment) == "retryable"
+
+
+# ---------------------------------------------------------------------------
+# Listing
+# ---------------------------------------------------------------------------
+
+
+def list_exceptions(
+    *,
+    category: str = "",
+    scope: str = "active",
+    limit: int = 100,
+) -> dict:
+    """Return a structured exception list, summary counts, and category hints.
+
+    ``scope`` accepts:
+      - ``active``  (default): exclude trashed and deferred segments
+      - ``trashed``: only segments the user has moved to trash
+      - ``deferred``: only segments the user has deferred
+      - ``all``     : everything that is not delivered
+    """
+    if scope not in {"active", "trashed", "deferred", "all"}:
+        raise ValueError("scope must be active, trashed, deferred, or all")
+    if category and category not in VALID_CATEGORIES:
+        raise ValueError(f"category must be one of {sorted(VALID_CATEGORIES)}")
+    safe_limit = max(1, min(int(limit), 200))
+
+    candidates = list_triage_segments()
+    rows = []
+    counts: dict[str, int] = {key: 0 for key in VALID_CATEGORIES}
+    for segment in candidates:
+        status = segment.get("status") or ""
+        if status in {"delivered", "handoff_published"} and scope != "all":
+            continue
+        deferred = segment.get("deferredAt")
+        trashed = segment.get("trashedAt")
+        if scope == "active" and (trashed or deferred):
+            continue
+        if scope == "trashed" and not trashed:
+            continue
+        if scope == "deferred" and not deferred:
+            continue
+        bucket = classify_segment(segment)
+        if category and bucket != category:
+            continue
+        counts[bucket] = counts.get(bucket, 0) + 1
+        rows.append(_render_exception_row(segment, bucket))
+        if len(rows) >= safe_limit:
+            break
+    rows.sort(key=lambda item: item["updatedAt"] or "", reverse=True)
+    return {
+        "scope": scope,
+        "category": category or None,
+        "counts": counts,
+        "total": sum(counts.values()),
+        "items": rows,
+    }
+
+
+def _render_exception_row(segment: dict, category: str) -> dict:
+    delivery = segment.get("delivery") or {}
+    delivery_error_code = delivery.get("errorCode") or ""
+    primary_error_code = _primary_error_code(segment.get("reasonCodes") or [], delivery_error_code)
+    return {
+        "id": segment.get("id"),
+        "category": category,
+        "stage": CATEGORY_STAGE[category],
+        "title": segment.get("conversationTitle") or "未命名会话",
+        "conversationId": segment.get("conversationId"),
+        "decision": segment.get("decision"),
+        "status": segment.get("status"),
+        "reasonCodes": list(segment.get("reasonCodes") or []),
+        "errorCode": primary_error_code,
+        "retryable": category == "retryable",
+        "trashable": category in {"trash", "retryable"},
+        "deferrable": category in {"needs_human", "retryable"},
+        "recommendedAction": CATEGORY_RECOMMENDED_ACTION[category],
+        "categoryLabel": CATEGORY_LABELS[category],
+        "students": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "studentId": item.get("studentId"),
+            }
+            for item in segment.get("students") or []
+        ],
+        "unmatchedStudentNames": list(segment.get("unmatchedStudentNames") or []),
+        "messageCount": len(segment.get("messageIds") or []),
+        "messageIds": list(segment.get("messageIds") or []),
+        "deferredAt": segment.get("deferredAt"),
+        "trashedAt": segment.get("trashedAt"),
+        "deliveryErrorCode": delivery_error_code,
+        "deliveryAttemptCount": delivery.get("attemptCount") or 0,
+        "updatedAt": segment.get("updatedAt"),
+        "createdAt": segment.get("createdAt"),
+    }
+
+
+def _primary_error_code(reason_codes: list, delivery_error_code: str) -> str:
+    if delivery_error_code:
+        return delivery_error_code
+    if not reason_codes:
+        return "unknown"
+    preferred = [
+        code
+        for code in reason_codes
+        if code.startswith("model_failed") or code in SYSTEM_BLOCKING_REASONS
+    ]
+    if preferred:
+        return preferred[0]
+    return reason_codes[0]
+
+
+# ---------------------------------------------------------------------------
+# Actions
+# ---------------------------------------------------------------------------
+
+
+def defer_segment(segment_id: str) -> dict:
+    """Mark a segment as deferred (暂缓). Reversible via ``resume_segment``."""
+    return set_segment_exception_state(segment_id, deferred=True)
+
+
+def resume_segment(segment_id: str) -> dict:
+    """Clear the deferred flag (恢复)."""
+    return set_segment_exception_state(segment_id, deferred=False)
+
+
+def trash_segment(segment_id: str) -> dict:
+    """Move a segment to the trash (归档). Reversible via ``restore_segment``."""
+    return set_segment_exception_state(segment_id, trashed=True)
+
+
+def restore_segment(segment_id: str) -> dict:
+    """Pull a trashed segment back out (撤销归档)."""
+    return set_segment_exception_state(segment_id, trashed=False)
+
+
+def defer_segments(segment_ids: list) -> dict:
+    return bulk_set_segment_exception_state(segment_ids, deferred=True)
+
+
+def resume_segments(segment_ids: list) -> dict:
+    return bulk_set_segment_exception_state(segment_ids, deferred=False)
+
+
+def trash_segments(segment_ids: list) -> dict:
+    return bulk_set_segment_exception_state(segment_ids, trashed=True)
+
+
+def restore_segments(segment_ids: list) -> dict:
+    return bulk_set_segment_exception_state(segment_ids, trashed=False)
+
+
+def find_retryable_segment_ids(segment_ids: Iterable[str]) -> list[str]:
+    """Return only those segment ids that are safe to retry (category=retryable)."""
+    by_id = {item.get("id"): item for item in list_triage_segments()}
+    return [sid for sid in segment_ids if sid in by_id and _is_retryable(by_id[sid])]

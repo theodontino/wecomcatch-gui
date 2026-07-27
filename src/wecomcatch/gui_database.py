@@ -157,7 +157,8 @@ CREATE TABLE IF NOT EXISTS summary_reports (
     content_markdown TEXT NOT NULL,
     summary_ids_json TEXT NOT NULL,
     source_fingerprint TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'feedback_only'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_report_period_source
     ON summary_reports(period_type, period_start, period_end, source_fingerprint);
@@ -182,10 +183,14 @@ CREATE TABLE IF NOT EXISTS triage_segments (
     directory_version TEXT,
     semester_id TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    deferred_at TEXT,
+    trashed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_triage_status ON triage_segments(status, updated_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_triage_fingerprint ON triage_segments(fingerprint);
+CREATE INDEX IF NOT EXISTS idx_triage_exception_state
+    ON triage_segments(trashed_at, deferred_at, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS triage_student_links (
     segment_id TEXT NOT NULL REFERENCES triage_segments(id) ON DELETE CASCADE,
@@ -332,7 +337,46 @@ def initialize_gui_database() -> None:
                      conversation_id, chunk_fingerprint, summary_version
                    )"""
             )
+            _apply_triage_exception_columns(connection)
+            _apply_summary_report_scope_column(connection)
         _INITIALIZED_DATABASES.add(database_key)
+
+
+def _apply_triage_exception_columns(connection) -> None:
+    """Idempotent migration: add deferred_at / trashed_at to triage_segments.
+
+    Earlier installations predate the exception center (v0.3.0). CREATE TABLE in
+    SCHEMA already includes the columns for new databases, but live databases
+    created by v0.2.x need an ALTER. PRAGMA table_info is used to detect the
+    columns and skip the ALTER when they already exist.
+    """
+    existing = {
+        row["name"] for row in connection.execute("PRAGMA table_info(triage_segments)").fetchall()
+    }
+    if "deferred_at" not in existing:
+        connection.execute("ALTER TABLE triage_segments ADD COLUMN deferred_at TEXT")
+    if "trashed_at" not in existing:
+        connection.execute("ALTER TABLE triage_segments ADD COLUMN trashed_at TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_triage_exception_state"
+        " ON triage_segments(trashed_at, deferred_at, updated_at DESC)"
+    )
+
+
+def _apply_summary_report_scope_column(connection) -> None:
+    """Idempotent migration: add scope to summary_reports (v0.3.0).
+
+    Reports generated before the valid message pool always defaulted to
+    ``feedback_only``; backfill that value so historical reports keep
+    rendering under the new scope selector.
+    """
+    existing = {
+        row["name"] for row in connection.execute("PRAGMA table_info(summary_reports)").fetchall()
+    }
+    if "scope" not in existing:
+        connection.execute(
+            "ALTER TABLE summary_reports ADD COLUMN scope TEXT NOT NULL DEFAULT 'feedback_only'"
+        )
 
 
 def save_directory_snapshot(payload: dict) -> dict:
@@ -817,8 +861,9 @@ def save_summary_report(payload: dict) -> dict:
         connection.execute(
             """INSERT OR IGNORE INTO summary_reports
                (id, period_type, period_start, period_end, timezone, title,
-                content_markdown, summary_ids_json, source_fingerprint, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                content_markdown, summary_ids_json, source_fingerprint,
+                created_at, scope)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 report_id,
                 payload["periodType"],
@@ -830,6 +875,7 @@ def save_summary_report(payload: dict) -> dict:
                 json.dumps(payload["summaryIds"], ensure_ascii=False),
                 payload["sourceFingerprint"],
                 now,
+                payload.get("scope") or "feedback_only",
             ),
         )
         row = connection.execute(
@@ -858,6 +904,7 @@ def _report_from_row(row) -> dict:
         "summaryIds": json.loads(item["summary_ids_json"]),
         "sourceFingerprint": item["source_fingerprint"],
         "createdAt": item["created_at"],
+        "scope": item.get("scope") or "feedback_only",
     }
 
 
@@ -1143,6 +1190,8 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
                         for link in links
                     ],
                     "unmatchedStudentNames": unmatched_names,
+                    "deferredAt": item["deferred_at"],
+                    "trashedAt": item["trashed_at"],
                     "delivery": {
                         "status": delivery["status"],
                         "attemptCount": delivery["attempt_count"],
@@ -1157,6 +1206,115 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
                 }
             )
     return output
+
+
+def set_segment_exception_state(
+    segment_id: str, *, deferred: Optional[bool] = None, trashed: Optional[bool] = None
+) -> dict:
+    """Toggle the exception-center soft states (defer / trash) on a triage segment.
+
+    Both flags are reversible and never delete the underlying message archive.
+    `deferred` and `trashed` accept True/False/None (None = no change). When
+    trashing, the segment is moved to ``archived_only`` so it stops being a
+    handoff candidate; untrashing restores the prior non-terminal status if
+    one is recorded, otherwise falls back to ``needs_triage``.
+    """
+    initialize_gui_database()
+    now = utc_now()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT id, status, deferred_at, trashed_at FROM triage_segments WHERE id=?",
+            (segment_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("triage segment not found")
+        assignments = ["updated_at=?"]
+        parameters: list = [now]
+        deferred_at = row["deferred_at"]
+        trashed_at = row["trashed_at"]
+        current_status = row["status"]
+        if deferred is True:
+            deferred_at = now
+        elif deferred is False:
+            deferred_at = None
+        if trashed is True:
+            trashed_at = now
+            if current_status not in {"delivered", "handoff_published"}:
+                assignments.append("status=?")
+                parameters.append("archived_only")
+        elif trashed is False:
+            trashed_at = None
+            if trashed_at is None and current_status == "archived_only":
+                # Restoring from trash: bring it back into the live workflow.
+                assignments.append("status=?")
+                parameters.append("needs_triage")
+        assignments.extend(["deferred_at=?", "trashed_at=?"])
+        parameters.extend([deferred_at, trashed_at, segment_id])
+        connection.execute(
+            f"UPDATE triage_segments SET {', '.join(assignments)} WHERE id=?",
+            parameters,
+        )
+        refreshed = connection.execute(
+            "SELECT * FROM triage_segments WHERE id=?", (segment_id,)
+        ).fetchone()
+    return dict(refreshed)
+
+
+def bulk_set_segment_exception_state(
+    segment_ids: list, *, deferred: Optional[bool] = None, trashed: Optional[bool] = None
+) -> dict:
+    """Apply the same defer/trash toggle to a batch of segments.
+
+    Mirrors ``set_segment_exception_state`` but caps input at 200 ids per call
+    to keep transaction time bounded.
+    """
+    initialize_gui_database()
+    seen: list[str] = []
+    for item in segment_ids:
+        if not item or item in seen:
+            continue
+        seen.append(str(item).strip())
+        if len(seen) >= 200:
+            break
+    if not seen:
+        raise ValueError("at least one segment id is required")
+    now = utc_now()
+    updated_ids: list[str] = []
+    with connect_gui() as connection:
+        for segment_id in seen:
+            row = connection.execute(
+                "SELECT status, deferred_at, trashed_at FROM triage_segments WHERE id=?",
+                (segment_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            assignments = ["updated_at=?"]
+            parameters: list = [now]
+            deferred_at = row["deferred_at"]
+            trashed_at = row["trashed_at"]
+            current_status = row["status"]
+            if deferred is True:
+                deferred_at = now
+            elif deferred is False:
+                deferred_at = None
+            if trashed is True:
+                trashed_at = now
+                if current_status not in {"delivered", "handoff_published"}:
+                    assignments.append("status=?")
+                    parameters.append("archived_only")
+            elif trashed is False:
+                trashed_at = None
+                if trashed_at is None and current_status == "archived_only":
+                    assignments.append("status=?")
+                    parameters.append("needs_triage")
+            assignments.extend(["deferred_at=?", "trashed_at=?"])
+            parameters.extend([deferred_at, trashed_at, segment_id])
+            connection.execute(
+                f"UPDATE triage_segments SET {', '.join(assignments)} WHERE id=?",
+                parameters,
+            )
+            updated_ids.append(segment_id)
+    return {"updated": len(updated_ids), "ids": updated_ids}
 
 
 def list_retired_student_identities() -> list:
