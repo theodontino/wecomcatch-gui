@@ -12,7 +12,10 @@ class SummaryServiceTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
         self.archive_path = root / "archive.sqlite3"
-        self.gui_path = root / "gui.sqlite3"
+        # Use a per-test GUI DB path so the gui_database singleton does not reuse
+        # an earlier file. The patch must be applied before initialize_gui_database
+        # so the new path is what gets registered.
+        self.gui_path = root / f"gui-{id(self)}.sqlite3"
         with sqlite3.connect(self.archive_path) as connection:
             connection.executescript("""
                 CREATE TABLE conversation_current_state (
@@ -26,21 +29,70 @@ class SummaryServiceTest(unittest.TestCase):
                 );
                 INSERT INTO conversation_current_state VALUES
                     ('chat-1', '张三家长', '', 2, '2026-07-22T10:00:00+08:00',
-                     '2026-07-22T10:00:00+08:00', 0, 'complete');
+                     '2026-07-22T10:00:00+08:00', 0, 'complete'),
+                    ('chat-2', '李四家长', '', 1, '2026-07-22T11:00:00+08:00',
+                     '2026-07-22T11:00:00+08:00', 0, 'complete'),
+                    ('chat-3', '王五家长', '', 1, '2026-07-22T12:00:00+08:00',
+                     '2026-07-22T12:00:00+08:00', 0, 'complete');
                 INSERT INTO messages VALUES
                     ('message-1', 'chat-1', 0, '2026-07-22T09:00:00+08:00',
                      '2026-07-22T09:00:00+08:00', '家长', 'incoming', '最近学习更主动。'),
                     ('message-2', 'chat-1', 1, '2026-07-22T09:05:00+08:00',
-                     '2026-07-22T09:05:00+08:00', '老师', 'outgoing', '会继续观察。');
+                     '2026-07-22T09:05:00+08:00', '老师', 'outgoing', '会继续观察。'),
+                    ('message-3', 'chat-2', 0, '2026-07-22T11:00:00+08:00',
+                     '2026-07-22T11:00:00+08:00', '家长', 'incoming', '明天请假。'),
+                    ('message-4', 'chat-3', 0, '2026-07-22T12:00:00+08:00',
+                     '2026-07-22T12:00:00+08:00', '家长', 'incoming', '收到。');
             """)
         self.archive_patch = patch.object(summary_service, "DATABASE_PATH", self.archive_path)
-        self.gui_patch = patch.object(gui_database, "GUI_DATABASE_PATH", self.gui_path)
+        self.gui_path_patch = patch.object(gui_database, "GUI_DATABASE_PATH", self.gui_path)
+        self.gui_db_path_patch = patch.object(summary_service, "GUI_DATABASE_PATH", self.gui_path)
         self.archive_patch.start()
-        self.gui_patch.start()
+        self.gui_path_patch.start()
+        self.gui_db_path_patch.start()
+        # Initialize the GUI DB and seed triage decisions used by the scope filter.
+        gui_database.initialize_gui_database()
+        with gui_database.connect_gui() as connection:
+            connection.executemany(
+                """INSERT INTO triage_segments
+                   (id, source_id, source_watermark, conversation_id, conversation_title,
+                    message_ids_json, fingerprint, decision, status, reason_codes_json,
+                    classifier, created_at, updated_at, deferred_at, trashed_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        f"seg-feedback-{id(self)}", "src-1", 0, "chat-1", "张三家长",
+                        '["message-1"]', f"fp-1-{id(self)}", "student_related", "ready_delivery",
+                        '["feedback_category_parent_concern"]',
+                        "semantic-feedback-triage-v3",
+                        "2026-07-22T09:00:00+08:00", "2026-07-22T09:00:00+08:00",
+                        None, None,
+                    ),
+                    (
+                        f"seg-operational-{id(self)}", "src-1", 0, "chat-2", "李四家长",
+                        '["message-3"]', f"fp-2-{id(self)}", "other_important", "ready_delivery",
+                        '["operational_notice"]',
+                        "semantic-feedback-triage-v3",
+                        "2026-07-22T11:00:00+08:00", "2026-07-22T11:00:00+08:00",
+                        None, None,
+                    ),
+                    (
+                        f"seg-trashed-{id(self)}", "src-1", 0, "chat-3", "王五家长",
+                        '["message-4"]', f"fp-3-{id(self)}", "student_related", "archived_only",
+                        '["generic_acknowledgement"]',
+                        "semantic-feedback-triage-v3",
+                        "2026-07-22T12:00:00+08:00", "2026-07-22T12:00:00+08:00",
+                        None, "2026-07-22T12:00:00+08:00",
+                    ),
+                ],
+            )
 
     def tearDown(self):
-        self.gui_patch.stop()
+        self.gui_db_path_patch.stop()
+        self.gui_path_patch.stop()
         self.archive_patch.stop()
+        # Forget the per-test path so the singleton does not leak across tests.
+        gui_database._INITIALIZED_DATABASES.discard(str(self.gui_path.resolve()))
         self.temp.cleanup()
 
     def test_incremental_watermark_and_history_invalidation(self):
@@ -63,12 +115,12 @@ class SummaryServiceTest(unittest.TestCase):
             connection.execute(
                 "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "message-3", "chat-1", 2, "2026-07-22T10:00:00+08:00",
+                    "message-chat1-extra", "chat-1", 2, "2026-07-22T10:00:00+08:00",
                     "2026-07-22T10:00:00+08:00", "家长", "incoming", "今晚会完成复习。",
                 ),
             )
         incremental = summary_service.incremental_summary_plan("chat-1")
-        self.assertEqual(["message-3"], [item["id"] for item in incremental["messages"]])
+        self.assertEqual(["message-chat1-extra"], [item["id"] for item in incremental["messages"]])
         self.assertIsNone(incremental["invalidationReason"])
 
         with sqlite3.connect(self.archive_path) as connection:
@@ -108,7 +160,7 @@ class SummaryServiceTest(unittest.TestCase):
             connection.execute(
                 "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "message-3", "chat-1", 2, "2026-07-23T08:00:00+08:00",
+                    "message-chat1-next-day", "chat-1", 2, "2026-07-23T08:00:00+08:00",
                     "2026-07-23T08:00:00+08:00", "家长", "incoming", "第二天的新消息。",
                 ),
             )
@@ -120,7 +172,57 @@ class SummaryServiceTest(unittest.TestCase):
         recent = summary_service.incremental_summary_plan(
             "chat-1", start_date="2026-07-23"
         )
-        self.assertEqual(["message-3"], [item["id"] for item in recent["messages"]])
+        self.assertEqual(["message-chat1-next-day"], [item["id"] for item in recent["messages"]])
+
+    def test_list_summary_targets_respects_scope_and_trashed(self):
+        feedback_only = summary_service.list_summary_targets(limit=50, scope="feedback_only")
+        ids_feedback = sorted(item["conversationId"] for item in feedback_only)
+        self.assertEqual(["chat-1"], ids_feedback)
+        self.assertEqual("feedback_only", feedback_only[0]["scope"])
+        self.assertTrue(feedback_only[0]["inScope"])
+
+        important = summary_service.list_summary_targets(limit=50, scope="important")
+        ids_important = sorted(item["conversationId"] for item in important)
+        # chat-3 is trashed, so it never appears; chat-1 + chat-2 stay.
+        self.assertEqual(["chat-1", "chat-2"], ids_important)
+
+        everything = summary_service.list_summary_targets(limit=50, scope="all")
+        ids_all = sorted(item["conversationId"] for item in everything)
+        # Trashed segments stay excluded from the valid pool even under ``all``.
+        self.assertEqual(["chat-1", "chat-2"], ids_all)
+
+    def test_generate_period_report_filters_by_scope(self):
+        with patch.object(
+            summary_service, "run_openai_compatible_summary", return_value={
+                "summary": "家长反馈学习更主动。", "deltaSummary": "反馈更主动。",
+                "evidence": [{"messageId": "message-1", "quote": "更主动"}],
+            }
+        ):
+            summary_service.summarize_incremental_conversation(
+                "chat-1", {"model": "test-model"}, True
+            )
+            summary_service.summarize_incremental_conversation(
+                "chat-2", {"model": "test-model"}, True
+            )
+
+        feedback_only = summary_service.generate_period_report(
+            "daily", "2026-07-22", scope="feedback_only"
+        )
+        self.assertEqual("feedback_only", feedback_only["scope"])
+        self.assertIn("张三家长", feedback_only["contentMarkdown"])
+        self.assertNotIn("李四家长", feedback_only["contentMarkdown"])
+
+        important = summary_service.generate_period_report(
+            "daily", "2026-07-22", scope="important"
+        )
+        self.assertIn("张三家长", important["contentMarkdown"])
+        self.assertIn("李四家长", important["contentMarkdown"])
+        self.assertNotIn("王五家长", important["contentMarkdown"])
+
+        with self.assertRaises(ValueError):
+            summary_service.generate_period_report(
+                "daily", "2026-07-22", scope="bogus"
+            )
 
 
 if __name__ == "__main__":
