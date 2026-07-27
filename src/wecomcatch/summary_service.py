@@ -9,6 +9,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .gui_database import (
+    GUI_DATABASE_PATH,
     latest_conversation_summary,
     list_conversation_summaries,
     save_conversation_summary,
@@ -23,14 +24,92 @@ MAX_BATCH_CONVERSATIONS = 50
 MAX_MESSAGES_PER_CHUNK = 120
 MAX_CHARACTERS_PER_CHUNK = 24000
 
+# Valid scopes for the "valid message pool" (issue #2). Each maps to a set of
+# triage decisions that count as "valid" for summaries and reports.
+VALID_SUMMARY_SCOPES: tuple[str, ...] = ("feedback_only", "important", "all")
+SUMMARY_SCOPE_DECISIONS: dict[str, frozenset[str]] = {
+    "feedback_only": frozenset({"student_related"}),
+    "important": frozenset({"student_related", "other_important"}),
+    "all": frozenset({"student_related", "other_important", "low_value", "uncertain"}),
+}
+SUMMARY_SCOPE_LABELS: dict[str, str] = {
+    "feedback_only": "仅反馈相关",
+    "important": "全部重要内容",
+    "all": "完整会话",
+}
 
-def list_summary_targets(limit: int = 250) -> list:
+
+def _normalize_scope(scope: str = "") -> str:
+    if not scope:
+        return "feedback_only"
+    scope = str(scope).strip().lower()
+    if scope not in VALID_SUMMARY_SCOPES:
+        raise ValueError(f"summary scope must be one of {VALID_SUMMARY_SCOPES}")
+    return scope
+
+
+def _decisions_for_scope(scope: str) -> frozenset[str]:
+    return SUMMARY_SCOPE_DECISIONS[_normalize_scope(scope)]
+
+
+def _summarizable_decision_clause(scope: str, alias: str = "segments") -> tuple[str, list]:
+    decisions = _decisions_for_scope(scope)
+    placeholders = ",".join("?" for _ in decisions)
+    return (
+        f"AND {alias}.decision IN ({placeholders}) AND {alias}.trashed_at IS NULL",
+        list(decisions),
+    )
+
+
+def _summarizable_segment_ids(scope: str, conversation_id: str = "") -> dict[str, str]:
+    """Return {conversation_id: latest_segment_decision} for in-scope segments.
+
+    Trashed and deferred segments are skipped so the pool only contains
+    segments a teacher has not yet hidden from the active view.
+    """
+    decisions_clause, decisions_params = _summarizable_decision_clause(scope)
+    conditions = [
+        f"decision IN ({','.join('?' for _ in decisions_params)})",
+        "trashed_at IS NULL",
+    ]
+    parameters: list = list(decisions_params)
+    if conversation_id:
+        conditions.append("conversation_id=?")
+        parameters.append(conversation_id)
+    with sqlite3.connect(GUI_DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT conversation_id, decision, updated_at FROM triage_segments "
+            f"WHERE {' AND '.join(conditions)}",
+            parameters,
+        ).fetchall()
+    latest: dict[str, str] = {}
+    for row in rows:
+        cid = row["conversation_id"]
+        if cid not in latest or (row["updated_at"] or "") > (latest.get(cid) or ""):
+            latest[cid] = row["decision"]
+    return {cid: latest[cid] for cid in latest}
+
+
+def list_summary_targets(limit: int = 250, scope: str = "feedback_only") -> list:
+    """List conversations whose latest in-scope segment has feedback value.
+
+    The default ``feedback_only`` scope hides conversations whose latest
+    triage decision is ``low_value`` or ``uncertain``. ``important`` widens
+    the pool to include ``other_important``; ``all`` returns every
+    conversation that has at least one (non-trashed) triage segment.
+    """
+    normalized_scope = _normalize_scope(scope)
     heads = {item["conversationId"]: item for item in list_conversation_summaries(latest_only=True)}
+    decisions = _decisions_for_scope(normalized_scope)
+    latest_decisions = _summarizable_segment_ids(normalized_scope)
+    in_scope_ids = set(latest_decisions.keys())
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             """SELECT state.id, state.title, state.subtitle, state.message_count,
-                      state.last_archived_at, MAX(messages.sequence_order) AS last_sequence,
+                      state.last_archived_at, last_seen_at,
+                      MAX(messages.sequence_order) AS last_sequence,
                       MAX(COALESCE(messages.sent_at, messages.created_at)) AS last_message_at
                FROM conversation_current_state state
                LEFT JOIN messages ON messages.conversation_id=state.id
@@ -38,7 +117,7 @@ def list_summary_targets(limit: int = 250) -> list:
                GROUP BY state.id
                ORDER BY COALESCE(state.last_archived_at, state.last_seen_at) DESC
                LIMIT ?""",
-            (max(1, min(int(limit), 500)),),
+            (max(1, min(int(limit), 500) * 4),),
         ).fetchall()
     targets = []
     for row in rows:
@@ -46,6 +125,10 @@ def list_summary_targets(limit: int = 250) -> list:
         head = heads.get(item["id"])
         watermark = int(head["lastSequence"]) if head else -1
         latest_sequence = int(item.get("last_sequence") or -1)
+        decision = latest_decisions.get(item["id"])
+        in_scope = decision in decisions
+        if in_scope_ids and not in_scope:
+            continue
         targets.append(
             {
                 "conversationId": item["id"],
@@ -57,6 +140,14 @@ def list_summary_targets(limit: int = 250) -> list:
                 "watermarkSequence": watermark,
                 "newMessageCount": max(0, latest_sequence - watermark),
                 "summary": head,
+                "scope": normalized_scope,
+                "inScope": in_scope,
+                "decision": decision,
+                "feedbackUse": "feedback_relevant"
+                if decision == "student_related"
+                else "operational_signal"
+                if decision == "other_important"
+                else None,
             }
         )
     return targets
@@ -171,15 +262,20 @@ def summarize_incremental_conversation(
     }
 
 
-def generate_period_report(period_type: str, anchor_date: str) -> dict:
+def generate_period_report(
+    period_type: str, anchor_date: str, scope: str = "feedback_only"
+) -> dict:
     start_date, end_date = _period_dates(period_type, anchor_date)
     timezone = ZoneInfo(REPORT_TIMEZONE)
     start = datetime.combine(start_date, time.min, timezone)
     end = datetime.combine(end_date, time.min, timezone)
+    in_scope_conversations = _summarizable_segment_ids(scope)
     versions = []
     for item in list_conversation_summaries(latest_only=False):
         timestamp = _parse_timestamp(item.get("lastMessageAt"), timezone)
         if timestamp and start <= timestamp < end:
+            if in_scope_conversations and item["conversationId"] not in in_scope_conversations:
+                continue
             versions.append(item)
     versions.sort(
         key=lambda item: (item.get("lastMessageAt") or "", item["conversationTitle"], item["id"])
@@ -217,6 +313,7 @@ def generate_period_report(period_type: str, anchor_date: str) -> dict:
             "contentMarkdown": content,
             "summaryIds": [item["id"] for item in versions],
             "sourceFingerprint": source_fingerprint,
+            "scope": _normalize_scope(scope),
         }
     )
 
