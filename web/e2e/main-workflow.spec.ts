@@ -119,7 +119,6 @@ test("item failure is quarantined while the queue continues and activity survive
       const id = decodeURIComponent(deliveryMatch[1]);
       attempts.push(id);
       const item = items.find((candidate) => candidate.id === id) as Item;
-      if (id === "good-1") await new Promise((resolve) => setTimeout(resolve, 250));
       if (id === "bad-1" && attempts.filter((value) => value === id).length === 1) {
         item.status = "delivery_failed";
         item.delivery = {
@@ -148,20 +147,26 @@ test("item failure is quarantined while the queue continues and activity survive
     return route.fulfill({ status: 404, json: { detail: "unhandled test route" } });
   });
 
-  await page.goto("/#pipeline");
-  await expect(page.getByRole("heading", { name: "三层消息入库流水线" })).toBeVisible();
+  // v0.3.0 起流水线迁到 #tools 下的「处理流水线」tab
+  await page.goto("/#tools");
+  await page.locator(".tools-tab", { hasText: "处理流水线" }).click();
+  // Pipeline 渲染就绪：01 步骤按钮 + 当前 view 的 h2 标题同时可见
+  await expect(page.getByRole("button", { name: /01.*确定性初筛/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "确定性初筛", level: 2 })).toBeVisible();
   await page.getByRole("button", { name: /02.*LLM 筛选/ }).click();
   await page.getByRole("checkbox", { name: /持续筛选与发布/ }).check();
   await page.getByRole("button", { name: "开始持续筛选" }).click();
-  await page.getByRole("button", { name: /概览/ }).click();
-  const activeTask = page.getByRole("button", { name: /正在运行 LLM 筛选/ });
-  await expect(activeTask).toBeVisible();
-  await activeTask.click();
 
+  // 三个候选按顺序入队，bad-1 触发隔离并保留在人工确认区
   await expect.poll(() => attempts).toEqual(["good-1", "bad-1", "good-2"]);
+  // 隔离后页面停在"需要你确认"视图，bad-1 的 errorCode 与 attemptCount 须如实出现
   await expect(page.getByText("转交失败")).toBeVisible();
   await expect(page.getByText(/原始消息不一致/)).toBeVisible();
+  await expect(page.getByText(/已尝试 1 次/)).toBeVisible();
+  // 只重试这一项，attempts 中 bad-1 出现第二次，其他项不得被重新发起
   await page.getByRole("button", { name: "仅重试这一项" }).click();
   await expect.poll(() => attempts.filter((id) => id === "bad-1").length).toBe(2);
+  await expect.poll(() => attempts).toEqual(["good-1", "bad-1", "good-2", "bad-1"]);
+  // 成功后隔离区不再显示该项目
   await expect(page.getByText("转交失败")).toHaveCount(0);
 });
