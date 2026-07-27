@@ -28,6 +28,19 @@ from .delivery import (
     StudentTrackLegacyJsonAdapter,
 )
 from .directory import StudentTrackApiDirectoryProvider, StudentTrackSQLiteProvider
+from .exceptions import (
+    CATEGORY_LABELS,
+    VALID_CATEGORIES,
+    defer_segment,
+    defer_segments,
+    list_exceptions,
+    restore_segment,
+    restore_segments,
+    resume_segment,
+    resume_segments,
+    trash_segment,
+    trash_segments,
+)
 from .gui_database import (
     align_triage_segment,
     archive_retired_student_identities,
@@ -84,6 +97,7 @@ from .paths import (
     STUDENT_TRACK_DATABASE_PATH,
 )
 from .summary_service import (
+    VALID_SUMMARY_SCOPES,
     export_summary_report,
     generate_period_report,
     incremental_summary_plan,
@@ -363,6 +377,10 @@ class StudentTrackIntegrationRequest(BaseModel):
     enabled: bool = True
     baseUrl: str = "http://127.0.0.1:3000"
     token: str = Field(default="", max_length=4096)
+
+
+class ExceptionSegmentIdsRequest(BaseModel):
+    segmentIds: list[str] = Field(min_length=1, max_length=200)
 
 
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
@@ -1396,6 +1414,78 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def triage_incomplete():
         return triage_incomplete_summary(source_profile()["id"])
 
+    @app.get("/api/v1/exceptions")
+    def exceptions(
+        category: str = "",
+        scope: str = "active",
+        limit: int = 200,
+    ):
+        try:
+            result = list_exceptions(category=category, scope=scope, limit=limit)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        return {
+            **result,
+            "categories": sorted(VALID_CATEGORIES),
+            "labels": {key: CATEGORY_LABELS[key] for key in sorted(VALID_CATEGORIES)},
+        }
+
+    @app.post("/api/v1/exceptions/{segment_id}/defer")
+    def defer_exception(segment_id: str):
+        try:
+            return defer_segment(segment_id)
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.post("/api/v1/exceptions/{segment_id}/resume")
+    def resume_exception(segment_id: str):
+        try:
+            return resume_segment(segment_id)
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.post("/api/v1/exceptions/{segment_id}/trash")
+    def trash_exception(segment_id: str):
+        try:
+            return trash_segment(segment_id)
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.post("/api/v1/exceptions/{segment_id}/restore")
+    def restore_exception(segment_id: str):
+        try:
+            return restore_segment(segment_id)
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.post("/api/v1/exceptions/defer")
+    def defer_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        try:
+            return defer_segments(request.segmentIds)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/exceptions/resume")
+    def resume_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        try:
+            return resume_segments(request.segmentIds)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/exceptions/trash")
+    def trash_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        try:
+            return trash_segments(request.segmentIds)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.post("/api/v1/exceptions/restore")
+    def restore_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        try:
+            return restore_segments(request.segmentIds)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
     @app.post("/api/v1/candidates")
     def new_candidate(request: CandidateRequest):
         try:
@@ -1474,8 +1564,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(400, str(error)) from error
 
     @app.get("/api/v1/summaries/targets")
-    def summary_targets(limit: int = 250):
-        return list_summary_targets(limit)
+    def summary_targets(limit: int = 250, scope: str = "feedback_only"):
+        try:
+            return {
+                "scope": scope,
+                "validScopes": list(VALID_SUMMARY_SCOPES),
+                "items": list_summary_targets(limit, scope),
+            }
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
 
     @app.get("/api/v1/summaries")
     def summaries(conversationId: str = "", latestOnly: bool = True):
@@ -1543,9 +1640,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         return list_summary_reports(limit)
 
     @app.post("/api/v1/reports")
-    def create_report(request: ReportRequest):
+    def create_report(request: ReportRequest, scope: str = "feedback_only"):
         try:
-            return generate_period_report(request.periodType, request.anchorDate)
+            return generate_period_report(request.periodType, request.anchorDate, scope)
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
