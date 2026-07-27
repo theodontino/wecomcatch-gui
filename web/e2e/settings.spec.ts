@@ -78,14 +78,14 @@ test.describe("Settings 隐私", () => {
   test("归档数据库路径与 settings 响应一致；不在 settings POST 中被改", async ({ page, apiCalls }) => {
     await page.route("**/api/v1/settings", async (route) => {
       if (route.request().method() !== "GET") return route.fallback();
-      await route.fulfill({ json: settingsWithPath("/Users/example/Private/wcc-archive.sqlite3") });
+      await route.fulfill({ json: settingsWithPath("[EXAMPLE]/wcc-archive.sqlite3") });
     });
 
     await page.goto("/#settings");
     await expect(page.getByRole("heading", { name: "设置与隐私", level: 1 })).toBeVisible();
     const pathBox = page.locator(".path-box");
     await expect(pathBox).toContainText("归档数据库");
-    await expect(pathBox.locator("code")).toHaveText("/Users/example/Private/wcc-archive.sqlite3");
+    await expect(pathBox.locator("code")).toHaveText("[EXAMPLE]/wcc-archive.sqlite3");
 
     // 触发一次 settings POST（保存），确认 paths 没有被写入请求体
     await page.getByRole("button", { name: "保存设置" }).click();
