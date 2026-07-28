@@ -19,7 +19,7 @@ flowchart TD
     Manifest --> Worker["后台逐会话只读归档"]
     Worker --> Merge["按消息序列合并去重"]
     Merge --> Baseline["成功后固化 last_observed_message_at"]
-    Baseline --> Export["export / summarize"]
+    Baseline --> Export["export"]
 ```
 
 公开归档入口只有 `sync-start`。局部扫描、手工选行和无目标的全 pending 归档

@@ -54,12 +54,5 @@
     "exclude_title_patterns": [],
     "exclude_subtitle_patterns": []
   },
-  "screenshot_retention_days": 90,
-  "openclaw": {
-    "enabled": false,
-    "command": ["openclaw"],
-    "max_retries": 3,
-    "timeout_seconds": 600,
-    "output_format": "markdown"
-  }
+  "screenshot_retention_days": 90
 }

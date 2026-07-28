@@ -24,7 +24,6 @@ from .exporting import export_completed
 from .filtering import annotate_candidates
 from .handoff import replay_publish_delivered
 from .jobs import archive_job_status, start_archive_pending_job, unfinished_target_ids
-from .openclaw import summarize_archive
 from .paths import (
     DATABASE_PATH,
     DIAGNOSTICS_DIR,
@@ -49,8 +48,6 @@ def main(argv=None) -> int:
     )
     subparsers.add_parser("sync-status", help="show the active sync job")
     subparsers.add_parser("export", help="export completed conversations")
-    summarize_parser = subparsers.add_parser("summarize", help="summarize one export")
-    summarize_parser.add_argument("conversation_id")
     subparsers.add_parser("repair-time", help="repair missing absolute message timestamps")
     subparsers.add_parser("status", help="show database status")
     pipeline_log_parser = subparsers.add_parser(
@@ -77,7 +74,6 @@ def main(argv=None) -> int:
             "sync-start": command_sync_start,
             "sync-status": command_sync_status,
             "export": command_export,
-            "summarize": lambda: command_summarize(args.conversation_id),
             "repair-time": command_repair_time,
             "status": command_status,
             "pipeline-log": lambda: command_pipeline_log(args.runs, args.events),
@@ -275,23 +271,6 @@ def command_export() -> int:
     print(
         json.dumps(
             {"exported": len(results), "directory": str(EXPORTS_DIR)}, ensure_ascii=False, indent=2
-        )
-    )
-    return 0
-
-
-def command_summarize(conversation_id: str) -> int:
-    config = load_config()
-    archive_path = EXPORTS_DIR / "conversations" / conversation_id / "archive.md"
-    if not archive_path.exists():
-        raise RuntimeError("export the conversation before summarizing it")
-    output_path = archive_path.parent / "summary.md"
-    result = summarize_archive(str(archive_path), str(output_path), config["openclaw"])
-    print(
-        json.dumps(
-            {"conversation_id": conversation_id, "summary": result["output"]},
-            ensure_ascii=False,
-            indent=2,
         )
     )
     return 0

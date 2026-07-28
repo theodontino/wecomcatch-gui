@@ -12,6 +12,9 @@ def load_config() -> dict:
     if CONFIG_PATH.exists():
         with CONFIG_PATH.open("r", encoding="utf-8") as handle:
             _merge(config, json.load(handle))
+    # OpenClaw belongs to WCL. Ignore a historical local key instead of making
+    # users edit their existing config.local.json during the WCG separation.
+    config.pop("openclaw", None)
     if config.get("safety_mode") != "no_outbound_communication":
         raise RuntimeError("safety_mode must remain no_outbound_communication")
     return config

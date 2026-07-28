@@ -1,4 +1,0 @@
-interface:
-  display_name: "WeComCatch Archive"
-  short_description: "Full-scan and archive changed WeCom chats safely"
-  default_prompt: "Use WeComCatch sync-start for a complete sidebar scan and absolute-time targeted archive, monitor with sync-status, and never send any WeCom message."
