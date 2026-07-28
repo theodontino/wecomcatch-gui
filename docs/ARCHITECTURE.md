@@ -57,21 +57,19 @@ WeCom source profile
 
 For StudentTrack, the GUI pipeline is deliberately staged: a deterministic roster
 scan first builds the complete pending queue without an LLM; the LLM-ingestion
-stage then consumes that queue and automatically submits medium/high-value
-learning or communication evidence to StudentTrack's pending-review API. Roster
-discovery never waits for model throughput, and LLM ingestion never discovers
-new archive messages. Routine acknowledgements and logistics remain local.
+stage then consumes that queue and atomically publishes medium/high-value
+learning or communication evidence as `wcc.student-track-file.v1`. The roster
+is fetched only by the explicit refresh action and all routine reads use the
+cached snapshot. Roster discovery never waits for model throughput, and LLM
+ingestion never discovers new archive messages. Routine acknowledgements and
+logistics remain local.
 StudentTrack owns business extraction, evidence validation, teacher review and
 all teaching records. WCC never migrates or writes the StudentTrack database.
 Both model stages use deterministic short references (`M001`, `M002`, ...)
 inside prompts and restore archive-local message IDs only after validation.
-StudentTrack directory versions remain provenance markers: a version change is
-accepted when current stable student ID, name and business student number still
-match. Item-scoped delivery failures are quarantined while system-scoped
-failures open the circuit and preserve the remaining ready queue.
-The earlier directory,
-extraction and legacy JSON endpoints remain only as a temporary migration
-compatibility surface and are not part of the primary GUI workflow.
+Directory snapshot versions remain WCC-local provenance markers. Packages never
+contain StudentTrack student IDs, classes, sessions or formal business records.
+The earlier candidate-batch HTTP and legacy JSON adapters are removed.
 
 All local checkouts share a per-user operating-system file lease while scanning
 or archiving. The lease descriptor is inherited by the background worker, so a

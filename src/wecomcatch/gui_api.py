@@ -22,12 +22,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .config import load_config, save_conversation_filter
 from .database import status as archive_status
-from .delivery import (
-    StudentTrackApiDeliveryAdapter,
-    StudentTrackDeliveryError,
-    StudentTrackLegacyJsonAdapter,
-)
-from .directory import StudentTrackApiDirectoryProvider, StudentTrackSQLiteProvider
+from .directory import StudentTrackApiDirectoryProvider
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
@@ -45,7 +40,6 @@ from .gui_database import (
     align_triage_segment,
     archive_retired_student_identities,
     batch_update_triage_status,
-    create_candidate,
     delete_review_data,
     get_directory_snapshot,
     get_roster_gate_watermark,
@@ -66,7 +60,6 @@ from .gui_database import (
     record_pipeline_event,
     remembered_student_ids,
     save_directory_snapshot,
-    save_mapping,
     save_roster_gate_watermark,
     save_setting,
     save_source_identity_mapping,
@@ -74,7 +67,6 @@ from .gui_database import (
     save_triage_watermark,
     start_pipeline_run,
     triage_incomplete_summary,
-    update_candidate_status,
     update_pipeline_run,
 )
 from .gui_tasks import TASKS
@@ -87,14 +79,12 @@ from .message_packages import (
     load_archived_message_package,
     source_profile,
 )
-from .model_extraction import run_openai_compatible_extraction, validate_grounded_evidence
 from .openai_compat import authentication_required
 from .paths import (
     DATABASE_PATH,
     EXPORTS_DIR,
     GUI_DATABASE_PATH,
     PROJECT_ROOT,
-    STUDENT_TRACK_DATABASE_PATH,
 )
 from .summary_service import (
     VALID_SUMMARY_SCOPES,
@@ -120,6 +110,8 @@ PROXY_HEADERS = {
     "x-real-ip",
 }
 PIPELINE_OPERATION_LOCK = Lock()
+ROSTER_STALE_HOURS = 24
+ROSTER_EXPIRED_HOURS = 24 * 7
 
 
 def _exclusive_pipeline_operation(function):
@@ -151,24 +143,9 @@ def _elapsed_ms(started_at: float) -> int:
 
 
 def _pipeline_error_code(error: Exception) -> str:
-    if isinstance(error, StudentTrackDeliveryError):
-        return error.code
     if isinstance(error, HTTPException):
         return f"http_{error.status_code}"
     return type(error).__name__
-
-
-def _delivery_error_message(code: str) -> str:
-    return {
-        "auth_failed": "Student Track 集成凭据无效",
-        "directory_conflict": "学生身份需要重新对齐",
-        "invalid_batch": "当前候选数据未通过入库校验",
-        "evidence_mismatch": "模型证据与原始消息不一致",
-        "model_not_found": "Student Track 配置的模型不可用",
-        "model_output_invalid": "Student Track 模型输出未通过校验",
-        "service_unavailable": "Student Track 或其模型服务暂时不可用",
-        "internal_error": "Student Track 返回了无法安全识别的错误",
-    }.get(code, "Student Track 入库失败")
 
 
 def _pipeline_run_counts(source_id: str) -> dict:
@@ -222,47 +199,6 @@ def _pipeline_has_unresolved_work(counts: dict) -> bool:
     )
 
 
-class SnapshotRequest(BaseModel):
-    semesterId: str = ""
-    classId: str = ""
-
-
-class MappingRequest(BaseModel):
-    conversationId: str
-    conversationTitle: str
-    studentId: str
-    snapshotVersion: str
-
-
-class CandidateRequest(BaseModel):
-    conversationId: str
-    conversationTitle: str
-    studentId: Optional[str] = None
-    studentBusinessId: Optional[str] = None
-    studentName: Optional[str] = None
-    sessionCode: Optional[str] = None
-    occurredAt: Optional[str] = None
-    target: str = "家长"
-    summary: str
-    confidence: str = "medium"
-    evidence: list[dict] = Field(default_factory=list)
-    sourceMessageIds: list[str] = Field(default_factory=list)
-    modelProvider: str = "deterministic"
-    modelName: str = "manual"
-    modelVersion: str = "local"
-    extractionVersion: str = "1"
-    snapshotVersion: Optional[str] = None
-
-
-class BatchRequest(BaseModel):
-    candidateIds: list[str]
-    action: str
-
-
-class ExportRequest(BaseModel):
-    candidateIds: Optional[list[str]] = None
-
-
 class SettingsRequest(BaseModel):
     cloudModelEnabled: bool = False
     provider: str = "openai-compatible"
@@ -275,13 +211,6 @@ class SettingsRequest(BaseModel):
 
 class ApiKeyRequest(BaseModel):
     apiKey: str = Field(min_length=1, max_length=4096)
-
-
-class ModelExtractionRequest(BaseModel):
-    conversationId: str
-    messageIds: list[str] = Field(min_length=1, max_length=100)
-    sessionCode: str
-    acknowledgeExternalData: bool = False
 
 
 class DeleteDataRequest(BaseModel):
@@ -334,7 +263,6 @@ class TriageArchivePolicyRequest(BaseModel):
 
 class RosterPolicyRequest(BaseModel):
     enabled: bool = True
-    refreshIntervalHours: int = Field(default=24, ge=1, le=168)
     bindingMode: str = "suggest"
 
 
@@ -387,28 +315,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     csrf_token = secrets.token_urlsafe(32)
-    roster_refresh_task = None
-
-    async def periodic_roster_refresh():
-        while True:
-            await asyncio.sleep(60)
-            try:
-                await asyncio.to_thread(_refresh_roster_if_due, False)
-            except (RuntimeError, ValueError, sqlite3.Error):
-                # Status is persisted by the refresh helper and shown in the GUI.
-                pass
-
-    if not allow_test_client:
-
-        @app.on_event("startup")
-        async def start_roster_refresh_worker():
-            nonlocal roster_refresh_task
-            roster_refresh_task = asyncio.create_task(periodic_roster_refresh())
-
-        @app.on_event("shutdown")
-        async def stop_roster_refresh_worker():
-            if roster_refresh_task is not None:
-                roster_refresh_task.cancel()
 
     @app.middleware("http")
     async def local_security(request: Request, call_next):
@@ -557,21 +463,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/directory")
     def directory(semesterId: str = "", classId: str = ""):
         try:
-            return _directory_provider().snapshot(semesterId, classId)
-        except (sqlite3.Error, RuntimeError, ValueError) as error:
-            raise HTTPException(503, "Student Track directory is unavailable") from error
-
-    @app.get("/api/v1/directory/snapshots")
-    def snapshots():
-        return list_directory_snapshots()
-
-    @app.post("/api/v1/directory/snapshots")
-    def create_snapshot(request: SnapshotRequest):
-        try:
-            payload = _directory_provider().snapshot(request.semesterId, request.classId)
-            return {**save_directory_snapshot(payload), "directory": payload}
-        except (sqlite3.Error, ValueError) as error:
-            raise HTTPException(400, str(error)) from error
+            return _cached_directory_snapshot(semesterId, classId)
+        except ValueError:
+            return {
+                "version": "",
+                "source": "student-track-api-cache",
+                "scope": {"semesterId": semesterId or None, "classId": classId or None},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": [],
+                "cache": _directory_cache_status(),
+            }
 
     @app.get("/api/v1/directory/refresh-status")
     def directory_refresh_status():
@@ -580,7 +483,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/directory/refresh")
     def refresh_directory():
         try:
-            return _refresh_roster_if_due(True)
+            return _refresh_roster()
         except (sqlite3.Error, RuntimeError, ValueError) as error:
             raise HTTPException(409, str(error)) from error
 
@@ -614,22 +517,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             return {"suggestion": suggestion, "mapping": mapping}
         except (StopIteration, ValueError) as error:
             raise HTTPException(409, "student is no longer in the current roster") from error
-
-    @app.get("/api/v1/mappings")
-    def mappings():
-        titles = {item["id"]: item.get("title") or "" for item in conversations(250, 0)}
-        return list_mappings(titles)
-
-    @app.post("/api/v1/mappings")
-    def create_mapping(request: MappingRequest):
-        try:
-            return save_mapping(request.model_dump())
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-
-    @app.get("/api/v1/candidates")
-    def candidates(status: str = ""):
-        return list_candidates(status)
 
     @app.get("/api/v1/triage")
     def triage_segments(status: str = ""):
@@ -732,8 +619,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             model_name=profile.get("model") or "",
         )
         try:
-            snapshot = _directory_provider().snapshot()
-            save_directory_snapshot(snapshot)
+            snapshot = _require_cached_directory(for_new_queue=True)
             roster_names = [
                 str(s.get("name") or "").strip()
                 for s in snapshot.get("students") or []
@@ -1012,8 +898,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             )
             raise HTTPException(409, "a semantic triage model profile must be selected")
         try:
-            snapshot = _directory_provider().snapshot()
-            save_directory_snapshot(snapshot)
+            snapshot = _require_cached_directory()
             pending = [
                 item
                 for item in list_triage_segments(status="pending_triage")
@@ -1205,8 +1090,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             package = load_archived_message_package(
                 segment["messageIds"], segment["conversationId"]
             )
-            snapshot = _directory_provider().snapshot()
-            save_directory_snapshot(snapshot)
+            snapshot = _require_cached_directory()
             remembered = remembered_student_ids(
                 package["sourceId"],
                 package["conversation"]["id"],
@@ -1268,94 +1152,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 **_pipeline_run_counts(source_id),
             )
             raise HTTPException(409, str(error)) from error
-
-    @app.post("/api/v1/triage/{segment_id}/deliver")
-    def deliver_segment(segment_id: str):
-        started_at = perf_counter()
-        source_id = source_profile()["id"]
-        run = _ensure_pipeline_run(source_id, "manual-delivery")
-        try:
-            stored = load_settings().get("studentTrack") or {}
-            if not stored.get("enabled") or not ModelKeychain("student-track-integration").exists():
-                raise RuntimeError("Student Track API integration is not configured")
-            result = StudentTrackApiDeliveryAdapter(
-                stored.get("baseUrl") or "http://127.0.0.1:3000",
-                ModelKeychain("student-track-integration").load(),
-            ).deliver(segment_id)
-            duration_ms = _elapsed_ms(started_at)
-            counts = _pipeline_run_counts(source_id)
-            update_pipeline_run(
-                run["id"],
-                "checkpoint" if _pipeline_has_unresolved_work(counts) else "completed",
-                duration_delta_ms=duration_ms,
-                **counts,
-            )
-            record_pipeline_event(
-                "student_track_delivery",
-                "completed",
-                source_id=source_id,
-                run_id=run["id"],
-                item_count=1,
-                duration_ms=duration_ms,
-                metrics={
-                    **_pipeline_event_metrics(counts),
-                    "draftCount": len(result.get("drafts") or []),
-                    "resultingStatus": "delivered",
-                },
-            )
-            return result
-        except StudentTrackDeliveryError as error:
-            duration_ms = _elapsed_ms(started_at)
-            record_pipeline_event(
-                "student_track_delivery",
-                "blocked" if error.scope == "system" else "failed",
-                source_id=source_id,
-                run_id=run["id"],
-                duration_ms=duration_ms,
-                error_code=error.code,
-            )
-            update_pipeline_run(
-                run["id"],
-                "failed" if error.scope == "system" else "checkpoint",
-                failed_delta=1,
-                duration_delta_ms=duration_ms,
-                error_code=error.code,
-                **_pipeline_run_counts(source_id),
-            )
-            status = (
-                409
-                if error.code == "directory_conflict"
-                else (422 if error.scope == "item" else 503)
-            )
-            raise HTTPException(
-                status,
-                {
-                    "code": error.code,
-                    "scope": error.scope,
-                    "retryable": error.retryable,
-                    "message": _delivery_error_message(error.code),
-                },
-            ) from error
-        except (ValueError, RuntimeError) as error:
-            duration_ms = _elapsed_ms(started_at)
-            error_code = _pipeline_error_code(error)
-            record_pipeline_event(
-                "student_track_delivery",
-                "failed",
-                source_id=source_id,
-                run_id=run["id"],
-                duration_ms=duration_ms,
-                error_code=error_code,
-            )
-            update_pipeline_run(
-                run["id"],
-                "failed",
-                failed_delta=1,
-                duration_delta_ms=duration_ms,
-                error_code=error_code,
-                **_pipeline_run_counts(source_id),
-            )
-            raise HTTPException(409, "Student Track delivery validation failed") from error
 
     @app.post("/api/v1/triage/batch-status")
     def update_triage_batch_status(request: TriageBatchStatusRequest):
@@ -1486,83 +1282,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
-    @app.post("/api/v1/candidates")
-    def new_candidate(request: CandidateRequest):
-        try:
-            payload = request.model_dump()
-            selected_messages = _load_messages(request.conversationId, request.sourceMessageIds)
-            payload["evidence"] = validate_grounded_evidence(
-                selected_messages, payload.get("evidence") or []
-            )
-            return create_candidate(payload)
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-
-    @app.post("/api/v1/extractions/openai-compatible")
-    def model_extraction(request: ModelExtractionRequest):
-        conversation_title = _conversation_title(request.conversationId)
-        mapping = next(
-            (
-                item
-                for item in list_mappings({request.conversationId: conversation_title})
-                if item["conversationId"] == request.conversationId and item["status"] == "valid"
-            ),
-            None,
-        )
-        if mapping is None:
-            raise HTTPException(400, "a valid manual contact mapping is required")
-        selected_messages = _load_messages(request.conversationId, request.messageIds)
-        model_settings = load_settings().get("model", {})
-        try:
-            extracted = run_openai_compatible_extraction(
-                model_settings, selected_messages, request.acknowledgeExternalData
-            )
-            return create_candidate(
-                {
-                    "conversationId": request.conversationId,
-                    "conversationTitle": conversation_title,
-                    "studentId": mapping["studentId"],
-                    "studentBusinessId": mapping["studentBusinessId"],
-                    "studentName": mapping["studentName"],
-                    "sessionCode": request.sessionCode,
-                    "occurredAt": next(
-                        (
-                            item.get("sent_at")
-                            for item in reversed(selected_messages)
-                            if item.get("sent_at")
-                        ),
-                        None,
-                    ),
-                    "summary": extracted["summary"],
-                    "confidence": extracted["confidence"],
-                    "evidence": extracted["evidence"],
-                    "sourceMessageIds": request.messageIds,
-                    "modelProvider": "openai-compatible",
-                    "modelName": model_settings.get("model") or "",
-                    "modelVersion": "configured",
-                    "extractionVersion": "1",
-                    "snapshotVersion": mapping["snapshotVersion"],
-                }
-            )
-        except RuntimeError as error:
-            raise HTTPException(409, str(error)) from error
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-
-    @app.post("/api/v1/candidates/batch")
-    def candidate_batch(request: BatchRequest):
-        status_by_action = {
-            "confirm": "confirmed",
-            "ignore": "ignored",
-            "requeue": "pending_review",
-        }
-        if request.action not in status_by_action:
-            raise HTTPException(400, "unsupported batch action")
-        try:
-            return update_candidate_status(request.candidateIds, status_by_action[request.action])
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-
     @app.get("/api/v1/summaries/targets")
     def summary_targets(limit: int = 250, scope: str = "feedback_only"):
         try:
@@ -1653,17 +1372,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
-    @app.post("/api/v1/student-track/export/preview")
-    def export_preview(request: ExportRequest):
-        return StudentTrackLegacyJsonAdapter().preview(request.candidateIds)
-
-    @app.post("/api/v1/student-track/export")
-    def export_candidates(request: ExportRequest):
-        try:
-            return StudentTrackLegacyJsonAdapter().export(request.candidateIds)
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-
     @app.get("/api/v1/settings")
     def settings():
         stored = load_settings()
@@ -1679,7 +1387,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "privacy": stored.get("privacy", {"retentionDays": 90, "noticeRead": False}),
             "paths": {
                 "archiveDatabase": str(DATABASE_PATH),
-                "studentTrackDatabase": str(STUDENT_TRACK_DATABASE_PATH),
             },
             "keychainConfigured": ModelKeychain().exists(),
             "modelAuthenticationRequired": authentication_required(
@@ -1849,34 +1556,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     return app
 
 
-def _load_messages(conversation_id: str, message_ids: list) -> list:
-    unique_ids = list(dict.fromkeys(message_ids))
-    if not unique_ids:
-        raise ValueError("at least one source message is required")
-    placeholders = ",".join("?" for _item in unique_ids)
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
-        rows = connection.execute(
-            f"SELECT id, content, sent_at FROM messages "
-            f"WHERE conversation_id=? AND id IN ({placeholders}) ORDER BY sequence_order, created_at",
-            (conversation_id, *unique_ids),
-        ).fetchall()
-    indexed = {row["id"]: dict(row) for row in rows}
-    if any(message_id not in indexed for message_id in unique_ids):
-        raise ValueError("source message is outside the selected conversation")
-    return [indexed[message_id] for message_id in unique_ids]
-
-
-def _conversation_title(conversation_id: str) -> str:
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        row = connection.execute(
-            "SELECT title FROM conversation_current_state WHERE id=?", (conversation_id,)
-        ).fetchone()
-    if row is None:
-        raise ValueError("conversation not found")
-    return row[0] or ""
-
-
 def _triage_archive_threshold() -> int:
     value = (load_settings().get("triageArchivePolicy") or {}).get("thresholdMonths", 6)
     return int(value) if int(value) in {3, 6} else 6
@@ -1917,7 +1596,7 @@ def _months_ago(months: int) -> datetime:
 
 
 def _retired_identity_eligibility(threshold_months: int) -> list:
-    snapshot = _directory_provider().snapshot()
+    snapshot = _require_cached_directory()
     directory_names = {
         str(item.get("name") or "").strip()
         for item in snapshot.get("students") or []
@@ -2001,11 +1680,11 @@ def _parse_datetime(value: str) -> Optional[datetime]:
 
 def _roster_policy(stored: dict = None) -> dict:
     stored = stored or load_settings()
+    saved = stored.get("rosterPolicy") or {}
     return {
         "enabled": True,
-        "refreshIntervalHours": 24,
         "bindingMode": "suggest",
-        **(stored.get("rosterPolicy") or {}),
+        **{key: value for key, value in saved.items() if key != "refreshIntervalHours"},
     }
 
 
@@ -2023,29 +1702,91 @@ def _roster_refresh_status() -> dict:
         "newStudentCount": int(state.get("newStudentCount") or 0),
         "pendingSuggestionCount": sum(item.get("status") == "pending" for item in suggestions),
         "suggestions": suggestions,
+        "cache": _directory_cache_status(),
     }
 
 
-def _refresh_roster_if_due(force: bool = False) -> dict:
+def _latest_directory_snapshot() -> tuple[dict, dict]:
+    snapshots = list_directory_snapshots()
+    if not snapshots:
+        raise ValueError("roster_snapshot_missing")
+    metadata = snapshots[0]
+    return get_directory_snapshot(metadata["version"]), metadata
+
+
+def _directory_cache_status() -> dict:
+    try:
+        _payload, metadata = _latest_directory_snapshot()
+    except ValueError:
+        return {
+            "state": "missing",
+            "ageHours": None,
+            "staleAfterHours": ROSTER_STALE_HOURS,
+            "expiresAfterHours": ROSTER_EXPIRED_HOURS,
+            "createdAt": None,
+        }
+    created_at = _parse_datetime(metadata.get("createdAt") or "")
+    age_hours = (
+        max(0.0, (datetime.now(timezone.utc) - created_at).total_seconds() / 3600)
+        if created_at
+        else float(ROSTER_EXPIRED_HOURS)
+    )
+    state = (
+        "expired"
+        if age_hours >= ROSTER_EXPIRED_HOURS
+        else "stale"
+        if age_hours >= ROSTER_STALE_HOURS
+        else "fresh"
+    )
+    return {
+        "state": state,
+        "ageHours": round(age_hours, 1),
+        "staleAfterHours": ROSTER_STALE_HOURS,
+        "expiresAfterHours": ROSTER_EXPIRED_HOURS,
+        "createdAt": metadata.get("createdAt"),
+    }
+
+
+def _cached_directory_snapshot(semester_id: str = "", class_id: str = "") -> dict:
+    payload, _metadata = _latest_directory_snapshot()
+    if not semester_id and not class_id:
+        return {**payload, "cache": _directory_cache_status()}
+    students = [
+        item
+        for item in payload.get("students") or []
+        if not class_id or item.get("classId") == class_id
+    ]
+    sessions = [
+        item
+        for item in payload.get("sessions") or []
+        if (not semester_id or item.get("semesterId") == semester_id)
+        and (not class_id or item.get("classId") in {None, class_id})
+    ]
+    return {
+        **payload,
+        "scope": {"semesterId": semester_id or None, "classId": class_id or None},
+        "students": students,
+        "sessions": sessions,
+        "cache": _directory_cache_status(),
+    }
+
+
+def _require_cached_directory(for_new_queue: bool = False) -> dict:
+    try:
+        payload, _metadata = _latest_directory_snapshot()
+    except ValueError as error:
+        raise RuntimeError("roster_snapshot_missing") from error
+    cache = _directory_cache_status()
+    if for_new_queue and cache["state"] == "expired":
+        raise RuntimeError("roster_snapshot_expired")
+    return payload
+
+
+def _refresh_roster() -> dict:
     stored = load_settings()
     policy = _roster_policy(stored)
     state = stored.get("rosterRefreshState") or {}
     now = datetime.now(timezone.utc)
-    if not force and not policy["enabled"]:
-        return {**_roster_refresh_status(), "refreshed": False, "reason": "disabled"}
-    last_success = _parse_datetime(state.get("lastSuccessfulAt") or "")
-    due_at = (
-        last_success + timedelta(hours=int(policy["refreshIntervalHours"]))
-        if last_success
-        else None
-    )
-    if not force and due_at and now < due_at:
-        return {
-            **_roster_refresh_status(),
-            "refreshed": False,
-            "reason": "not_due",
-            "nextRefreshAt": due_at.isoformat(),
-        }
 
     previous = None
     snapshots = list_directory_snapshots()
@@ -2059,7 +1800,7 @@ def _refresh_roster_if_due(force: bool = False) -> dict:
         current = _directory_provider().snapshot()
         save_directory_snapshot(current)
         changes = _reconcile_roster_bindings(
-            previous, current, policy["bindingMode"], include_all=force
+            previous, current, policy["bindingMode"], include_all=True
         )
         state = {
             "lastAttemptAt": attempt_at,
@@ -2177,14 +1918,14 @@ def _reconcile_roster_bindings(
 
 def _directory_provider():
     stored = load_settings().get("studentTrack") or {}
-    if stored.get("enabled"):
-        if not ModelKeychain("student-track-integration").exists():
-            raise RuntimeError("Student Track integration token is not configured")
-        return StudentTrackApiDirectoryProvider(
-            stored.get("baseUrl") or "http://127.0.0.1:3000",
-            ModelKeychain("student-track-integration").load(),
-        )
-    return StudentTrackSQLiteProvider(STUDENT_TRACK_DATABASE_PATH)
+    if not stored.get("enabled"):
+        raise RuntimeError("Student Track roster API is not configured")
+    if not ModelKeychain("student-track-integration").exists():
+        raise RuntimeError("Student Track roster API token is not configured")
+    return StudentTrackApiDirectoryProvider(
+        stored.get("baseUrl") or "http://127.0.0.1:3000",
+        ModelKeychain("student-track-integration").load(),
+    )
 
 
 def _conversation_policy_response() -> dict:

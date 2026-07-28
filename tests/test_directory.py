@@ -1,50 +1,52 @@
-import sqlite3
-import tempfile
+import json
 import unittest
-from pathlib import Path
+from unittest.mock import Mock, patch
 
-from wecomcatch.directory import StudentTrackSQLiteProvider
+from wecomcatch.directory import StudentTrackApiDirectoryProvider
 
 
-class StudentTrackSQLiteProviderTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp.name) / "student-track.db"
-        connection = sqlite3.connect(self.path)
-        connection.executescript(
-            '''
-            CREATE TABLE "Class" (id TEXT PRIMARY KEY, code TEXT, name TEXT);
-            CREATE TABLE "Student" (id TEXT PRIMARY KEY, name TEXT, studentId TEXT, classId TEXT, gender TEXT);
-            CREATE TABLE "Semester" (id TEXT PRIMARY KEY, name TEXT, startDate TEXT, endDate TEXT);
-            CREATE TABLE "ClassSession" (id TEXT PRIMARY KEY, code TEXT, semesterId TEXT,
-              semesterNumber INTEGER, date TEXT, classId TEXT);
-            INSERT INTO "Class" VALUES ('class-1', 'C1', '一班');
-            INSERT INTO "Student" VALUES ('student-1', '张三', 'test-S001', 'class-1', '男');
-            INSERT INTO "Semester" VALUES ('semester-1', '测试学期', '2026-01-01', '2026-06-30');
-            INSERT INTO "ClassSession" VALUES ('session-1', 'test-session-1', 'semester-1', 1,
-              '2026-01-02', 'class-1');
-            CREATE TABLE "Communication" (id TEXT, summary TEXT);
-            INSERT INTO "Communication" VALUES ('private-1', '不得读取的正文');
-            '''
-        )
-        connection.commit()
-        connection.close()
+class StudentTrackApiDirectoryProviderTest(unittest.TestCase):
+    def test_reads_minimal_directory_from_authenticated_loopback_api(self):
+        payload = {
+            "version": "directory-v1",
+            "source": "student-track-api",
+            "scope": {"semesterId": "semester-1", "classId": "class-1"},
+            "classes": [{"id": "class-1", "name": "一班"}],
+            "semesters": [{"id": "semester-1", "name": "测试学期"}],
+            "sessions": [{"id": "session-1", "code": "test-session-1"}],
+            "students": [{"id": "student-1", "studentId": "S001", "name": "张三"}],
+        }
+        response = Mock()
+        response.read.return_value = json.dumps(payload).encode("utf-8")
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
 
-    def tearDown(self):
-        self.temp.cleanup()
+        with patch("wecomcatch.directory.urlopen", return_value=response) as urlopen:
+            snapshot = StudentTrackApiDirectoryProvider(
+                "http://127.0.0.1:3000", "secret-token"
+            ).snapshot("semester-1", "class-1")
 
-    def test_reads_only_minimal_directory_tables(self):
-        snapshot = StudentTrackSQLiteProvider(self.path).snapshot("semester-1", "class-1")
-        self.assertEqual(["test-S001"], [item["studentId"] for item in snapshot["students"]])
-        self.assertEqual(["test-session-1"], [item["code"] for item in snapshot["sessions"]])
-        self.assertNotIn("不得读取", str(snapshot))
-        self.assertEqual(20, len(snapshot["version"]))
+        self.assertEqual(payload, snapshot)
+        request = urlopen.call_args.args[0]
+        self.assertEqual("Bearer secret-token", request.get_header("Authorization"))
+        self.assertIn("semesterId=semester-1", request.full_url)
+        self.assertIn("classId=class-1", request.full_url)
 
-    def test_connection_rejects_writes(self):
-        provider = StudentTrackSQLiteProvider(self.path)
-        with provider.connect() as connection:
-            with self.assertRaises(sqlite3.OperationalError):
-                connection.execute('INSERT INTO "Class" VALUES ("class-2", "C2", "二班")')
+    def test_rejects_non_loopback_student_track_address(self):
+        provider = StudentTrackApiDirectoryProvider("https://student-track.example", "token")
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            provider.snapshot()
+
+    def test_rejects_invalid_api_payload(self):
+        response = Mock()
+        response.read.return_value = b'{"students":[]}'
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        with patch("wecomcatch.directory.urlopen", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "invalid snapshot"):
+                StudentTrackApiDirectoryProvider(
+                    "http://localhost:3000", "token"
+                ).snapshot()
 
 
 if __name__ == "__main__":

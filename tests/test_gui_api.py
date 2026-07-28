@@ -112,15 +112,16 @@ class GuiApiSecurityTest(unittest.TestCase):
     def test_triage_run_accepts_limit_and_uses_pending_gate_queue(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
-        directory = Mock()
-        directory.snapshot.return_value = {"version": "directory-v1", "students": []}
         settings = {
             "modelProfiles": [{"id": "local-triage", "model": "test-model"}],
             "modelAssignments": {"triageProfileId": "local-triage"},
         }
         with patch.object(gui_api, "load_settings", return_value=settings), \
-             patch.object(gui_api, "_directory_provider", return_value=directory), \
-             patch.object(gui_api, "save_directory_snapshot"), \
+             patch.object(
+                 gui_api,
+                 "_require_cached_directory",
+                 return_value={"version": "directory-v1", "students": []},
+             ), \
              patch.object(gui_api, "source_profile", return_value={"id": "source-1"}), \
              patch.object(
                  gui_api, "list_triage_segments", return_value=[]
@@ -140,6 +141,32 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual("completed", pipeline_log["runs"][0]["status"])
         self.assertEqual("semantic_triage", pipeline_log["events"][0]["operation"])
         self.assertEqual("noop", pipeline_log["events"][0]["outcome"])
+
+    def test_directory_endpoint_returns_missing_cache_without_contacting_student_track(self):
+        with patch.object(gui_api, "_directory_provider") as provider:
+            response = self.client.get("/api/v1/directory")
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("missing", response.json()["cache"]["state"])
+        self.assertEqual([], response.json()["students"])
+        provider.assert_not_called()
+
+    def test_expired_cache_blocks_only_new_roster_gate(self):
+        with patch.object(
+            gui_api,
+            "_latest_directory_snapshot",
+            return_value=({"version": "directory-v1", "students": []}, {"createdAt": ""}),
+        ), patch.object(
+            gui_api,
+            "_directory_cache_status",
+            return_value={"state": "expired"},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "roster_snapshot_expired"):
+                gui_api._require_cached_directory(for_new_queue=True)
+            self.assertEqual(
+                "directory-v1",
+                gui_api._require_cached_directory(for_new_queue=False)["version"],
+            )
 
     def test_pipeline_start_reuses_the_single_process_lock(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

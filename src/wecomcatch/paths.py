@@ -30,10 +30,6 @@ STUDENT_TRACK_EXCHANGE_ROOT = _path_from_env(
     "WECOMCATCH_ST_EXCHANGE_ROOT",
     Path.home() / "Library" / "Application Support" / "WCC Student Track Exchange",
 )
-STUDENT_TRACK_DATABASE_PATH = _path_from_env(
-    "STUDENT_TRACK_DATABASE_PATH",
-    PROJECT_ROOT.parent / "档案中心" / "student-track" / "dev.db",
-)
 
 
 def ensure_layout() -> None:

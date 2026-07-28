@@ -38,9 +38,11 @@ and are not committed.
 
 The primary processing workspace has three explicit checkpoints:
 
-1. Refresh the StudentTrack roster when needed, then run **确定性初筛**. It scans
+1. Explicitly refresh the StudentTrack roster when needed, then run **确定性初筛**. It scans
    to the current archive watermark and builds the complete pending queue without
-   calling an LLM.
+   calling an LLM. Ordinary page loads and model calls use only the last valid
+   local snapshot. Snapshots older than 24 hours warn; those older than seven
+   days block only creation of a new deterministic queue.
 2. Run **LLM 筛选**. Continuous mode consumes the complete queue until empty;
    single-batch mode stops after at most 100 segments. Feedback-relevant results
    are atomically published to the local Student Track relay.
@@ -62,9 +64,8 @@ LLM ingestion should be resumed from its saved five-item checkpoint.
 
 Optional local path overrides include `WECOMCATCH_GUI_DATABASE_PATH`. Keep
 development and frozen profiles on separate runtime, GUI database and
-configuration paths. Student Track should point all
-of its WCC environment variables to the frozen profile, not the development
-checkout.
+configuration paths. Student Track does not point at, start, or inspect either
+WCC profile; the only shared runtime path is the neutral handoff relay.
 
 The GUI pipeline writes privacy-safe structured audit records to its own
 `gui.sqlite3`. Inspect them without starting the GUI:
@@ -87,9 +88,9 @@ writes only `v1/receipts`. JSON is atomically renamed first and its SHA-256 mark
 is written last. Published packages are immutable and are never moved or deleted
 by either application.
 
-The GUI “中转仓库” page shows ready packages and Student Track receipts. Existing
-loopback API delivery remains available as an explicit compatibility fallback,
-but the normal pipeline no longer requires Student Track to be online.
+The GUI “中转仓库” page shows ready packages and Student Track receipts. Business
+delivery has no HTTP or manual-JSON fallback. The only online integration is the
+authenticated read-only roster endpoint used by the explicit refresh action.
 
 Before a live sync, confirm no other profile owns the WeCom control lease. A
 second profile exits before inspecting or moving the WeCom window. The FastAPI

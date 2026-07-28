@@ -96,8 +96,9 @@ The independent GUI database stores settings and optional summary artifacts:
   boundaries, source summary IDs and a source fingerprint.
 
 Legacy `directory_snapshots`, `contact_mappings` and `extraction_candidates`
-tables remain temporarily for migration compatibility, not as the current WCC
-product boundary. New downstream integrations must consume message packages.
+tables remain as frozen historical data, not as active integration state. They
+remain covered by privacy export and deletion; no migration deletes or rewrites
+their rows. New downstream integrations must consume handoff message packages.
 
 Summary selection is capped at 50 conversations. Initial and rebuild plans
 can use a user-selected start date; subsequent plans always continue after the
