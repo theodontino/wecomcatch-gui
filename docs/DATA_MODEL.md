@@ -61,7 +61,7 @@ same calendar date.
 
 ## Local candidate and published handoff contracts
 
-The archive generates a WCC-local candidate package without writing delivery
+The archive generates a WCG-local candidate package without writing delivery
 state. It contains a source profile ID and archive-local
 watermark, conversation ID/title, Shanghai-time range, archive completeness,
 generic classification, stable fingerprint and the normalized source messages.
@@ -69,7 +69,7 @@ It deliberately contains no student ID, lesson/session, communication record or
 other downstream business field. Semantic triage persists feedback category and
 priority in the existing reason-code JSON, so no archive or GUI schema migration
 is required. Delivery rebuilds only the selected supporting messages from the
-local archive; unrelated messages remain in WCC and do not cross into
+local archive; unrelated messages remain in WCG and do not cross into
 StudentTrack.
 
 Only a selected, evidence-validated subset is published as
@@ -93,7 +93,7 @@ are omitted from packages but remain in the source archive.
 
 ## Optional GUI data
 
-The independent GUI database stores settings and optional summary artifacts:
+The independent WCG database stores settings and optional summary artifacts:
 
 - `settings`: non-secret model and privacy settings. API keys are never stored
   here.

@@ -4,10 +4,10 @@
 
 | 组件 | 版本 | 与另一端的关系 |
 |---|---:|---|
-| WeComCatch | 0.4.0 | 发布 `wcc.student-track-file.v1`，只读 receipt v1。 |
+| WCG（WeComCatch GUI） | 0.4.0 | 发布 `wcc.student-track-file.v1`，只读 receipt v1。 |
 | Student Track | 0.23.0 | 消费 handoff 包并写入 receipt v1。 |
 
-WCC 只在用户点击“更新花名册”时访问 Student Track 的认证只读目录 API；常规页面、初筛、模型调用和包发布只读取本地快照。业务数据没有 HTTP、CLI 或手工 JSON 回退，始终通过中立交换目录交付。
+WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只读目录 API；常规页面、初筛、模型调用和包发布只读取本地快照。业务数据没有 HTTP、CLI 或手工 JSON 回退，始终通过中立交换目录交付。WCL（WeComCatch Legacy）保留历史 OpenClaw 能力，不参与此协议或 WCG 的日常开发。
 
 ## 发布时的文档检查
 

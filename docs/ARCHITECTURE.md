@@ -31,12 +31,12 @@ Accessibility discovery
   -> Accessibility text or Vision OCR
   -> message reconstruction and deduplication
   -> JSONL archive
-  -> OpenClaw Markdown documents
+  -> local Markdown export
 ```
 
 ## Independent local GUI
 
-The GUI is a React/Vite single-page application served by FastAPI on
+WCG is a React/Vite single-page application served by FastAPI on
 `127.0.0.1:3210`. API routes use the `/api/v1` prefix and task progress uses
 Server-Sent Events. Existing CLI commands remain the orchestration primitives;
 the GUI task manager starts only public CLI commands and records no message body
@@ -50,12 +50,12 @@ WeCom source profile
   -> deduplication and Shanghai-time segmentation
   -> system/ad/no-body filtering
   -> feedback-value triage and minimal supporting message IDs
-  -> WCC 本地候选消息包
+  -> WCG 本地候选消息包
   -> wcc.student-track-file.v1 + SHA-256 completion marker
   -> downstream consumer + privacy-safe receipt
 ```
 
-For StudentTrack, the GUI pipeline is deliberately staged: a deterministic roster
+For StudentTrack, the WCG pipeline is deliberately staged: a deterministic roster
 scan first builds the complete pending queue without an LLM; the LLM-ingestion
 stage then consumes that queue and atomically publishes medium/high-value
 learning or communication evidence as `wcc.student-track-file.v1`. The roster
@@ -64,19 +64,18 @@ cached snapshot. Roster discovery never waits for model throughput, and LLM
 ingestion never discovers new archive messages. Routine acknowledgements and
 logistics remain local.
 StudentTrack owns business extraction, evidence validation, teacher review and
-all teaching records. WCC never migrates or writes the StudentTrack database.
+all teaching records. WCG never migrates or writes the StudentTrack database.
 Both model stages use deterministic short references (`M001`, `M002`, ...)
 inside prompts and restore archive-local message IDs only after validation.
-Directory snapshot versions remain WCC-local provenance markers. Packages never
+Directory snapshot versions remain WCG-local provenance markers. Packages never
 contain StudentTrack student IDs, classes, sessions or formal business records.
-The earlier candidate-batch HTTP and legacy JSON adapters are removed. The
-generic `/api/v1/message-packages` endpoint remains WCC-local diagnostic data;
-StudentTrack business delivery never reads it and only consumes completed files
-from the neutral relay.
+StudentTrack business delivery only consumes completed files from the neutral
+relay. WCG does not document or provide a network-based business-delivery
+fallback.
 
-All local checkouts share a per-user operating-system file lease while scanning
-or archiving. The lease descriptor is inherited by the background worker, so a
-legacy and development runtime cannot control WeCom at the same time.
+All local WCG checkouts share a per-user operating-system file lease while
+scanning or archiving. The lease descriptor is inherited by the background
+worker, so separate WCG checkouts cannot control WeCom at the same time.
 
 The full sidebar scan keeps one guarded native process alive for the complete
 visible-row traversal. It locates the window, table and scrollbar once, uses a
@@ -119,21 +118,11 @@ not trigger direction repair.
   marker such as `[image]`, `[voice: 18 seconds]`, or `[file: budget.xlsx]`.
 - Every normalized message retains a pointer to its source screenshot and
   region until screenshot retention expires.
-- No content leaves the machine unless OpenClaw is explicitly configured to
-  use a remote model.
+- No content leaves the machine unless the user explicitly configures an
+  approved remote model.
 - The optional summary model is off by default and requires both an explicit
   setting and an action-time data-boundary acknowledgement. Credentials live in
   macOS Keychain. Core package generation is local and deterministic.
 - Outbound communication is forbidden: no messages, calls, reactions, contact
   changes, or new conversations. Navigation actions must never target the
   message composer or communication controls.
-
-## Planned milestones
-
-1. Accessibility diagnostics and stable conversation enumeration. Complete.
-2. Guarded navigation with explicit exclusion zones and control-role checks. Complete.
-3. Resumable full-history text capture without touching communication controls. Complete.
-4. Stable sequence merging, attachment placeholders, and direction classification. Complete.
-5. Bootstrap batch archive and completeness report. Implemented, pending broader validation.
-6. Two-day incremental mode. Activity fields and bootstrap baseline are available; change scheduling and overlap-anchor collection are pending.
-7. OpenClaw document generation and cross-conversation summaries. Adapter implemented; pending live validation.

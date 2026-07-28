@@ -1,18 +1,10 @@
 # Operations
 
-## Project location
-
-The bundled wrapper resolves the project beside itself by default. For a detached
-Skill, set `WECOMCATCH_PROJECT_ROOT` to an absolute directory, or put that absolute
-directory on the first line of `$HOME/.config/wecomcatch/project-root`.
-`WECOMCATCH_PROJECT_ROOT_FILE` can select a different plain-text path file.
-No configuration file is sourced as shell code.
-
 ## Normal run
 
 1. Keep WeCom open, logged in, and the Mac unlocked. Do not resize, minimize,
    or change the sidebar width during scanning or archival.
-   WeComCatch temporarily normalizes the main window to the configured size and
+   WCG temporarily normalizes the main window to the configured size and
    restores the original size after the scan or archive batch.
 2. Run `make doctor`.
 3. Run `make sync` once. This performs the complete sidebar scan and starts only
@@ -21,7 +13,7 @@ No configuration file is sourced as shell code.
    while the decision is `continue_waiting_and_poll`.
 5. Run `make export` after `run_export_next`.
 
-## GUI run
+## WCG run
 
 Install local Python and frontend dependencies once, then start the loopback
 service:
@@ -65,7 +57,7 @@ LLM ingestion should be resumed from its saved five-item checkpoint.
 Optional local path overrides include `WECOMCATCH_GUI_DATABASE_PATH`. Keep
 development and frozen profiles on separate runtime, GUI database and
 configuration paths. Student Track does not point at, start, or inspect either
-WCC profile; the only shared runtime path is the neutral handoff relay.
+WCG profile; the only shared runtime path is the neutral handoff relay.
 
 The GUI pipeline writes privacy-safe structured audit records to its own
 `gui.sqlite3`. Inspect them without starting the GUI:
@@ -80,12 +72,12 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For WCC v0.4.0, the recommended downstream pair is Student Track v0.23.0 or
+For WCG v0.4.0, the recommended downstream pair is Student Track v0.23.0 or
 newer. The handoff v1 fields, directory structure and atomic write order are
 stable across these minor releases.
 The neutral relay root defaults to
 `~/Library/Application Support/WCC Student Track Exchange` and can be changed
-with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCC writes only `v1/packages`; Student Track
+with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCG writes only `v1/packages`; Student Track
 writes only `v1/receipts`. JSON is atomically renamed first and its SHA-256 marker
 is written last. Published packages are immutable and are never moved or deleted
 by either application.
@@ -105,7 +97,7 @@ boundary and explicitly start a summary batch. Core message-package generation
 never calls a model. Remote base URLs require HTTPS; loopback
 OpenAI-compatible servers may use HTTP.
 
-`/api/v1/message-packages` is a WCC-local diagnostic API for inspecting archive
+`/api/v1/message-packages` is a WCG-local diagnostic API for inspecting archive
 segments. It is not a Student Track delivery API and must not be used as a
 business-data fallback. A source watermark is local to one configured
 `source_profile`; never reuse it for another account or runtime profile.

@@ -1,4 +1,4 @@
-# WeComCatch 运行流程
+# WCG 运行流程
 
 ```mermaid
 flowchart TD

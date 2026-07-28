@@ -1,10 +1,10 @@
 # AGENTS.md
 
-本文件给 Codex、OpenClaw 和其他自动化 agent 使用。修改 WeComCatch 时必须先读本文件，再读当前任务相关源码和文档。
+本文件给 Codex 和其他自动化 agent 使用。修改 WCG（WeComCatch GUI）时必须先读本文件，再读当前任务相关源码和文档。
 
 ## 项目定位
 
-WeComCatch 是本地优先的 macOS 企业微信文本归档与筛选工具。它只读取企业微信客户端已经加载的会话与消息，整理为本地 SQLite、JSONL、Markdown 和 Student Track 本地中转包。
+WCG（WeComCatch GUI）是本地优先的 macOS 企业微信文本归档与筛选工具，也是唯一继续开发的 WeComCatch 主线。WCL（WeComCatch Legacy）独立保留历史 OpenClaw 能力，不属于本仓库的开发范围。WCG 只读取企业微信客户端已经加载的会话与消息，整理为本地 SQLite、JSONL、Markdown 和 Student Track 本地中转包。
 
 它不是企微机器人，也不是消息发送器。任何实现都必须保持：
 
@@ -19,14 +19,14 @@ WeComCatch 是本地优先的 macOS 企业微信文本归档与筛选工具。�
 ### 真实数据
 
 - 真实业务数据默认在 `runtime/`、`gui.sqlite3`、`archive.sqlite3`、`config.local.json`、`local-backups/` 和用户配置路径中。
-- 测试不得写入真实 WCC 数据库、真实 Student Track 数据库、真实 Keychain、真实企业微信或真实模型服务。
+- 测试不得写入真实 WCG 数据库、真实 Student Track 数据库、真实 Keychain、真实企业微信或真实模型服务。
 - 不要提交聊天正文、学生/家长真实姓名、会话 ID、消息 ID、绝对个人路径、密钥、模型原始输出或真实数据库副本。
 - 日志与测试 fixture 只能使用虚构数据或安全错误码。
 
 ### Git 与仓库
 
-- WCC 是独立仓库，不属于 Student Track 仓库。
-- 不要把 WCC 源码复制进 Student Track。
+- WCG 是独立仓库，不属于 Student Track 仓库。
+- 不要把 WCG 源码复制进 Student Track。
 - 不要把 `runtime/`、`build/`、`local-backups/`、`config.local.json` 或聊天数据纳入 Git。
 - 版本号需要统一更新 Python 包、FastAPI/应用版本、前端 package 与版本一致性测试。
 
@@ -42,7 +42,7 @@ WeComCatch 是本地优先的 macOS 企业微信文本归档与筛选工具。�
 
 - 默认中转根目录是 `~/Library/Application Support/WCC Student Track Exchange`。
 - `WECOMCATCH_ST_EXCHANGE_ROOT` 可覆盖中转根目录。
-- WCC 只写 `packages`，Student Track 只写 `receipts`。
+- WCG 只写 `packages`，Student Track 只写 `receipts`。
 - JSON 先写临时文件并原子重命名，`.sha256` 最后写，作为包完成标记。
 - 包不可变；同一 `packageId` 不同哈希是冲突，不要覆盖。
 - 包内不得包含 Student Track 学生 ID、课次、评分、标签、正式沟通记录或业务判断。
@@ -76,7 +76,7 @@ GUI 主链分三层：
 - 优先沿用现有 CLI、FastAPI、SQLite、React/Vite 和状态机模式。
 - 修改前先用 `rg` 找到现有实现，不要凭记忆新增第二套流程。
 - 不为整理目录而大规模搬文件；只迁移当前任务实际接管的职责。
-- 涉及 WCC 与 ST 的契约时，先更新契约、示例和测试，再改调用方。
+- 涉及 WCG 与 ST 的契约时，先更新契约、示例和测试，再改调用方。
 - 涉及真实数据路径或外部服务时，优先用环境变量和配置软编码。
 - 不要引入大型框架或全局状态库，除非用户已经明确批准。
 
@@ -94,7 +94,7 @@ GUI 主链分三层：
 ## 严禁 agent 主动做的清理
 
 - 删除 legacy / compat / migration 代码，除非有对应测试覆盖且用户在本次会话里显式同意。
-- 删除被 LLM / OpenClaw / Playwright 间接 import 的入口，即便被静态分析标为 unused。
+- 删除被 LLM 或 Playwright 间接 import 的入口，即便被静态分析标为 unused。
 - 改 git tag 名 / 改写 git 历史 / force push。
 - 精简 `.gitignore` 已有条目。
 - 改 wrapper 的 `PROJECT_ROOT` 解析逻辑、`PYTHONPATH` 默认值、Python 版本下限。
@@ -153,7 +153,7 @@ pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 com
 - 版本号一致。
 - 文档、协议和默认环境变量说明同步。
 - 没有 high/critical 依赖告警或未处理隐私泄露。
-- WCC 与推荐 Student Track 版本能配合运行。
+- WCG 与推荐 Student Track 版本能配合运行。
 
 ## 文档入口
 
@@ -162,4 +162,3 @@ pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 com
 - `docs/OPERATIONS.md`：日常运行、GUI、中转目录和故障处理。
 - `docs/TESTING.md`：测试分层与发布前烟测。
 - `docs/DATA_MODEL.md`：核心数据模型。
-
