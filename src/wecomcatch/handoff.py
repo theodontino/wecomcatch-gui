@@ -35,7 +35,21 @@ def build_handoff_package(segment_id: str) -> dict:
     segment = get_triage_segment(segment_id)
     if segment["status"] not in {"ready_delivery", "delivery_failed", "handoff_published"}:
         raise HandoffError("invalid_state", "only ready segments can be published")
-    archived = load_archived_message_package(segment["messageIds"], segment["conversationId"])
+    try:
+        archived = load_archived_message_package(segment["messageIds"], segment["conversationId"])
+    except ValueError as error:
+        # Historical/diagnostic rows can outlive the archived message they once
+        # referenced. Isolate that item instead of turning a batch into a 500.
+        record_delivery(
+            segment_id,
+            segment["id"],
+            "delivery_failed",
+            "source_messages_unavailable",
+            str(error),
+        )
+        raise HandoffError(
+            "invalid_package", "published source evidence is no longer available"
+        ) from error
     package = {
         "contractVersion": CONTRACT_VERSION,
         "packageId": segment["id"],
@@ -169,6 +183,7 @@ def replay_publish_delivered(root: Path | None = None, limit: int = 0) -> dict:
                         raise HandoffError(
                             "package_conflict", "package ID already has different evidence"
                         )
+                    digest = existing_digest
                 if not marker_path.exists():
                     _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
                 duplicates += 1
@@ -235,7 +250,13 @@ def handoff_overview(root: Path | None = None) -> dict:
                 validate_handoff_package(package)
             except (OSError, ValueError, HandoffError):
                 continue
-            receipts = _read_receipts(root, package["source"]["id"], package["packageId"])
+            package_sha256 = hashlib.sha256(package_path.read_bytes()).hexdigest()
+            receipts = _read_receipts(
+                root,
+                package["source"]["id"],
+                package["packageId"],
+                package_sha256,
+            )
             packages.append(
                 {
                     "packageId": package["packageId"],
@@ -270,7 +291,12 @@ def handoff_overview(root: Path | None = None) -> dict:
     }
 
 
-def _read_receipts(root: Path, source_id: str, package_id: str) -> list[dict]:
+def _read_receipts(
+    root: Path,
+    source_id: str,
+    package_id: str,
+    package_sha256: str,
+) -> list[dict]:
     directory = root / "v1" / "receipts" / source_id / package_id
     if not directory.exists():
         return []
@@ -278,11 +304,59 @@ def _read_receipts(root: Path, source_id: str, package_id: str) -> list[dict]:
     for path in sorted(directory.glob("*.json")):
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
-            if item.get("contractVersion") == RECEIPT_VERSION:
+            if _valid_receipt(item, package_id, package_sha256):
                 output.append(item)
         except (OSError, ValueError):
             continue
     return sorted(output, key=lambda item: item.get("processedAt") or "")
+
+
+def _valid_receipt(item: object, package_id: str, package_sha256: str) -> bool:
+    if not isinstance(item, dict) or set(item) - {
+        "contractVersion",
+        "receiptId",
+        "packageId",
+        "packageSha256",
+        "processedAt",
+        "consumerVersion",
+        "status",
+        "outcome",
+        "code",
+    }:
+        return False
+    if (
+        item.get("contractVersion") != RECEIPT_VERSION
+        or item.get("packageId") != package_id
+        or item.get("packageSha256") != package_sha256
+        or not isinstance(item.get("receiptId"), str)
+        or not SAFE_ID.fullmatch(item["receiptId"])
+        or not isinstance(item.get("consumerVersion"), str)
+        or not item["consumerVersion"]
+        or not isinstance(item.get("processedAt"), str)
+    ):
+        return False
+    try:
+        processed_at = datetime.fromisoformat(item["processedAt"].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if processed_at.tzinfo is None:
+        return False
+    status = item.get("status")
+    outcome = item.get("outcome")
+    code = item.get("code")
+    if status in {"accepted", "duplicate"}:
+        return outcome in {"pending_review", "no_value"} and code is None
+    if status in {"rejected", "retryable_failure"}:
+        return outcome is None and code in {
+            "unsupported_contract",
+            "invalid_package",
+            "hash_mismatch",
+            "package_conflict",
+            "evidence_mismatch",
+            "service_unavailable",
+            "internal_error",
+        }
+    return False
 
 
 def _semantic_identity(package: dict) -> tuple:

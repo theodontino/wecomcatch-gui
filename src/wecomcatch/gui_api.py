@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .config import load_config, save_conversation_filter
 from .database import status as archive_status
-from .directory import StudentTrackApiDirectoryProvider
+from .directory import StudentTrackApiDirectoryProvider, validate_student_track_base_url
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
@@ -1458,9 +1458,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.post("/api/v1/settings/student-track")
     def save_student_track_integration(request: StudentTrackIntegrationRequest):
-        if not request.baseUrl.startswith(("http://127.0.0.1:", "http://localhost:")):
-            raise HTTPException(400, "Student Track must use a loopback address")
-        value = {"enabled": request.enabled, "baseUrl": request.baseUrl.rstrip("/")}
+        try:
+            base_url = validate_student_track_base_url(request.baseUrl)
+        except ValueError as error:
+            raise HTTPException(400, "Student Track must use a loopback address") from error
+        value = {"enabled": request.enabled, "baseUrl": base_url}
         save_setting("studentTrack", value)
         if request.token:
             ModelKeychain("student-track-integration").save(request.token)

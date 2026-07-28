@@ -33,9 +33,16 @@ class StudentTrackApiDirectoryProviderTest(unittest.TestCase):
         self.assertIn("classId=class-1", request.full_url)
 
     def test_rejects_non_loopback_student_track_address(self):
-        provider = StudentTrackApiDirectoryProvider("https://student-track.example", "token")
         with self.assertRaisesRegex(ValueError, "loopback"):
-            provider.snapshot()
+            StudentTrackApiDirectoryProvider("https://student-track.example", "token")
+
+    def test_rejects_loopback_userinfo_that_targets_an_external_host(self):
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            StudentTrackApiDirectoryProvider("http://127.0.0.1:3000@evil.example", "token")
+
+    def test_accepts_ipv6_loopback_with_an_explicit_port(self):
+        provider = StudentTrackApiDirectoryProvider("http://[::1]:3000", "token")
+        self.assertEqual("http://[::1]:3000", provider.base_url)
 
     def test_rejects_invalid_api_payload(self):
         response = Mock()
@@ -44,9 +51,7 @@ class StudentTrackApiDirectoryProviderTest(unittest.TestCase):
         response.__exit__ = Mock(return_value=False)
         with patch("wecomcatch.directory.urlopen", return_value=response):
             with self.assertRaisesRegex(RuntimeError, "invalid snapshot"):
-                StudentTrackApiDirectoryProvider(
-                    "http://localhost:3000", "token"
-                ).snapshot()
+                StudentTrackApiDirectoryProvider("http://localhost:3000", "token").snapshot()
 
 
 if __name__ == "__main__":

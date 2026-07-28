@@ -6,7 +6,7 @@ type Page = "overview" | "sync" | "conversations" | "handoff" | "exceptions" | "
 const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
   { id: "overview", label: "概览", glyph: "◇" },
   { id: "sync", label: "同步与日志", glyph: "↻", group: "工作流" },
-  { id: "conversations", label: "会话", glyph: "▱" },
+  { id: "tools", label: "处理流水线", glyph: "⇥" },
   { id: "exceptions", label: "异常中心", glyph: "△" },
   { id: "handoff", label: "中转仓库", glyph: "⇄" },
   { id: "summaries", label: "批量增量摘要", glyph: "≋", group: "附加工具" },
@@ -644,6 +644,12 @@ function Pipeline({
   };
 
   const runTriage = async () => {
+    if (!modelRouting?.primary) {
+      const message = "请先在「设置与隐私」保存并选定初筛模型，再开始 LLM 筛选";
+      setRunProgress({ phase: message, failed: true });
+      notify(message);
+      return;
+    }
     const runStartedAt = new Date().toISOString();
     const runContinuously = continuousRun;
     const chunkSize = 5;
@@ -1438,18 +1444,18 @@ function ExceptionsPage({ notify }: { notify: (x: string) => void }) {
 }
 
 function ToolsDiagnostics({ notify, onNavigate, onPipelineActivity }: { notify: (x: string) => void; onNavigate: (page: string) => void; onPipelineActivity: (activity: Json | null) => void }) {
-  const [view, setView] = useState<"overview" | "packages" | "pipeline">("overview");
+  const [view, setView] = useState<"overview" | "packages" | "pipeline">("pipeline");
   return <>
-    <PageTitle eyebrow="高级 · 冷处理" title="诊断与冷处理工具" description="这些页面主要用于冷处理：候选消息包和处理流水线平时不需要进入主工作流；当某次例外卡住排查时再到这里查看。" />
+    <PageTitle eyebrow={view === "pipeline" ? "核心工作流" : "高级诊断"} title={view === "pipeline" ? "处理流水线" : "候选消息包与诊断"} description={view === "pipeline" ? "按花名册建立初筛队列，再用 LLM 判断反馈价值并发布到 Student Track 本地中转仓库。" : "候选消息包与运行概览只用于排查；日常处理请回到处理流水线。"} />
     <div className="tools-tabs card">
-      <button className={`tools-tab ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}>
-        <strong>概览</strong><small>从哪开始排查</small>
+      <button className={`tools-tab ${view === "pipeline" ? "active" : ""}`} onClick={() => setView("pipeline")}>
+        <strong>处理流水线</strong><small>日常主工作流</small>
       </button>
       <button className={`tools-tab ${view === "packages" ? "active" : ""}`} onClick={() => setView("packages")}>
         <strong>候选消息包</strong><small>等待花名册门控的原始消息段</small>
       </button>
-      <button className={`tools-tab ${view === "pipeline" ? "active" : ""}`} onClick={() => setView("pipeline")}>
-        <strong>处理流水线</strong><small>三层消息入库工作台</small>
+      <button className={`tools-tab ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}>
+        <strong>运行概览</strong><small>仅排查时查看</small>
       </button>
     </div>
     {view === "overview" && <div className="tools-overview card">
@@ -1457,7 +1463,7 @@ function ToolsDiagnostics({ notify, onNavigate, onPipelineActivity }: { notify: 
       <ul>
         <li><b>遇到需要逐条排查的失败：</b>先到「异常中心」批量暂缓或归档；只有当某条特别卡住需要查看完整流水线状态时再打开「处理流水线」。</li>
         <li><b>想看原始消息段：</b>使用「候选消息包」按会话和上海时区浏览；这里只做确定性清洗，不进入下游交付。</li>
-        <li><b>回到主工作流：</b>点击左侧「会话」「中转仓库」「日报与周报」继续日常交付。</li>
+        <li><b>回到主工作流：</b>打开左侧「处理流水线」继续初筛、LLM 筛选与本地交付。</li>
       </ul>
       <div className="tools-overview-actions">
         <button className="secondary" onClick={() => onNavigate("exceptions")}>打开异常中心 →</button>

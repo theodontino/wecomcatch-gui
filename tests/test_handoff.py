@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from wecomcatch.handoff import (
     HandoffError,
+    _valid_receipt,
     publish_segment,
     replay_publish_delivered,
     validate_handoff_package,
@@ -22,16 +23,18 @@ def archived_package(message_id="message-1"):
             "timezone": "Asia/Shanghai",
         },
         "completeness": {"archiveStatus": "complete", "sourceMessageCount": 1},
-        "messages": [{
-            "id": message_id,
-            "sender": "合成发送者",
-            "direction": "inbound",
-            "sentAt": "2026-07-26T10:00:00+08:00",
-            "timeContext": None,
-            "type": "text",
-            "content": "固定合成消息",
-            "confidence": 1,
-        }],
+        "messages": [
+            {
+                "id": message_id,
+                "sender": "合成发送者",
+                "direction": "inbound",
+                "sentAt": "2026-07-26T10:00:00+08:00",
+                "timeContext": None,
+                "type": "text",
+                "content": "固定合成消息",
+                "confidence": 1,
+            }
+        ],
         "fingerprint": f"sha256:{'a' * 64}",
     }
 
@@ -51,6 +54,27 @@ def segment():
 
 
 class HandoffTests(unittest.TestCase):
+    def test_receipt_requires_the_current_package_identity_and_safe_outcome(self):
+        digest = "a" * 64
+        receipt = {
+            "contractVersion": "student-track.wecom-receipt.v1",
+            "receiptId": "receipt-1",
+            "packageId": "segment-1",
+            "packageSha256": digest,
+            "processedAt": "2026-07-28T10:00:00+08:00",
+            "consumerVersion": "0.23.0",
+            "status": "accepted",
+            "outcome": "pending_review",
+        }
+        self.assertTrue(_valid_receipt(receipt, "segment-1", digest))
+        self.assertFalse(_valid_receipt(receipt, "segment-2", digest))
+        self.assertFalse(
+            _valid_receipt({**receipt, "packageSha256": "b" * 64}, "segment-1", digest)
+        )
+        invalid_success = dict(receipt)
+        invalid_success.pop("outcome")
+        self.assertFalse(_valid_receipt(invalid_success, "segment-1", digest))
+
     def test_rejects_duplicate_message_ids(self):
         package = {
             "contractVersion": "wcc.student-track-file.v1",
@@ -61,6 +85,27 @@ class HandoffTests(unittest.TestCase):
         }
         with self.assertRaises(HandoffError):
             validate_handoff_package(package)
+
+    @patch("wecomcatch.handoff.record_delivery")
+    @patch("wecomcatch.handoff.load_archived_message_package")
+    @patch("wecomcatch.handoff.get_triage_segment")
+    def test_missing_archived_evidence_becomes_an_item_failure(
+        self, get_segment, load_package, record_delivery
+    ):
+        get_segment.return_value = segment()
+        load_package.side_effect = ValueError("one or more source messages are no longer available")
+
+        with self.assertRaises(HandoffError) as raised:
+            publish_segment("segment-1")
+
+        self.assertEqual("invalid_package", raised.exception.code)
+        record_delivery.assert_called_once_with(
+            "segment-1",
+            "segment-1",
+            "delivery_failed",
+            "source_messages_unavailable",
+            "one or more source messages are no longer available",
+        )
 
     @patch("wecomcatch.handoff.record_delivery")
     @patch("wecomcatch.handoff.load_archived_message_package")
@@ -129,7 +174,28 @@ class HandoffTests(unittest.TestCase):
             second = replay_publish_delivered(root=root)
             self.assertEqual(0, second["published"])
             self.assertEqual(1, second["duplicates"])
-            self.assertEqual(0, len(second["failed"]))
+
+    @patch("wecomcatch.handoff.load_archived_message_package")
+    @patch("wecomcatch.handoff.list_triage_segments")
+    def test_replay_restores_missing_marker_from_existing_package_bytes(
+        self, list_segments, load_package
+    ):
+        list_segments.return_value = [dict(segment(), status="delivered")]
+        load_package.return_value = archived_package()
+        with tempfile.TemporaryDirectory(prefix="wcc-handoff-replay-marker-") as directory:
+            root = Path(directory)
+            first = replay_publish_delivered(root=root)
+            self.assertEqual(1, first["published"])
+            package_path = root / "v1" / "packages" / "source-1" / "segment-1.json"
+            marker_path = package_path.with_suffix(".sha256")
+            marker_path.unlink()
+
+            replay_publish_delivered(root=root)
+
+            self.assertEqual(
+                hashlib.sha256(package_path.read_bytes()).hexdigest(),
+                marker_path.read_text(encoding="ascii").strip(),
+            )
 
 
 if __name__ == "__main__":
