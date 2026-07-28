@@ -80,7 +80,9 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For v0.2.0 the recommended downstream pair is Student Track v0.21.1 or newer.
+For WCC v0.4.0, the recommended downstream pair is Student Track v0.23.0 or
+newer. The handoff v1 fields, directory structure and atomic write order are
+stable across these minor releases.
 The neutral relay root defaults to
 `~/Library/Application Support/WCC Student Track Exchange` and can be changed
 with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCC writes only `v1/packages`; Student Track
@@ -103,9 +105,9 @@ boundary and explicitly start a summary batch. Core message-package generation
 never calls a model. Remote base URLs require HTTPS; loopback
 OpenAI-compatible servers may use HTTP.
 
-Downstream consumers should poll `/api/v1/message-packages` with their last
-`afterWatermark` and persist the returned source ID plus `nextWatermark` only
-after accepting the batch. A watermark is local to one configured
+`/api/v1/message-packages` is a WCC-local diagnostic API for inspecting archive
+segments. It is not a Student Track delivery API and must not be used as a
+business-data fallback. A source watermark is local to one configured
 `source_profile`; never reuse it for another account or runtime profile.
 
 Before starting a summary batch, use impact preview. It reports selected

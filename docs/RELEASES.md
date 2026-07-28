@@ -1,0 +1,21 @@
+# 发布与兼容性
+
+## 当前稳定版本
+
+| 组件 | 版本 | 与另一端的关系 |
+|---|---:|---|
+| WeComCatch | 0.4.0 | 发布 `wcc.student-track-file.v1`，只读 receipt v1。 |
+| Student Track | 0.23.0 | 消费 handoff 包并写入 receipt v1。 |
+
+WCC 只在用户点击“更新花名册”时访问 Student Track 的认证只读目录 API；常规页面、初筛、模型调用和包发布只读取本地快照。业务数据没有 HTTP、CLI 或手工 JSON 回退，始终通过中立交换目录交付。
+
+## 发布时的文档检查
+
+每次发布至少同步检查：
+
+- 根 `README.md` 的版本、主工作流与安全边界；
+- `docs/ARCHITECTURE.md`、`docs/DATA_MODEL.md` 和 `docs/OPERATIONS.md` 的 handoff 链路；
+- `docs/TESTING.md` 的隔离测试与跨应用合成契约；
+- Python 包、FastAPI、前端包与版本一致性测试。
+
+接口、协议或数据迁移发生不兼容变化时，先更新契约和测试，再发布实现；小版本发布不改变 handoff v1 的字段、目录结构、原子写顺序或 receipt v1。

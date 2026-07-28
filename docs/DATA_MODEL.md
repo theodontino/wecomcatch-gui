@@ -59,10 +59,10 @@ messages inside one minute or a day-only label. Natural label aging such as
 `下午 2:00` becoming `昨天` does not count as a change when both resolve to the
 same calendar date.
 
-## Candidate message package contract
+## Local candidate and published handoff contracts
 
-`wcc.candidate-message-package.v1` is generated from the archive without writing
-delivery state. Each package contains a source profile ID and archive-local
+The archive generates a WCC-local candidate package without writing delivery
+state. It contains a source profile ID and archive-local
 watermark, conversation ID/title, Shanghai-time range, archive completeness,
 generic classification, stable fingerprint and the normalized source messages.
 It deliberately contains no student ID, lesson/session, communication record or
@@ -71,6 +71,14 @@ priority in the existing reason-code JSON, so no archive or GUI schema migration
 is required. Delivery rebuilds only the selected supporting messages from the
 local archive; unrelated messages remain in WCC and do not cross into
 StudentTrack.
+
+Only a selected, evidence-validated subset is published as
+`wcc.student-track-file.v1`. The published JSON is written atomically, followed
+by a SHA-256 completion marker, and is immutable after publication. It contains
+no Student Track student ID, lesson/session, score, tag or formal communication
+record. Student Track owns student matching, business extraction, lesson binding
+and teacher confirmation; receipts travel only in the opposite direction through
+the neutral exchange directory.
 
 Model-facing message references are ephemeral and are never stored. The
 `delivery_ledger` stores only an allowlisted error code, safe scope/status,

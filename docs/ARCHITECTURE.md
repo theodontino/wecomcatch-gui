@@ -50,8 +50,8 @@ WeCom source profile
   -> deduplication and Shanghai-time segmentation
   -> system/ad/no-body filtering
   -> feedback-value triage and minimal supporting message IDs
-  -> wcc.candidate-message-package.v1
-  -> local relay package + SHA-256 completion marker
+  -> WCC 本地候选消息包
+  -> wcc.student-track-file.v1 + SHA-256 completion marker
   -> downstream consumer + privacy-safe receipt
 ```
 
@@ -69,7 +69,10 @@ Both model stages use deterministic short references (`M001`, `M002`, ...)
 inside prompts and restore archive-local message IDs only after validation.
 Directory snapshot versions remain WCC-local provenance markers. Packages never
 contain StudentTrack student IDs, classes, sessions or formal business records.
-The earlier candidate-batch HTTP and legacy JSON adapters are removed.
+The earlier candidate-batch HTTP and legacy JSON adapters are removed. The
+generic `/api/v1/message-packages` endpoint remains WCC-local diagnostic data;
+StudentTrack business delivery never reads it and only consumes completed files
+from the neutral relay.
 
 All local checkouts share a per-user operating-system file lease while scanning
 or archiving. The lease descriptor is inherited by the background worker, so a
