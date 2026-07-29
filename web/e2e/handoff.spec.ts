@@ -118,4 +118,53 @@ test.describe("中转仓库", () => {
     await page.locator("tr", { hasText: "张三家长" }).getByRole("button", { name: "发布" }).click();
     await expect(page.locator(".toast")).toContainText(/已发布（重复跳过）/);
   });
+
+  test("修订只有在新鲜 ST 能力确认后才能显式发布", async ({ page, apiCalls }) => {
+    let capabilityReady = false;
+    const revisionOverview = () => ({
+      ...overview(0, 1),
+      revisionCapabilityReady: capabilityReady,
+      revisionCandidates: [{
+        packageId: "pkg-1.r2",
+        rootPackageId: "pkg-1",
+        parentPackageId: "pkg-1",
+        revisionNumber: 2,
+        evidenceFingerprint: "a".repeat(64),
+        updatedAt: "2026-07-29T08:00:00Z",
+        diffSummary: {
+          previousMessageCount: 2,
+          currentMessageCount: 3,
+          classificationChanged: false,
+          timeRangeChanged: true,
+        },
+      }],
+    });
+    await page.route("**/api/v1/handoff", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await route.fulfill({ json: revisionOverview() });
+    });
+    await page.route("**/api/v1/handoff/revisions/pkg-1.r2/publish", async (route) => {
+      await route.fulfill({ json: { status: "published", packageId: "pkg-1.r2" } });
+    });
+
+    await page.goto("/#handoff");
+    await expect(page.getByRole("heading", { name: "待确认修订" })).toBeVisible();
+    await expect(page.getByText("消息 2 → 3；时间范围有变化")).toBeVisible();
+    await expect(page.getByRole("button", { name: "确认并发布" })).toBeDisabled();
+
+    capabilityReady = true;
+    await page.reload();
+    const publish = page.getByRole("button", { name: "确认并发布" });
+    await expect(publish).toBeEnabled();
+    await publish.click();
+    await expect.poll(() => apiCalls.find((call) =>
+      call.method === "POST"
+      && call.path === "/api/v1/handoff/revisions/pkg-1.r2/publish",
+    )).toBeTruthy();
+    expect(apiCalls.find((call) =>
+      call.method === "POST"
+      && call.path === "/api/v1/handoff/revisions/pkg-1.r2/publish",
+    )?.body).toBe(JSON.stringify({ evidenceFingerprint: "a".repeat(64) }));
+    await expect(page.locator(".toast")).toContainText("修订 pkg-1.r2 已发布");
+  });
 });

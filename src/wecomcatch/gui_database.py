@@ -297,6 +297,26 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_events_run_time
     ON pipeline_events(run_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_pipeline_events_operation_time
     ON pipeline_events(operation, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS handoff_package_lineage (
+    package_id TEXT PRIMARY KEY,
+    root_package_id TEXT NOT NULL,
+    parent_package_id TEXT,
+    revision_number INTEGER NOT NULL,
+    segment_id TEXT NOT NULL,
+    fingerprint_algorithm TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    package_sha256 TEXT,
+    diff_summary_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    published_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_handoff_lineage_root_revision
+    ON handoff_package_lineage(root_package_id, revision_number DESC);
+CREATE INDEX IF NOT EXISTS idx_handoff_lineage_status
+    ON handoff_package_lineage(status, updated_at DESC);
 """
 
 _SCHEMA_LOCK = threading.Lock()
@@ -425,6 +445,182 @@ def list_directory_snapshots() -> list:
         }
         for row in rows
     ]
+
+
+def latest_directory_supports(capability: str, max_age_hours: int = 24) -> bool:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT payload_json, created_at FROM directory_snapshots "
+            "ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        return False
+    try:
+        created_at = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+        payload = json.loads(row["payload_json"])
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return False
+    if created_at.tzinfo is None or datetime.now(timezone.utc) - created_at > timedelta(
+        hours=max_age_hours
+    ):
+        return False
+    return capability in (payload.get("capabilities") or [])
+
+
+def record_handoff_lineage_baseline(
+    package_id: str,
+    segment_id: str,
+    evidence_fingerprint: str,
+    package_sha256: str,
+) -> None:
+    initialize_gui_database()
+    now = utc_now()
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT OR IGNORE INTO handoff_package_lineage
+               (package_id, root_package_id, parent_package_id, revision_number,
+                segment_id, fingerprint_algorithm, evidence_fingerprint, status,
+                package_sha256, diff_summary_json, created_at, updated_at, published_at)
+               VALUES (?, ?, NULL, 1, ?, 'handoff-evidence-v1', ?, 'published',
+                       ?, '{}', ?, ?, ?)""",
+            (
+                package_id,
+                package_id,
+                segment_id,
+                evidence_fingerprint,
+                package_sha256,
+                now,
+                now,
+                now,
+            ),
+        )
+
+
+def upsert_handoff_revision_candidate(
+    root_package_id: str,
+    segment_id: str,
+    evidence_fingerprint: str,
+    diff_summary: dict,
+) -> dict:
+    initialize_gui_database()
+    now = utc_now()
+    with connect_gui() as connection:
+        published = connection.execute(
+            """SELECT * FROM handoff_package_lineage
+               WHERE root_package_id=? AND status='published'
+               ORDER BY revision_number DESC LIMIT 1""",
+            (root_package_id,),
+        ).fetchone()
+        if published is None:
+            raise ValueError("handoff lineage baseline not found")
+        candidate = connection.execute(
+            """SELECT * FROM handoff_package_lineage
+               WHERE root_package_id=? AND status='candidate'
+               ORDER BY revision_number DESC LIMIT 1""",
+            (root_package_id,),
+        ).fetchone()
+        revision_number = int(published["revision_number"]) + 1
+        package_id = f"{root_package_id}.r{revision_number}"
+        values = (
+            published["package_id"],
+            segment_id,
+            evidence_fingerprint,
+            json.dumps(diff_summary, ensure_ascii=False, sort_keys=True),
+            now,
+            package_id,
+        )
+        if candidate is None:
+            connection.execute(
+                """INSERT INTO handoff_package_lineage
+                   (package_id, root_package_id, parent_package_id, revision_number,
+                    segment_id, fingerprint_algorithm, evidence_fingerprint, status,
+                    diff_summary_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'handoff-evidence-v1', ?, 'candidate', ?, ?, ?)""",
+                (
+                    package_id,
+                    root_package_id,
+                    published["package_id"],
+                    revision_number,
+                    segment_id,
+                    evidence_fingerprint,
+                    json.dumps(diff_summary, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+        elif candidate["evidence_fingerprint"] != evidence_fingerprint:
+            connection.execute(
+                """UPDATE handoff_package_lineage SET
+                     parent_package_id=?, segment_id=?, evidence_fingerprint=?,
+                     diff_summary_json=?, updated_at=?
+                   WHERE package_id=?""",
+                values,
+            )
+        row = connection.execute(
+            "SELECT * FROM handoff_package_lineage WHERE package_id=?", (package_id,)
+        ).fetchone()
+    return _handoff_lineage_row(row)
+
+
+def get_handoff_lineage_item(package_id: str) -> dict:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT * FROM handoff_package_lineage WHERE package_id=?", (package_id,)
+        ).fetchone()
+    if row is None:
+        raise ValueError("handoff lineage item not found")
+    return _handoff_lineage_row(row)
+
+
+def list_handoff_lineage(status: str = "") -> list:
+    initialize_gui_database()
+    query = "SELECT * FROM handoff_package_lineage"
+    params: tuple = ()
+    if status:
+        query += " WHERE status=?"
+        params = (status,)
+    query += " ORDER BY updated_at DESC, revision_number DESC"
+    with connect_gui() as connection:
+        rows = connection.execute(query, params).fetchall()
+    return [_handoff_lineage_row(row) for row in rows]
+
+
+def mark_handoff_revision_published(package_id: str, package_sha256: str) -> dict:
+    initialize_gui_database()
+    now = utc_now()
+    with connect_gui() as connection:
+        cursor = connection.execute(
+            """UPDATE handoff_package_lineage SET
+                 status='published', package_sha256=?, published_at=?, updated_at=?
+               WHERE package_id=? AND status='candidate'""",
+            (package_sha256, now, now, package_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("handoff revision is not a publishable candidate")
+        row = connection.execute(
+            "SELECT * FROM handoff_package_lineage WHERE package_id=?", (package_id,)
+        ).fetchone()
+    return _handoff_lineage_row(row)
+
+
+def _handoff_lineage_row(row) -> dict:
+    return {
+        "packageId": row["package_id"],
+        "rootPackageId": row["root_package_id"],
+        "parentPackageId": row["parent_package_id"],
+        "revisionNumber": int(row["revision_number"]),
+        "segmentId": row["segment_id"],
+        "fingerprintAlgorithm": row["fingerprint_algorithm"],
+        "evidenceFingerprint": row["evidence_fingerprint"],
+        "status": row["status"],
+        "packageSha256": row["package_sha256"],
+        "diffSummary": json.loads(row["diff_summary_json"] or "{}"),
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+        "publishedAt": row["published_at"],
+    }
 
 
 def save_mapping(mapping: dict) -> dict:
@@ -979,6 +1175,9 @@ def delete_review_data() -> dict:
             "pipelineEvents": connection.execute("SELECT COUNT(*) FROM pipeline_events").fetchone()[
                 0
             ],
+            "handoffLineage": connection.execute(
+                "SELECT COUNT(*) FROM handoff_package_lineage"
+            ).fetchone()[0],
         }
         connection.execute("DELETE FROM pipeline_events")
         connection.execute("DELETE FROM pipeline_runs")
@@ -986,6 +1185,7 @@ def delete_review_data() -> dict:
         connection.execute("DELETE FROM conversation_summary_versions")
         connection.execute("DELETE FROM extraction_candidates")
         connection.execute("DELETE FROM contact_mappings")
+        connection.execute("DELETE FROM handoff_package_lineage")
         connection.execute("DELETE FROM delivery_ledger")
         connection.execute("DELETE FROM triage_student_links")
         connection.execute("DELETE FROM triage_unmatched_names")

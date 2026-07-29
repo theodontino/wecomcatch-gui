@@ -9,6 +9,17 @@
 
 WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只读目录 API；常规页面、初筛、模型调用和包发布只读取本地快照。业务数据没有 HTTP、CLI 或手工 JSON 回退，始终通过中立交换目录交付。WCL（WeComCatch Legacy）保留历史 OpenClaw 能力，不参与此协议或 WCG 的日常开发。
 
+## 当前联合 beta
+
+| 组件 | 版本 | 联合验证范围 |
+|---|---:|---|
+| WCG | 0.5.0-beta.1 | handoff 谱系、证据指纹、显式不可变修订发布。 |
+| Student Track | 1.1.0-beta.1 | `handoff-revisions-v1` 能力与 replacement/correction 消费。 |
+
+发布顺序固定为先 Student Track beta、刷新新鲜目录快照，再发布 WCG beta。稳定版前
+需要三次真实课后反馈和一次隔离合成修订演练；回滚 Student Track 前必须停止 WCG
+修订发布。handoff v1 字段、目录、原子写顺序和 receipt v1 均不变。
+
 ## 发布时的文档检查
 
 每次发布至少同步检查：

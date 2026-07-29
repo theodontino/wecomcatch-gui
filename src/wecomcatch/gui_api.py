@@ -70,7 +70,13 @@ from .gui_database import (
     update_pipeline_run,
 )
 from .gui_tasks import TASKS
-from .handoff import HandoffError, handoff_overview, publish_ready, publish_segment
+from .handoff import (
+    HandoffError,
+    handoff_overview,
+    publish_ready,
+    publish_revision,
+    publish_segment,
+)
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
 from .message_packages import (
@@ -244,6 +250,10 @@ class TriageRequest(BaseModel):
 class HandoffPublishRequest(BaseModel):
     segmentIds: list[str] = Field(default_factory=list, max_length=200)
     limit: int = Field(default=100, ge=1, le=200)
+
+
+class HandoffRevisionPublishRequest(BaseModel):
+    evidenceFingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class RetiredArchiveRequest(BaseModel):
@@ -553,6 +563,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/handoff/publish/{segment_id}")
     def publish_local_handoff_segment(segment_id: str):
         try:
+            if any(
+                item["segmentId"] == segment_id
+                for item in handoff_overview().get("revisionCandidates") or []
+            ):
+                raise HandoffError(
+                    "revision_requires_confirmation",
+                    "changed evidence must be published through its revision candidate",
+                )
             return publish_segment(segment_id)
         except HandoffError as error:
             raise HTTPException(
@@ -561,6 +579,31 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "code": error.code,
                     "scope": "item",
                     "retryable": error.code != "package_conflict",
+                    "message": str(error),
+                },
+            ) from error
+
+    @app.post("/api/v1/handoff/revisions/{package_id}/publish")
+    def publish_local_handoff_revision(
+        package_id: str,
+        payload: HandoffRevisionPublishRequest,
+    ):
+        try:
+            return publish_revision(
+                package_id,
+                expected_fingerprint=payload.evidenceFingerprint,
+            )
+        except HandoffError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "scope": "item",
+                    "retryable": error.code
+                    not in {
+                        "package_conflict",
+                        "revision_capability_missing",
+                    },
                     "message": str(error),
                 },
             ) from error

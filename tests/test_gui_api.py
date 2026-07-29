@@ -185,6 +185,35 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual("pipeline_busy", response.json()["detail"]["code"])
         self.assertEqual("system", response.json()["detail"]["scope"])
 
+    def test_revision_publish_requires_and_forwards_the_reviewed_fingerprint(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        fingerprint = "a" * 64
+        with patch.object(
+            gui_api,
+            "publish_revision",
+            return_value={"status": "published", "packageId": "package-1.r2"},
+        ) as publish_revision:
+            invalid = self.client.post(
+                "/api/v1/handoff/revisions/package-1.r2/publish",
+                headers=headers,
+                json={},
+            )
+            self.assertEqual(422, invalid.status_code)
+            publish_revision.assert_not_called()
+
+            published = self.client.post(
+                "/api/v1/handoff/revisions/package-1.r2/publish",
+                headers=headers,
+                json={"evidenceFingerprint": fingerprint},
+            )
+
+        self.assertEqual(200, published.status_code)
+        publish_revision.assert_called_once_with(
+            "package-1.r2",
+            expected_fingerprint=fingerprint,
+        )
+
 
 class MessagePackageApiTest(unittest.TestCase):
     def test_new_roster_student_creates_archived_identity_binding_suggestion(self):

@@ -80,6 +80,18 @@ record. Student Track owns student matching, business extraction, lesson binding
 and teacher confirmation; receipts travel only in the opposite direction through
 the neutral exchange directory.
 
+`handoff_package_lineage` records the immutable package root, parent, revision
+number, source segment, `handoff-evidence-v1` fingerprint, candidate state,
+safe diff summary and published SHA-256. The fingerprint covers normalized
+messages, conversation, time range, completeness and classification; it excludes
+producer time/version and package identity. Existing packages receive baseline
+rows on first 0.5 startup without creating historical revision candidates.
+
+At most one unpublished candidate exists for a root. Further evidence changes
+replace that candidate and invalidate prior confirmation. Publishing rechecks
+the fingerprint and writes a new `.rN.json` plus marker; it never updates or
+removes a prior package, marker or receipt.
+
 Model-facing message references are ephemeral and are never stored. The
 `delivery_ledger` stores only an allowlisted error code, safe scope/status,
 attempt count and timestamp. A repeated failure increments attempts but remains

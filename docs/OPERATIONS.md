@@ -72,9 +72,10 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For WCG v0.4.0, the recommended downstream pair is Student Track v1.0.0 or
-newer. The handoff v1 fields, directory structure and atomic write order are
-stable across these minor releases.
+For stable WCG v0.4.0, the recommended downstream pair is Student Track v1.0.0
+or newer. WCG v0.5.0-beta.1 must pair with Student Track v1.1.0-beta.1 for
+revision publishing. The handoff v1 fields, directory structure and atomic write
+order are stable across these minor releases.
 The neutral relay root defaults to
 `~/Library/Application Support/WCC Student Track Exchange` and can be changed
 with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCG writes only `v1/packages`; Student Track
@@ -85,6 +86,13 @@ by either application.
 The GUI “中转仓库” page shows ready packages and Student Track receipts. Business
 delivery has no HTTP or manual-JSON fallback. The only online integration is the
 authenticated read-only roster endpoint used by the explicit refresh action.
+
+On first 0.5 startup, opening the relay overview records lineage baselines for
+existing packages and does not emit historical revisions. Later evidence changes
+produce one candidate with a safe diff summary. A revision publish is enabled
+only while the latest Student Track directory snapshot is at most 24 hours old
+and includes `handoff-revisions-v1`; WCG rechecks the fingerprint immediately
+before writing. Stop revision publishing before rolling Student Track back.
 
 Before a live sync, confirm no other profile owns the WeCom control lease. A
 second profile exits before inspecting or moving the WeCom window. The FastAPI

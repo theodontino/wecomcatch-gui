@@ -73,6 +73,14 @@ StudentTrack business delivery only consumes completed files from the neutral
 relay. WCG does not document or provide a network-based business-delivery
 fallback.
 
+Published handoff evidence also has a WCG-local lineage. `handoff-evidence-v1`
+hashes only normalized evidence, conversation, time range, completeness and
+classification. Existing packages become revision-1 baselines without replay;
+later changed evidence becomes one mutable candidate until the teacher confirms
+publication. Publication requires a fresh StudentTrack capability snapshot,
+rechecks the fingerprint and writes a new immutable `.rN` package plus marker.
+Older packages, markers and receipts are never updated or deleted.
+
 All local WCG checkouts share a per-user operating-system file lease while
 scanning or archiving. The lease descriptor is inherited by the background
 worker, so separate WCG checkouts cannot control WeCom at the same time.

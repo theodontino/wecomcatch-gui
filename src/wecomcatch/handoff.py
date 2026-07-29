@@ -15,7 +15,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .gui_database import get_triage_segment, list_triage_segments, record_delivery
+from .gui_database import (
+    get_handoff_lineage_item,
+    get_triage_segment,
+    latest_directory_supports,
+    list_handoff_lineage,
+    list_triage_segments,
+    mark_handoff_revision_published,
+    record_delivery,
+    record_handoff_lineage_baseline,
+    upsert_handoff_revision_candidate,
+)
 from .message_packages import load_archived_message_package
 from .paths import STUDENT_TRACK_EXCHANGE_ROOT
 
@@ -23,6 +33,8 @@ CONTRACT_VERSION = "wcc.student-track-file.v1"
 RECEIPT_VERSION = "student-track.wecom-receipt.v1"
 MAX_MESSAGES = 80
 SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
+EVIDENCE_FINGERPRINT_ALGORITHM = "handoff-evidence-v1"
+REVISION_CAPABILITY = "handoff-revisions-v1"
 
 
 class HandoffError(RuntimeError):
@@ -97,6 +109,47 @@ def validate_handoff_package(package: dict) -> None:
         raise HandoffError("invalid_package", "message content cannot be empty")
 
 
+def handoff_evidence_fingerprint(package: dict) -> str:
+    evidence = {
+        "messages": package.get("messages") or [],
+        "conversation": package.get("conversation") or {},
+        "timeRange": package.get("timeRange") or {},
+        "completeness": package.get("completeness") or {},
+        "classification": package.get("classification") or {},
+    }
+    return hashlib.sha256(
+        json.dumps(
+            _normalize_evidence(evidence),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _normalize_evidence(value):
+    if isinstance(value, dict):
+        return {key: _normalize_evidence(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_normalize_evidence(item) for item in value]
+    if isinstance(value, str):
+        return " ".join(value.split())
+    return value
+
+
+def _revision_diff(previous: dict, current: dict) -> dict:
+    previous_ids = [item.get("id") for item in previous.get("messages") or []]
+    current_ids = [item.get("id") for item in current.get("messages") or []]
+    return {
+        "previousMessageCount": len(previous_ids),
+        "currentMessageCount": len(current_ids),
+        "addedMessageIds": [item for item in current_ids if item not in previous_ids][:20],
+        "removedMessageIds": [item for item in previous_ids if item not in current_ids][:20],
+        "timeRangeChanged": previous.get("timeRange") != current.get("timeRange"),
+        "classificationChanged": previous.get("classification") != current.get("classification"),
+    }
+
+
 def publish_segment(segment_id: str, root: Path | None = None) -> dict:
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
     package = build_handoff_package(segment_id)
@@ -147,7 +200,12 @@ def publish_segment(segment_id: str, root: Path | None = None) -> dict:
 
 
 def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
-    selected = list_triage_segments(status="ready_delivery")[: max(1, min(limit, 200))]
+    revision_segment_ids = {item["segmentId"] for item in detect_revision_candidates(root)}
+    selected = [
+        item
+        for item in list_triage_segments(status="ready_delivery")
+        if item["id"] not in revision_segment_ids
+    ][: max(1, min(limit, 200))]
     results, errors = [], []
     for segment in selected:
         try:
@@ -160,6 +218,185 @@ def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
         "failed": len(errors),
         "items": results,
         "errors": errors,
+    }
+
+
+def detect_revision_candidates(root: Path | None = None) -> list[dict]:
+    root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
+    published = list_handoff_lineage("published")
+    by_root: dict[str, list[dict]] = {}
+    for item in published:
+        by_root.setdefault(item["rootPackageId"], []).append(item)
+    candidates = []
+    for root_package_id, items in by_root.items():
+        latest = max(items, key=lambda item: item["revisionNumber"])
+        published_segment_ids = {item["segmentId"] for item in items}
+        try:
+            baseline_segment = get_triage_segment(latest["segmentId"])
+            related_segments = [
+                segment
+                for segment in list_triage_segments()
+                if segment["sourceId"] == baseline_segment["sourceId"]
+                and segment["conversationId"] == baseline_segment["conversationId"]
+                and segment["status"] in {"ready_delivery", "delivery_failed", "handoff_published"}
+            ]
+            current = None
+            current_segment = None
+            current_fingerprint = latest["evidenceFingerprint"]
+            for segment in related_segments:
+                # A published segment is immutable lineage evidence, not a new
+                # candidate. Without this guard an older root can look
+                # different from the latest revision and be misread as .r3.
+                if segment["id"] in published_segment_ids:
+                    continue
+                candidate_package = build_handoff_package(segment["id"])
+                candidate_fingerprint = handoff_evidence_fingerprint(candidate_package)
+                if candidate_fingerprint != latest["evidenceFingerprint"]:
+                    current = candidate_package
+                    current_segment = segment
+                    current_fingerprint = candidate_fingerprint
+                    break
+            if current is None or current_segment is None:
+                continue
+            previous_path = (
+                root / "v1" / "packages" / current["source"]["id"] / f"{latest['packageId']}.json"
+            )
+            previous = json.loads(previous_path.read_text(encoding="utf-8"))
+            candidates.append(
+                upsert_handoff_revision_candidate(
+                    root_package_id,
+                    current_segment["id"],
+                    current_fingerprint,
+                    _revision_diff(previous, current),
+                )
+            )
+        except (OSError, ValueError, KeyError, HandoffError, json.JSONDecodeError):
+            continue
+    return candidates
+
+
+def publish_revision(
+    package_id: str,
+    root: Path | None = None,
+    expected_fingerprint: str = "",
+) -> dict:
+    root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
+    if not latest_directory_supports(REVISION_CAPABILITY):
+        raise HandoffError(
+            "revision_capability_missing",
+            "fresh Student Track directory snapshot does not allow handoff revisions",
+        )
+    try:
+        candidate = get_handoff_lineage_item(package_id)
+    except ValueError as error:
+        raise HandoffError("invalid_state", "revision candidate not found") from error
+    if candidate["status"] not in {"candidate", "published"} or candidate["revisionNumber"] < 2:
+        raise HandoffError("invalid_state", "revision is not awaiting publication")
+    if candidate["status"] == "candidate":
+        refreshed = next(
+            (item for item in detect_revision_candidates(root) if item["packageId"] == package_id),
+            None,
+        )
+        if refreshed is None:
+            raise HandoffError(
+                "revision_changed",
+                "revision no longer represents changed evidence; refresh before publishing",
+            )
+        candidate = refreshed
+        if not expected_fingerprint or expected_fingerprint != candidate["evidenceFingerprint"]:
+            raise HandoffError(
+                "revision_changed",
+                "revision evidence changed after confirmation; review the refreshed candidate",
+            )
+    package = build_handoff_package(candidate["segmentId"])
+    current_fingerprint = handoff_evidence_fingerprint(package)
+    if (
+        candidate["status"] == "candidate"
+        and current_fingerprint != candidate["evidenceFingerprint"]
+    ):
+        latest = max(
+            (
+                item
+                for item in list_handoff_lineage("published")
+                if item["rootPackageId"] == candidate["rootPackageId"]
+            ),
+            key=lambda item: item["revisionNumber"],
+        )
+        previous_path = (
+            root / "v1" / "packages" / package["source"]["id"] / f"{latest['packageId']}.json"
+        )
+        previous = json.loads(previous_path.read_text(encoding="utf-8"))
+        upsert_handoff_revision_candidate(
+            candidate["rootPackageId"],
+            candidate["segmentId"],
+            current_fingerprint,
+            _revision_diff(previous, package),
+        )
+        raise HandoffError(
+            "revision_changed",
+            "revision evidence changed after confirmation; review the refreshed candidate",
+        )
+    package["packageId"] = candidate["packageId"]
+    package["producedAt"] = datetime.now(timezone.utc).isoformat()
+    validate_handoff_package(package)
+    directory = root / "v1" / "packages" / package["source"]["id"]
+    package_path = directory / f"{package_id}.json"
+    marker_path = directory / f"{package_id}.sha256"
+    if marker_path.exists() and not package_path.exists():
+        raise HandoffError("package_conflict", "revision marker exists without its package")
+    if package_path.exists():
+        try:
+            existing_raw = package_path.read_bytes()
+            existing = json.loads(existing_raw)
+            validate_handoff_package(existing)
+        except (OSError, ValueError, KeyError, HandoffError, json.JSONDecodeError) as error:
+            raise HandoffError(
+                "package_conflict", "existing revision package is invalid"
+            ) from error
+        digest = hashlib.sha256(existing_raw).hexdigest()
+        marker_digest = (
+            marker_path.read_text(encoding="ascii").strip() if marker_path.exists() else ""
+        )
+        if (
+            existing.get("packageId") != package_id
+            or handoff_evidence_fingerprint(existing) != candidate["evidenceFingerprint"]
+            or (marker_digest and marker_digest != digest)
+        ):
+            raise HandoffError(
+                "package_conflict", "revision package path contains different evidence"
+            )
+        if not marker_path.exists():
+            _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
+        if candidate["status"] == "candidate":
+            mark_handoff_revision_published(package_id, digest)
+        record_delivery(
+            candidate["segmentId"],
+            candidate["packageId"],
+            "handoff_published",
+            "local_file_revision",
+        )
+        return {
+            **_publish_result(existing, digest, "duplicate", root),
+            "rootPackageId": candidate["rootPackageId"],
+            "parentPackageId": candidate["parentPackageId"],
+            "revisionNumber": candidate["revisionNumber"],
+        }
+    raw = _canonical_json(package)
+    digest = hashlib.sha256(raw).hexdigest()
+    _atomic_write(package_path, raw)
+    _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
+    mark_handoff_revision_published(package_id, digest)
+    record_delivery(
+        candidate["segmentId"],
+        candidate["packageId"],
+        "handoff_published",
+        "local_file_revision",
+    )
+    return {
+        **_publish_result(package, digest, "published", root),
+        "rootPackageId": candidate["rootPackageId"],
+        "parentPackageId": candidate["parentPackageId"],
+        "revisionNumber": candidate["revisionNumber"],
     }
 
 
@@ -262,6 +499,20 @@ def handoff_overview(root: Path | None = None) -> dict:
             except (OSError, ValueError, HandoffError):
                 continue
             package_sha256 = hashlib.sha256(package_path.read_bytes()).hexdigest()
+            try:
+                marker_sha256 = marker.read_text(encoding="ascii").strip()
+            except OSError:
+                continue
+            if marker_sha256 != package_sha256:
+                continue
+            evidence_fingerprint = handoff_evidence_fingerprint(package)
+            if not re.search(r"\.r[2-9][0-9]*$", package["packageId"]):
+                record_handoff_lineage_baseline(
+                    package["packageId"],
+                    package["packageId"],
+                    evidence_fingerprint,
+                    package_sha256,
+                )
             receipts = _read_receipts(
                 root,
                 package["source"]["id"],
@@ -276,9 +527,16 @@ def handoff_overview(root: Path | None = None) -> dict:
                     "messageCount": len(package["messages"]),
                     "producedAt": package["producedAt"],
                     "receipt": receipts[-1] if receipts else None,
+                    "evidenceFingerprint": evidence_fingerprint,
                 }
             )
-    ready_items = list_triage_segments(status="ready_delivery")
+    revision_candidates = detect_revision_candidates(root)
+    revision_segment_ids = {item["segmentId"] for item in revision_candidates}
+    ready_items = [
+        item
+        for item in list_triage_segments(status="ready_delivery")
+        if item["id"] not in revision_segment_ids
+    ]
     ready_summary = []
     for item in ready_items:
         ready_summary.append(
@@ -299,6 +557,8 @@ def handoff_overview(root: Path | None = None) -> dict:
         "publishedCount": len(packages),
         "readyItems": ready_summary[:200],
         "packages": packages[:200],
+        "revisionCapabilityReady": latest_directory_supports(REVISION_CAPABILITY),
+        "revisionCandidates": revision_candidates[:200],
     }
 
 

@@ -193,6 +193,49 @@ class GuiDatabaseTest(unittest.TestCase):
                 ))
         self.assertEqual([[] for _index in range(24)], results)
 
+    def test_handoff_lineage_keeps_one_candidate_and_advances_only_after_publish(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+            gui_database.record_handoff_lineage_baseline(
+                "package-1",
+                "segment-1",
+                "fingerprint-1",
+                "a" * 64,
+            )
+            first = gui_database.upsert_handoff_revision_candidate(
+                "package-1",
+                "segment-2",
+                "fingerprint-2",
+                {"previousMessageCount": 1, "currentMessageCount": 2},
+            )
+            updated = gui_database.upsert_handoff_revision_candidate(
+                "package-1",
+                "segment-3",
+                "fingerprint-3",
+                {"previousMessageCount": 1, "currentMessageCount": 3},
+            )
+            self.assertEqual("package-1.r2", first["packageId"])
+            self.assertEqual("package-1.r2", updated["packageId"])
+            self.assertEqual("segment-3", updated["segmentId"])
+            self.assertEqual(
+                ["package-1.r2"],
+                [item["packageId"] for item in gui_database.list_handoff_lineage("candidate")],
+            )
+
+            published = gui_database.mark_handoff_revision_published(
+                "package-1.r2",
+                "b" * 64,
+            )
+            self.assertEqual("published", published["status"])
+            next_candidate = gui_database.upsert_handoff_revision_candidate(
+                "package-1",
+                "segment-4",
+                "fingerprint-4",
+                {"previousMessageCount": 3, "currentMessageCount": 4},
+            )
+            self.assertEqual("package-1.r3", next_candidate["packageId"])
+            self.assertEqual("package-1.r2", next_candidate["parentPackageId"])
+
     def test_mapping_invalidates_when_title_changes_and_batch_is_capped(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
@@ -337,6 +380,7 @@ class GuiDatabaseTest(unittest.TestCase):
                     "candidates": 1, "mappings": 1, "snapshots": 1,
                     "summaries": 0, "reports": 0, "triageSegments": 0,
                     "pipelineRuns": 0, "pipelineEvents": 0,
+                    "handoffLineage": 0,
                 },
                 gui_database.delete_review_data(),
             )

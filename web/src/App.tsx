@@ -357,8 +357,25 @@ function HandoffPage({ notify }: { notify: (message: string) => void }) {
       setPublishingId(null);
     }
   };
+  const publishRevision = async (item: Json) => {
+    const packageId = item.packageId;
+    setPublishingId(packageId);
+    try {
+      await api(`/api/v1/handoff/revisions/${encodeURIComponent(packageId)}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ evidenceFingerprint: item.evidenceFingerprint }),
+      });
+      notify(`修订 ${packageId} 已发布；原包和原回执保持不变`);
+      await refresh();
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setPublishingId(null);
+    }
+  };
   const readyItems = data?.readyItems || [];
   const publishedItems = data?.packages || [];
+  const revisionCandidates = data?.revisionCandidates || [];
   return <>
     <PageTitle
       eyebrow="离线转交"
@@ -396,6 +413,19 @@ function HandoffPage({ notify }: { notify: (message: string) => void }) {
         <Empty title="中转仓库为空" body="处理流水线完成初筛后，待发布候展会出现在这里。" />
       )}
     </div>
+    {revisionCandidates.length > 0 && <div className="card table-card">
+      <div className="card-head"><div><span className="eyebrow">受控纠错</span><h2>待确认修订</h2></div><Pill tone={data?.revisionCapabilityReady ? "green" : "amber"}>{data?.revisionCapabilityReady ? "ST 能力已确认" : "等待新鲜 ST 目录能力"}</Pill></div>
+      <p className="muted">修订沿用 handoff v1，只使用 <code>.r2</code>、<code>.r3</code> 递增 ID。发布前会再次核对证据指纹；证据变化时必须重新确认。</p>
+      <div className="table-wrap"><table><thead><tr><th>修订</th><th>来源</th><th>差异摘要</th><th>更新时间</th><th></th></tr></thead><tbody>
+        {revisionCandidates.map((item: Json) => <tr key={item.packageId}>
+          <td><strong>{item.packageId}</strong><small>handoff-evidence-v1</small></td>
+          <td>{item.parentPackageId}</td>
+          <td>消息 {item.diffSummary?.previousMessageCount ?? "—"} → {item.diffSummary?.currentMessageCount ?? "—"}{item.diffSummary?.classificationChanged ? "；分类有变化" : ""}{item.diffSummary?.timeRangeChanged ? "；时间范围有变化" : ""}</td>
+          <td>{new Date(item.updatedAt).toLocaleString("zh-CN")}</td>
+          <td><button className="secondary" disabled={!data?.revisionCapabilityReady || publishingId === item.packageId} onClick={() => publishRevision(item)}>{publishingId === item.packageId ? "发布中…" : "确认并发布"}</button></td>
+        </tr>)}
+      </tbody></table></div>
+    </div>}
     {publishedItems.length > 0 && (
       <div className="card table-card">
         <div className="card-head"><div><span className="eyebrow">共享目录</span><h2>已发布证据包</h2></div><button className="secondary" onClick={refresh}>刷新回执</button></div>

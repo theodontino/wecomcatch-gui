@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,9 @@ from unittest.mock import patch
 from wecomcatch.handoff import (
     HandoffError,
     _valid_receipt,
+    detect_revision_candidates,
+    handoff_evidence_fingerprint,
+    publish_revision,
     publish_segment,
     replay_publish_delivered,
     validate_handoff_package,
@@ -53,6 +57,83 @@ def segment():
 
 
 class HandoffTests(unittest.TestCase):
+    def test_revision_fingerprint_ignores_identity_and_producer_metadata(self):
+        first = {
+            **{
+                "contractVersion": "wcc.student-track-file.v1",
+                "packageId": "segment-1",
+                "producedAt": "2026-07-26T10:00:00Z",
+                "producer": {"name": "wecomcatch", "version": "0.4.0"},
+                "source": {"id": "source-1"},
+                "classification": {"decision": "student_related"},
+            },
+            **archived_package(),
+        }
+        second = {
+            **first,
+            "packageId": "segment-1.r2",
+            "producedAt": "2026-07-27T10:00:00Z",
+            "producer": {"name": "wecomcatch", "version": "0.5.0"},
+        }
+        self.assertEqual(
+            handoff_evidence_fingerprint(first),
+            handoff_evidence_fingerprint(second),
+        )
+        second["messages"] = [{**second["messages"][0], "content": "修订后的固定证据"}]
+        self.assertNotEqual(
+            handoff_evidence_fingerprint(first),
+            handoff_evidence_fingerprint(second),
+        )
+
+    @patch("wecomcatch.handoff.upsert_handoff_revision_candidate")
+    @patch("wecomcatch.handoff.build_handoff_package")
+    @patch("wecomcatch.handoff.list_triage_segments")
+    @patch("wecomcatch.handoff.get_triage_segment")
+    @patch("wecomcatch.handoff.list_handoff_lineage")
+    def test_revision_detection_never_reuses_published_lineage_as_next_candidate(
+        self,
+        list_lineage,
+        get_segment,
+        list_segments,
+        build_package,
+        upsert_candidate,
+    ):
+        list_lineage.return_value = [
+            {
+                "packageId": "segment-1",
+                "rootPackageId": "segment-1",
+                "parentPackageId": None,
+                "revisionNumber": 1,
+                "segmentId": "segment-1",
+                "evidenceFingerprint": "root-fingerprint",
+            },
+            {
+                "packageId": "segment-1.r2",
+                "rootPackageId": "segment-1",
+                "parentPackageId": "segment-1",
+                "revisionNumber": 2,
+                "segmentId": "segment-2",
+                "evidenceFingerprint": "revision-fingerprint",
+            },
+        ]
+        get_segment.return_value = {
+            **segment(),
+            "id": "segment-2",
+            "status": "handoff_published",
+        }
+        list_segments.return_value = [
+            segment(),
+            {
+                **segment(),
+                "id": "segment-2",
+                "status": "handoff_published",
+            },
+        ]
+
+        self.assertEqual([], detect_revision_candidates())
+        build_package.assert_not_called()
+        upsert_candidate.assert_not_called()
+
     def test_receipt_requires_the_current_package_identity_and_safe_outcome(self):
         digest = "a" * 64
         receipt = {
@@ -151,6 +232,193 @@ class HandoffTests(unittest.TestCase):
                 "package_conflict",
                 "package ID already has different evidence",
             )
+
+    @patch("wecomcatch.handoff.record_delivery")
+    @patch("wecomcatch.handoff.mark_handoff_revision_published")
+    @patch("wecomcatch.handoff.latest_directory_supports", return_value=True)
+    @patch("wecomcatch.handoff.detect_revision_candidates")
+    @patch("wecomcatch.handoff.get_handoff_lineage_item")
+    @patch("wecomcatch.handoff.build_handoff_package")
+    def test_publishes_revision_without_overwriting_original(
+        self,
+        build_package,
+        get_lineage,
+        detect_candidates,
+        _supports,
+        mark_published,
+        record_delivery,
+    ):
+        current = {
+            "contractVersion": "wcc.student-track-file.v1",
+            "packageId": "segment-1",
+            "producedAt": "2026-07-26T10:00:00Z",
+            "producer": {"name": "wecomcatch", "version": "0.5.0"},
+            "source": {"id": "source-1", "watermark": 11},
+            "classification": {
+                "worthProcessing": True,
+                "decision": "student_related",
+                "reasons": ["feedback_value"],
+                "classifier": "semantic-triage-v3",
+            },
+            **archived_package("message-2"),
+        }
+        fingerprint = handoff_evidence_fingerprint(current)
+        build_package.return_value = current
+        get_lineage.return_value = {
+            "packageId": "segment-1.r2",
+            "rootPackageId": "segment-1",
+            "parentPackageId": "segment-1",
+            "revisionNumber": 2,
+            "segmentId": "segment-1",
+            "evidenceFingerprint": fingerprint,
+            "status": "candidate",
+        }
+        detect_candidates.return_value = [get_lineage.return_value]
+        with tempfile.TemporaryDirectory(prefix="wcc-revision-test-") as directory:
+            root = Path(directory)
+            package_dir = root / "v1/packages/source-1"
+            package_dir.mkdir(parents=True)
+            original_path = package_dir / "segment-1.json"
+            original_raw = b'{"immutable":"original"}\n'
+            original_path.write_bytes(original_raw)
+            (package_dir / "segment-1.sha256").write_text(
+                hashlib.sha256(original_raw).hexdigest() + "\n",
+                encoding="ascii",
+            )
+
+            result = publish_revision("segment-1.r2", root, fingerprint)
+
+            self.assertEqual("published", result["status"])
+            self.assertEqual(original_raw, original_path.read_bytes())
+            revision_path = package_dir / "segment-1.r2.json"
+            self.assertTrue(revision_path.is_file())
+            self.assertEqual("segment-1.r2", json.loads(revision_path.read_text())["packageId"])
+            self.assertTrue((package_dir / "segment-1.r2.sha256").is_file())
+            mark_published.assert_called_once_with(
+                "segment-1.r2",
+                result["packageSha256"],
+            )
+            record_delivery.assert_called_once_with(
+                "segment-1",
+                "segment-1.r2",
+                "handoff_published",
+                "local_file_revision",
+            )
+
+    @patch("wecomcatch.handoff.record_delivery")
+    @patch("wecomcatch.handoff.mark_handoff_revision_published")
+    @patch("wecomcatch.handoff.latest_directory_supports", return_value=True)
+    @patch("wecomcatch.handoff.detect_revision_candidates")
+    @patch("wecomcatch.handoff.get_handoff_lineage_item")
+    @patch("wecomcatch.handoff.build_handoff_package")
+    def test_revision_publish_recovers_an_identical_file_written_before_ledger_commit(
+        self,
+        build_package,
+        get_lineage,
+        detect_candidates,
+        _supports,
+        mark_published,
+        record_delivery,
+    ):
+        current = {
+            "contractVersion": "wcc.student-track-file.v1",
+            "packageId": "segment-2",
+            "producedAt": "2026-07-26T10:00:00Z",
+            "producer": {"name": "wecomcatch", "version": "0.5.0-beta.1"},
+            "source": {"id": "source-1", "watermark": 11},
+            "classification": {
+                "worthProcessing": True,
+                "decision": "student_related",
+                "reasons": ["feedback_value"],
+                "classifier": "semantic-triage-v3",
+            },
+            **archived_package("message-2"),
+        }
+        fingerprint = handoff_evidence_fingerprint(current)
+        build_package.return_value = current
+        get_lineage.return_value = {
+            "packageId": "segment-1.r2",
+            "rootPackageId": "segment-1",
+            "parentPackageId": "segment-1",
+            "revisionNumber": 2,
+            "segmentId": "segment-2",
+            "evidenceFingerprint": fingerprint,
+            "status": "candidate",
+        }
+        detect_candidates.return_value = [get_lineage.return_value]
+        with tempfile.TemporaryDirectory(prefix="wcc-revision-recovery-") as directory:
+            root = Path(directory)
+            package_dir = root / "v1/packages/source-1"
+            package_dir.mkdir(parents=True)
+            existing = {
+                **current,
+                "packageId": "segment-1.r2",
+                "producedAt": "2026-07-29T10:00:00Z",
+            }
+            package_path = package_dir / "segment-1.r2.json"
+            package_path.write_text(
+                json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            result = publish_revision("segment-1.r2", root, fingerprint)
+
+            self.assertEqual("duplicate", result["status"])
+            marker_path = package_dir / "segment-1.r2.sha256"
+            self.assertTrue(marker_path.is_file())
+            self.assertEqual(
+                hashlib.sha256(package_path.read_bytes()).hexdigest(),
+                marker_path.read_text().strip(),
+            )
+            mark_published.assert_called_once_with(
+                "segment-1.r2",
+                result["packageSha256"],
+            )
+            record_delivery.assert_called_once_with(
+                "segment-2",
+                "segment-1.r2",
+                "handoff_published",
+                "local_file_revision",
+            )
+
+    @patch("wecomcatch.handoff.latest_directory_supports", return_value=True)
+    @patch("wecomcatch.handoff.detect_revision_candidates")
+    @patch("wecomcatch.handoff.get_handoff_lineage_item")
+    def test_revision_publish_rejects_evidence_changed_after_teacher_review(
+        self,
+        get_lineage,
+        detect_candidates,
+        _supports,
+    ):
+        get_lineage.return_value = {
+            "packageId": "segment-1.r2",
+            "rootPackageId": "segment-1",
+            "parentPackageId": "segment-1",
+            "revisionNumber": 2,
+            "segmentId": "segment-old",
+            "evidenceFingerprint": "a" * 64,
+            "status": "candidate",
+        }
+        detect_candidates.return_value = [
+            {
+                **get_lineage.return_value,
+                "segmentId": "segment-new",
+                "evidenceFingerprint": "b" * 64,
+            }
+        ]
+
+        with self.assertRaises(HandoffError) as raised:
+            publish_revision(
+                "segment-1.r2",
+                expected_fingerprint="a" * 64,
+            )
+        self.assertEqual("revision_changed", raised.exception.code)
+
+    @patch("wecomcatch.handoff.latest_directory_supports", return_value=False)
+    def test_revision_publish_requires_fresh_student_track_capability(self, _supports):
+        with self.assertRaises(HandoffError) as raised:
+            publish_revision("segment-1.r2")
+        self.assertEqual("revision_capability_missing", raised.exception.code)
 
     @patch("wecomcatch.handoff.load_archived_message_package")
     @patch("wecomcatch.handoff.list_triage_segments")
