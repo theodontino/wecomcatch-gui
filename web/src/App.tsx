@@ -16,6 +16,22 @@ const nav: Array<{ id: Page; label: string; glyph: string; group?: string }> = [
 ];
 
 let csrf = "";
+let csrfRefresh: Promise<string> | null = null;
+
+async function refreshCsrfToken() {
+  if (csrfRefresh) return csrfRefresh;
+  csrfRefresh = fetch("/api/v1/security/csrf", { credentials: "same-origin" })
+    .then(async (response) => {
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data.token !== "string" || !data.token) {
+        throw new Error("无法建立本机安全会话，请刷新页面后重试");
+      }
+      csrf = data.token;
+      return csrf;
+    })
+    .finally(() => { csrfRefresh = null; });
+  return csrfRefresh;
+}
 class ApiFailure extends Error {
   code: string;
   scope: "system" | "item";
@@ -31,11 +47,26 @@ class ApiFailure extends Error {
 }
 
 async function api(path: string, options: RequestInit = {}) {
-  const headers = new Headers(options.headers);
-  if (options.body) headers.set("Content-Type", "application/json");
-  if ((options.method ?? "GET") !== "GET") headers.set("X-CSRF-Token", csrf);
-  const response = await fetch(path, { ...options, headers });
-  const data = await response.json().catch(() => ({}));
+  const method = (options.method ?? "GET").toUpperCase();
+  const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method);
+  const request = async () => {
+    const headers = new Headers(options.headers);
+    if (options.body) headers.set("Content-Type", "application/json");
+    if (isMutation) headers.set("X-CSRF-Token", csrf);
+    const response = await fetch(path, { ...options, headers, credentials: "same-origin" });
+    return { response, data: await response.json().catch(() => ({})) };
+  };
+
+  // A GUI-server restart intentionally rotates the CSRF secret.  A loaded page
+  // can then hold an old header token while its cookie is already new (or vice
+  // versa).  Refreshing and replaying the request once keeps the protection
+  // strict without forcing the teacher to manually reload the whole page.
+  if (isMutation && !csrf) await refreshCsrfToken();
+  let { response, data } = await request();
+  if (isMutation && response.status === 403 && data.detail === "CSRF token rejected") {
+    await refreshCsrfToken();
+    ({ response, data } = await request());
+  }
   if (!response.ok) {
     const detail = data.detail;
     if (detail && typeof detail === "object") {
@@ -60,7 +91,7 @@ function App() {
     localStorage.setItem("wcc-theme", dark ? "dark" : "light");
   }, [dark]);
   useEffect(() => {
-    api("/api/v1/security/csrf").then((data) => { csrf = data.token; setReady(true); }).catch((error) => setToast(error.message));
+    refreshCsrfToken().then(() => setReady(true)).catch((error) => setToast(error.message));
   }, []);
   useEffect(() => { location.hash = page; }, [page]);
   useEffect(() => {
@@ -437,6 +468,7 @@ function deliveryFailureHint(message: string, code = "") {
     directory_conflict: "学生身份已变化，需要重新对齐后再入库",
     invalid_batch: "这一项候选数据未通过校验，已单独隔离",
     evidence_mismatch: "这一项的模型证据与原始消息不一致，已单独隔离",
+    package_conflict: "同一交接编号已存在不同证据包。为保护已交付内容，系统没有覆盖旧包；请先在 Student Track 检查原草案，如需使用当前证据请走更正包流程",
     model_not_found: "Student Track 配置的模型不存在或不可用",
     model_output_invalid: "这一项的模型结果未通过校验，已单独隔离",
     service_unavailable: "Student Track 或模型服务暂时不可用",

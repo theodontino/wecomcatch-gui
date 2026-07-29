@@ -122,7 +122,18 @@ def publish_segment(segment_id: str, root: Path | None = None) -> dict:
             # fingerprint and semantic decision are unchanged.
             existing_package = json.loads(existing)
             if _semantic_identity(existing_package) != _semantic_identity(package):
-                raise HandoffError("package_conflict", "package ID already has different evidence")
+                message = "package ID already has different evidence"
+                # The package is already durable, but this mutable triage row no
+                # longer represents it. Do not leave it in the publish queue:
+                # retrying cannot safely resolve an immutable package conflict.
+                record_delivery(
+                    segment_id,
+                    package["packageId"],
+                    "delivery_failed",
+                    "package_conflict",
+                    message,
+                )
+                raise HandoffError("package_conflict", message)
             digest = existing_digest
         if not marker_path.exists():
             _atomic_write(marker_path, f"{digest}\n".encode("ascii"))

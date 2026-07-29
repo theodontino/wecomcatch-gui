@@ -1,5 +1,4 @@
 import hashlib
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,20 +134,23 @@ class HandoffTests(unittest.TestCase):
     @patch("wecomcatch.handoff.load_archived_message_package")
     @patch("wecomcatch.handoff.get_triage_segment")
     def test_does_not_overwrite_conflicting_package(
-        self, get_segment, load_package, _record_delivery
+        self, get_segment, load_package, record_delivery
     ):
         get_segment.return_value = segment()
-        load_package.return_value = archived_package()
+        load_package.side_effect = [archived_package(), archived_package("message-2")]
         with tempfile.TemporaryDirectory(prefix="wcc-handoff-test-") as directory:
             root = Path(directory)
             publish_segment("segment-1", root)
-            original = root / "v1/packages/source-1/segment-1.json"
-            payload = json.loads(original.read_text())
-            payload["messages"][0]["content"] = "篡改后的不同证据"
-            original.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaises(HandoffError) as raised:
                 publish_segment("segment-1", root)
             self.assertEqual("package_conflict", raised.exception.code)
+            record_delivery.assert_any_call(
+                "segment-1",
+                "segment-1",
+                "delivery_failed",
+                "package_conflict",
+                "package ID already has different evidence",
+            )
 
     @patch("wecomcatch.handoff.load_archived_message_package")
     @patch("wecomcatch.handoff.list_triage_segments")

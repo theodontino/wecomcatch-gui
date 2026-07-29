@@ -32,6 +32,45 @@ const settingsWithPath = (archivePath: string) => ({
 });
 
 test.describe("Settings 隐私", () => {
+  test("服务重启导致 CSRF 令牌失配时，保存会刷新令牌并仅重试一次", async ({ page }) => {
+    let csrfRequests = 0;
+    let saveRequests = 0;
+    await page.route("**/api/v1/security/csrf", async (route) => {
+      csrfRequests += 1;
+      const token = csrfRequests === 1 ? "stale-csrf" : "fresh-csrf";
+      await route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({ token }),
+        headers: { "set-cookie": `wcc_csrf=${token}; Path=/` },
+      });
+    });
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({ json: settingsWithPath("/tmp/archive.sqlite3") });
+        return;
+      }
+      if (route.request().method() === "POST") {
+        saveRequests += 1;
+        if (saveRequests === 1) {
+          expect(route.request().headers()["x-csrf-token"]).toBe("stale-csrf");
+          await route.fulfill({ status: 403, json: { detail: "CSRF token rejected" } });
+          return;
+        }
+        expect(route.request().headers()["x-csrf-token"]).toBe("fresh-csrf");
+        await route.fulfill({ json: {} });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.goto("/#settings");
+    await page.getByRole("button", { name: "保存设置" }).click();
+
+    await expect(page.locator(".toast")).toContainText("设置已保存在 WCC 本机数据库");
+    expect(csrfRequests).toBe(2);
+    expect(saveRequests).toBe(2);
+  });
+
   test("删除二次确认：未输入 DELETE 时按钮禁用；输入后启用并调对的 path + body", async ({ page, apiCalls }) => {
     await page.route("**/api/v1/settings", async (route) => {
       if (route.request().method() !== "GET") return route.fallback();
