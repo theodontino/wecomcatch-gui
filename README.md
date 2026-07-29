@@ -3,7 +3,7 @@
 WeComCatch 是一个本地优先的 macOS 企业微信文本归档工具。它通过 Accessibility
 读取企业微信客户端已经加载的会话和聊天文本，整理为 SQLite、JSONL 和 Markdown。
 
-当前稳定版本为 **0.4.0**；WCG 是 WeComCatch 的唯一开发主线。与 Student Track 0.23.0 的业务交付使用固定的
+当前稳定版本为 **0.4.0**；WCG 是 WeComCatch 的唯一开发主线。与 Student Track 1.0.0-beta.2 的业务交付使用固定的
 `wcc.student-track-file.v1` handoff 文件协议。兼容性与发布文档见
 [docs/RELEASES.md](docs/RELEASES.md)。
 
