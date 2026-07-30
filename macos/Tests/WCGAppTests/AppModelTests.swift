@@ -486,8 +486,8 @@ final class AppModelTests: XCTestCase {
     }
 
     func testPageAllCases() {
-        // 验证 10 个页面
-        XCTAssertEqual(Page.allCases.count, 10)
+        // 验证 11 个页面（处理流水线提升为一级导航，候选消息包独立）
+        XCTAssertEqual(Page.allCases.count, 11)
     }
 
     func testPageSystemImages() {

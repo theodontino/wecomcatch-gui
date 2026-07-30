@@ -10,13 +10,15 @@ struct SidebarView: View {
             get: { appModel.currentPage },
             set: { appModel.currentPage = $0 ?? .overview }
         )) {
-            Section("工作流") {
+            Section("主工作流") {
                 navItem(.overview)
+                navItem(.pipeline)
                 navItem(.sync)
             }
             Section("证据库") {
                 navItem(.conversations)
                 navItem(.handoff)
+                navItem(.packages)
             }
             Section("处理") {
                 navItem(.exceptions)
@@ -24,7 +26,6 @@ struct SidebarView: View {
                 navItem(.reports)
             }
             Section("系统") {
-                navItem(.tools)
                 navItem(.settings)
                 navItem(.about)
             }
@@ -111,7 +112,7 @@ struct MenuBarView: View {
             Divider()
             Button("打开主窗口") { focusMainWindow() }
             Button("概览") { appModel.currentPage = .overview; focusMainWindow() }
-            Button("同步") { appModel.currentPage = .sync; focusMainWindow() }
+            Button("处理流水线") { appModel.currentPage = .pipeline; focusMainWindow() }
             Button("异常中心") { appModel.currentPage = .exceptions; focusMainWindow() }
             Divider()
             Button("退出 WCG") { NSApp.terminate(nil) }

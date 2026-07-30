@@ -72,17 +72,52 @@ struct OverviewView: View {
             Text("工作流")
                 .font(.headline)
             HStack(spacing: 0) {
-                PipelineStep(number: 1, title: "抓取", systemImage: "arrow.down", done: true)
+                PipelineStep(
+                    number: 1, title: "抓取", systemImage: "arrow.down",
+                    state: stepState(conversationsDone: appModel.lastOverview != nil),
+                    destination: .sync
+                )
                 PipelineArrow()
-                PipelineStep(number: 2, title: "确定性初筛", systemImage: "funnel", done: true)
+                PipelineStep(
+                    number: 2, title: "确定性初筛", systemImage: "funnel",
+                    state: stepState(active: appModel.lastOverview?.pendingTriage ?? 0 > 0,
+                                     done: (appModel.lastOverview?.pendingHandoff ?? 0) > 0 || (appModel.lastOverview?.pendingTriage ?? 0) > 0),
+                    destination: .pipeline
+                )
                 PipelineArrow()
-                PipelineStep(number: 3, title: "LLM 筛选", systemImage: "brain", done: false)
+                PipelineStep(
+                    number: 3, title: "LLM 筛选", systemImage: "brain",
+                    state: stepState(active: (appModel.lastOverview?.pendingTriage ?? 0) > 0,
+                                     done: (appModel.lastOverview?.pendingHandoff ?? 0) > 0),
+                    destination: .pipeline
+                )
                 PipelineArrow()
-                PipelineStep(number: 4, title: "异常中心", systemImage: "exclamationmark.triangle", done: false)
+                PipelineStep(
+                    number: 4, title: "异常中心", systemImage: "exclamationmark.triangle",
+                    state: (appModel.lastOverview?.openExceptions ?? 0) > 0 ? .active : .idle,
+                    destination: .exceptions
+                )
                 PipelineArrow()
-                PipelineStep(number: 5, title: "中转仓库", systemImage: "box.truck", done: false)
+                PipelineStep(
+                    number: 5, title: "中转仓库", systemImage: "box.truck",
+                    state: stepState(done: (appModel.lastOverview?.messagePackages ?? 0) > 0),
+                    destination: .handoff
+                )
             }
         }
+    }
+
+    /// 推导步骤状态：active 表示有待处理、done 表示已完成、idle 表示未开始
+    private func stepState(active: Bool = false, done: Bool = false) -> PipelineStepState {
+        if active { return .active }
+        if done { return .done }
+        return .idle
+    }
+    private func stepState(conversationsDone: Bool) -> PipelineStepState {
+        conversationsDone ? .done : .idle
+    }
+    private func stepState(done: Bool) -> PipelineStepState {
+        done ? .done : .idle
     }
 }
 
@@ -111,28 +146,68 @@ struct MetricCard: View {
     }
 }
 
-/// 流水线步骤
+/// 流水线步骤状态
+enum PipelineStepState {
+    case idle   // 未开始（灰）
+    case active // 有待处理（橙）
+    case done   // 已完成（蓝）
+}
+
+/// 流水线步骤（可点击跳转到对应页面）
 struct PipelineStep: View {
+    @Environment(AppModel.self) private var appModel
     let number: Int
     let title: String
     let systemImage: String
-    let done: Bool
+    let state: PipelineStepState
+    let destination: Page
+
+    init(number: Int, title: String, systemImage: String, state: PipelineStepState, destination: Page) {
+        self.number = number
+        self.title = title
+        self.systemImage = systemImage
+        self.state = state
+        self.destination = destination
+    }
+
+    private var circleColor: Color {
+        switch state {
+        case .done: .accentColor
+        case .active: .orange
+        case .idle: Color.secondary.opacity(0.2)
+        }
+    }
+    private var iconColor: Color {
+        state == .idle ? .secondary : .white
+    }
+    private var titleColor: Color {
+        switch state {
+        case .done, .active: .primary
+        case .idle: .secondary
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(done ? Color.accentColor : Color.secondary.opacity(0.2))
-                    .frame(width: 32, height: 32)
-                Image(systemName: systemImage)
-                    .font(.system(size: 14))
-                    .foregroundStyle(done ? .white : .secondary)
+        Button {
+            appModel.currentPage = destination
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    Circle()
+                        .fill(circleColor)
+                        .frame(width: 32, height: 32)
+                    Image(systemName: systemImage)
+                        .font(.system(size: 14))
+                        .foregroundStyle(iconColor)
+                }
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(titleColor)
             }
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(done ? .primary : .secondary)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
+        .buttonStyle(.plain)
     }
 }
 

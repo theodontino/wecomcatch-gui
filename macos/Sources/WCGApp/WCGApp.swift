@@ -26,23 +26,23 @@ struct WCGApp: App {
             CommandGroup(replacing: .sidebar) {
                 Button("概览") { appModel.currentPage = .overview }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("同步与日志") { appModel.currentPage = .sync }
+                Button("处理流水线") { appModel.currentPage = .pipeline }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("已归档会话") { appModel.currentPage = .conversations }
+                Button("同步与日志") { appModel.currentPage = .sync }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("中转包") { appModel.currentPage = .handoff }
+                Button("已归档会话") { appModel.currentPage = .conversations }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("异常中心") { appModel.currentPage = .exceptions }
+                Button("中转包") { appModel.currentPage = .handoff }
                     .keyboardShortcut("5", modifiers: .command)
-                Button("摘要") { appModel.currentPage = .summaries }
+                Button("异常中心") { appModel.currentPage = .exceptions }
                     .keyboardShortcut("6", modifiers: .command)
-                Button("报告") { appModel.currentPage = .reports }
+                Button("摘要") { appModel.currentPage = .summaries }
                     .keyboardShortcut("7", modifiers: .command)
-                Button("工具与诊断") { appModel.currentPage = .tools }
+                Button("报告") { appModel.currentPage = .reports }
                     .keyboardShortcut("8", modifiers: .command)
-                Button("设置") { appModel.currentPage = .settings }
+                Button("候选消息包") { appModel.currentPage = .packages }
                     .keyboardShortcut("9", modifiers: .command)
-                Button("关于") { appModel.currentPage = .about }
+                Button("设置") { appModel.currentPage = .settings }
                     .keyboardShortcut("0", modifiers: .command)
             }
             CommandMenu("主题") {

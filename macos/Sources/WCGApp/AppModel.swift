@@ -127,17 +127,18 @@ enum BackendStatus: Equatable {
     var isOnline: Bool { self == .running }
 }
 
-/// 10 个页面，对应 React 版导航
+/// 11 个页面，处理流水线为一级导航（主工作流）
 enum Page: String, CaseIterable, Identifiable {
     case overview
+    case pipeline
     case sync
     case conversations
     case handoff
     case exceptions
     case summaries
     case reports
+    case packages
     case settings
-    case tools
     case about
 
     var id: String { rawValue }
@@ -145,14 +146,15 @@ enum Page: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .overview: "概览"
+        case .pipeline: "处理流水线"
         case .sync: "同步与日志"
         case .conversations: "已归档会话"
         case .handoff: "中转包"
         case .exceptions: "异常中心"
         case .summaries: "摘要"
         case .reports: "报告"
+        case .packages: "候选消息包"
         case .settings: "设置"
-        case .tools: "工具与诊断"
         case .about: "关于"
         }
     }
@@ -160,14 +162,15 @@ enum Page: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .overview: "house"
+        case .pipeline: "flowchart.fill"
         case .sync: "arrow.triangle.2.circlepath"
         case .conversations: "message"
         case .handoff: "box"
         case .exceptions: "exclamationmark.triangle"
         case .summaries: "doc.text"
         case .reports: "chart.bar"
+        case .packages: "shippingbox"
         case .settings: "gear"
-        case .tools: "wrench.and.screwdriver"
         case .about: "info.circle"
         }
     }

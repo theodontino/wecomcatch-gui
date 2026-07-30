@@ -27,9 +27,9 @@ struct DetailContainer: View {
                 BackendErrorView()
             } else {
                 VStack(spacing: 0) {
-                    // 全局活动条：在页面内容上方显示当前流水线活动
+                    // 全局活动条：点击跳转到处理流水线
                     GlobalActivityBar(activity: appModel.pipelineActivity) {
-                        appModel.currentPage = .tools
+                        appModel.currentPage = .pipeline
                     }
                     pageView
                 }
@@ -57,6 +57,11 @@ struct DetailContainer: View {
         switch appModel.currentPage {
         case .overview:
             OverviewView()
+        case .pipeline:
+            PipelineView(
+                notify: { appModel.notify($0) },
+                onActivityChange: { appModel.pipelineActivity = $0 }
+            )
         case .sync:
             SyncView(notify: { appModel.notify($0) })
         case .conversations:
@@ -69,10 +74,10 @@ struct DetailContainer: View {
             SummariesView(notify: { appModel.notify($0) })
         case .reports:
             ReportsView()
+        case .packages:
+            MessagePackagesView()
         case .settings:
             SettingsView()
-        case .tools:
-            ToolsView()
         case .about:
             AboutView()
         }
