@@ -17,7 +17,16 @@ final class AppModel {
     // 任务状态（P1 对接 SSE 后填充）
     var runningTask: RunningTaskInfo?
 
+    // 通知与活动状态：跨页共享，由 SSE 事件流和各页操作更新
+    var toastMessage: String?
+    var backgroundTasks: [TaskInfo] = []
+    var pipelineActivity: PipelineActivityInfo?
+
     let apiClient: APIClient
+
+    // SSE 监听任务句柄，避免重复启动
+    private var listenerTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
 
     init() {
         self.apiClient = APIClient(baseURL: URL(string: "http://127.0.0.1:3210")!)
@@ -29,6 +38,8 @@ final class AppModel {
             let overview = try await apiClient.fetchOverview()
             lastOverview = overview
             backendStatus = .running
+            await refreshBackgroundTasks()
+            startEventListener()
         } catch let error as URLError where error.code == .cannotConnectToHost {
             backendStatus = .stopped
         } catch let error as URLError where error.code == .timedOut {
@@ -36,6 +47,65 @@ final class AppModel {
         } catch {
             backendStatus = .error
         }
+    }
+
+    /// 显示一条 toast 通知，约 3.6 秒后自动清除
+    func notify(_ message: String) {
+        toastMessage = message
+        toastTask?.cancel()
+        let snapshot = message
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_600_000_000)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                if self?.toastMessage == snapshot {
+                    self?.toastMessage = nil
+                }
+            }
+        }
+    }
+
+    /// 拉取 /api/v1/overview 原始 JSON，提取 tasks 字段更新 backgroundTasks。
+    /// OverviewData 模型不保留 tasks，这里用 JSONSerialization 直接取数组后解码。
+    func refreshBackgroundTasks() async {
+        do {
+            let url = apiClient.baseURL.appendingPathComponent("api/v1/overview")
+            let (data, _) = try await URLSession.shared.data(from: url)
+            guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tasks = dict["tasks"] as? [[String: Any]] else { return }
+            let taskData = try JSONSerialization.data(withJSONObject: tasks)
+            let decoded = (try? JSONDecoder().decode([TaskInfo].self, from: taskData)) ?? []
+            await MainActor.run {
+                backgroundTasks = decoded
+            }
+        } catch {
+            // 静默失败：任务列表非关键路径
+        }
+    }
+
+    /// 启动 SSE 事件监听器，消费 task 事件并维护 backgroundTasks 前台状态。
+    /// listenerTask 已存在时直接返回，避免重复订阅。
+    func startEventListener() {
+        guard listenerTask == nil else { return }
+        let client = apiClient
+        listenerTask = Task { [weak self] in
+            for await event in client.events() {
+                if Task.isCancelled { return }
+                guard let self else { return }
+                await MainActor.run {
+                    self.handleServerEvent(event)
+                }
+            }
+        }
+    }
+
+    private func handleServerEvent(_ event: ServerEvent) {
+        guard event.event == "task" else { return }
+        guard let task = try? JSONDecoder().decode(TaskInfo.self, from: event.data) else { return }
+        // 替换同 id 任务，最多保留 20 条
+        var updated = [task] + backgroundTasks.filter { $0.id != task.id }
+        if updated.count > 20 { updated = Array(updated.prefix(20)) }
+        backgroundTasks = updated
     }
 }
 

@@ -26,7 +26,13 @@ struct DetailContainer: View {
             } else if appModel.backendStatus == .error {
                 BackendErrorView()
             } else {
-                pageView
+                VStack(spacing: 0) {
+                    // 全局活动条：在页面内容上方显示当前流水线活动
+                    GlobalActivityBar(activity: appModel.pipelineActivity) {
+                        appModel.currentPage = .tools
+                    }
+                    pageView
+                }
             }
         }
         .toolbar {
@@ -35,6 +41,15 @@ struct DetailContainer: View {
                     .font(.headline)
             }
         }
+        .overlay(alignment: .bottom) {
+            // Toast 通知浮层
+            if let toast = appModel.toastMessage {
+                ToastView(message: toast)
+                    .padding(.bottom, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: appModel.toastMessage)
     }
 
     @ViewBuilder
@@ -43,23 +58,23 @@ struct DetailContainer: View {
         case .overview:
             OverviewView()
         case .sync:
-            PlaceholderPage(page: .sync)
+            SyncView(notify: { appModel.notify($0) })
         case .conversations:
-            PlaceholderPage(page: .conversations)
+            ConversationsView()
         case .handoff:
-            PlaceholderPage(page: .handoff)
+            HandoffView(notify: { appModel.notify($0) })
         case .exceptions:
-            PlaceholderPage(page: .exceptions)
+            ExceptionsView(notify: { appModel.notify($0) })
         case .summaries:
-            PlaceholderPage(page: .summaries)
+            SummariesView(notify: { appModel.notify($0) })
         case .reports:
-            PlaceholderPage(page: .reports)
+            ReportsView()
         case .settings:
-            PlaceholderPage(page: .settings)
+            SettingsView()
         case .tools:
-            PlaceholderPage(page: .tools)
+            ToolsView()
         case .about:
-            PlaceholderPage(page: .about)
+            AboutView()
         }
     }
 }

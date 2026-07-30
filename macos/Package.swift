@@ -11,6 +11,11 @@ let package = Package(
         .executableTarget(
             name: "WCGApp",
             path: "Sources/WCGApp"
+        ),
+        .testTarget(
+            name: "WCGAppTests",
+            dependencies: ["WCGApp"],
+            path: "Tests/WCGAppTests"
         )
     ]
 )

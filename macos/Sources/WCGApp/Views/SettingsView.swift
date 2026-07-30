@@ -1,0 +1,736 @@
+// SettingsView.swift - 设置与隐私页
+// 6 张卡片：附加工具模型 / 主链模型 / 会话黑白名单 / ST 花名册 / ST 白名单 / 隐私
+
+import SwiftUI
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var appModel
+
+    // GET /api/v1/settings 原始响应
+    @State private var data: SettingsResponse?
+    @State private var loading: Bool = true
+
+    // 卡片 1：附加工具模型
+    @State private var cloudModelEnabled: Bool = false
+    @State private var baseUrl: String = ""
+    @State private var model: String = ""
+    @State private var reasoningEffort: String = "auto"
+    @State private var apiKey: String = ""
+    @State private var keychainConfigured: Bool = false
+
+    // 卡片 2：主链模型
+    @State private var profiles: [ModelProfile] = []
+    @State private var editingProfileId: String = ""
+    @State private var profileName: String = ""
+    @State private var profileBaseUrl: String = ""
+    @State private var profileModel: String = ""
+    @State private var profileLocation: String = "cloud"
+    @State private var profileReasoningEffort: String = "auto"
+    @State private var profileKey: String = ""
+
+    // 卡片 3：会话黑白名单
+    @State private var policyEnabled: Bool = false
+    @State private var policyMode: String = "all_except_denylist"
+    @State private var allowIdsText: String = ""
+    @State private var denyIdsText: String = ""
+    @State private var includePatternsText: String = ""
+    @State private var excludePatternsText: String = ""
+    @State private var excludeSubtitlePatternsText: String = ""
+
+    // 卡片 4：ST 只读花名册
+    @State private var stEnabled: Bool = false
+    @State private var stBaseUrl: String = ""
+    @State private var stToken: String = ""
+    @State private var tokenConfigured: Bool = false
+
+    // 卡片 5：ST 花名册白名单
+    @State private var rosterEnabled: Bool = false
+    @State private var bindingMode: String = "suggest"
+
+    // 卡片 6：隐私
+    @State private var retentionDays: String = ""
+    @State private var noticeRead: Bool = false
+    @State private var deleteConfirmation: String = ""
+
+    @State private var saving: Bool = false
+    @State private var exporting: Bool = false
+
+    private let effortOptions = ["auto", "none", "low", "medium", "high"]
+    private let locationOptions = ["cloud", "local"]
+    private let modeOptions = ["all_except_denylist", "allowlist_only"]
+    private let bindingOptions = ["suggest", "auto_exact"]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                PageHeader(
+                    eyebrow: "本机配置",
+                    title: "设置与隐私",
+                    description: "所有配置仅保存在本机。模型 API Key 通过 Keychain 存储，不进入日志或归档。",
+                    action: AnyView(
+                        Button {
+                            Task { await saveMainSettings() }
+                        } label: {
+                            if saving {
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text("保存中…")
+                            } else {
+                                Text("保存设置")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(saving)
+                    )
+                )
+
+                if loading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载设置…").foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(40)
+                } else {
+                    // 卡片 1：附加工具模型
+                    auxiliaryModelCard
+                    // 卡片 2：主链模型
+                    mainModelCard
+                    // 卡片 3：会话黑白名单
+                    conversationPolicyCard
+                    // 卡片 4：ST 只读花名册
+                    studentTrackCard
+                    // 卡片 5：ST 花名册白名单
+                    rosterPolicyCard
+                    // 卡片 6：隐私
+                    privacyCard
+                }
+            }
+            .padding(24)
+        }
+        .task {
+            await loadSettings()
+        }
+    }
+
+    // MARK: - 卡片 1：附加工具模型
+
+    private var auxiliaryModelCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(icon: "brain", title: "附加工具模型", subtitle: "用于摘要、报告等附加工具的模型调用")
+
+                Toggle("启用云端模型", isOn: $cloudModelEnabled)
+
+                HStack(spacing: 16) {
+                    labeledField("Base URL") {
+                        TextField("https://api.example.com/v1", text: $baseUrl)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("模型") {
+                        TextField("gpt-4o-mini", text: $model)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                HStack(spacing: 16) {
+                    labeledField("推理力度") {
+                        Picker("推理力度", selection: $reasoningEffort) {
+                            ForEach(effortOptions, id: \.self) { Text($0).tag($0) }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    labeledField("API Key") {
+                        SecureField(
+                            keychainConfigured ? "已存入 Keychain（留空保留）" : "粘贴 API Key",
+                            text: $apiKey
+                        )
+                        .textFieldStyle(.roundedBorder)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Keychain").font(.caption).foregroundStyle(.secondary)
+                        Pill(
+                            text: keychainConfigured ? "已配置" : "未配置",
+                            tone: keychainConfigured ? .green : .neutral
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 卡片 2：主链模型
+
+    private var mainModelCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(icon: "link", title: "主链模型", subtitle: "用于确定性初筛与 LLM 筛选的模型配置")
+
+                // 已有 profile 列表
+                if !profiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("已有模型配置").font(.caption).foregroundStyle(.secondary)
+                        ForEach(profiles, id: \.id) { profile in
+                            Button {
+                                editingProfileId = profile.id
+                                profileName = profile.name ?? ""
+                                profileBaseUrl = profile.baseUrl ?? ""
+                                profileModel = profile.model ?? ""
+                                profileLocation = profile.location ?? "cloud"
+                                profileReasoningEffort = profile.reasoningEffort ?? "auto"
+                                profileKey = ""
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "circle.dashed")
+                                        .foregroundColor(editingProfileId == profile.id ? .accentColor : .secondary)
+                                    Text(profile.name ?? profile.id).font(.body)
+                                    if let model = profile.model {
+                                        Text(model).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    if profile.keychainConfigured == true {
+                                        Pill(text: "Keychain", tone: .green)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Divider()
+
+                // 编辑区
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("编辑模型配置").font(.caption).foregroundStyle(.secondary)
+
+                    HStack(spacing: 16) {
+                        labeledField("ID") {
+                            TextField("profile-id", text: $editingProfileId)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        labeledField("名称") {
+                            TextField("主链模型", text: $profileName)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    HStack(spacing: 16) {
+                        labeledField("Base URL") {
+                            TextField("https://api.example.com/v1", text: $profileBaseUrl)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        labeledField("模型") {
+                            TextField("gpt-4o", text: $profileModel)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    HStack(spacing: 16) {
+                        labeledField("位置") {
+                            Picker("位置", selection: $profileLocation) {
+                                ForEach(locationOptions, id: \.self) { Text($0).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        labeledField("推理力度") {
+                            Picker("推理力度", selection: $profileReasoningEffort) {
+                                ForEach(effortOptions, id: \.self) { Text($0).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        labeledField("Profile Key") {
+                            SecureField("粘贴 API Key", text: $profileKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    Button {
+                        Task { await saveProfile() }
+                    } label: {
+                        Text("保存并设为初筛模型")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(saving || editingProfileId.isEmpty)
+                }
+            }
+        }
+    }
+
+    // MARK: - 卡片 3：会话黑白名单
+
+    private var conversationPolicyCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(icon: "line.3.horizontal.decrease", title: "会话黑白名单", subtitle: "控制哪些会话进入候选消息包筛选")
+
+                Toggle("启用会话过滤", isOn: $policyEnabled)
+
+                labeledField("模式") {
+                    Picker("模式", selection: $policyMode) {
+                        ForEach(modeOptions, id: \.self) { Text($0).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                HStack(spacing: 16) {
+                    labeledField("允许会话 ID（每行一个）") {
+                        TextEditor(text: $allowIdsText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 60, maxHeight: 80)
+                            .padding(4)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    labeledField("排除会话 ID（每行一个）") {
+                        TextEditor(text: $denyIdsText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 60, maxHeight: 80)
+                            .padding(4)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+
+                HStack(spacing: 16) {
+                    labeledField("包含标题模式（每行一个）") {
+                        TextEditor(text: $includePatternsText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 60, maxHeight: 80)
+                            .padding(4)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    labeledField("排除标题模式（每行一个）") {
+                        TextEditor(text: $excludePatternsText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 60, maxHeight: 80)
+                            .padding(4)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+
+                labeledField("排除副标题模式（每行一个）") {
+                    TextEditor(text: $excludeSubtitlePatternsText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(minHeight: 60, maxHeight: 80)
+                        .padding(4)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                Button {
+                    Task { await saveConversationPolicy() }
+                } label: {
+                    Text("保存范围")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving)
+            }
+        }
+    }
+
+    // MARK: - 卡片 4：ST 只读花名册
+
+    private var studentTrackCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(icon: "person.2", title: "ST 只读花名册", subtitle: "Student Track 集成凭据，用于读取花名册与回执")
+
+                Toggle("启用 Student Track 集成", isOn: $stEnabled)
+
+                HStack(spacing: 16) {
+                    labeledField("Base URL") {
+                        TextField("https://student-track.local", text: $stBaseUrl)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("Integration Token") {
+                        SecureField(
+                            tokenConfigured ? "已配置（留空保留）" : "粘贴 Integration Token",
+                            text: $stToken
+                        )
+                        .textFieldStyle(.roundedBorder)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Token").font(.caption).foregroundStyle(.secondary)
+                        Pill(
+                            text: tokenConfigured ? "已配置" : "未配置",
+                            tone: tokenConfigured ? .green : .neutral
+                        )
+                    }
+                }
+
+                Button {
+                    Task { await saveStudentTrack() }
+                } label: {
+                    Text("保存")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving)
+            }
+        }
+    }
+
+    // MARK: - 卡片 5：ST 花名册白名单
+
+    private var rosterPolicyCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(icon: "checkmark.shield", title: "ST 花名册白名单", subtitle: "控制花名册绑定策略")
+
+                Toggle("启用花名册白名单", isOn: $rosterEnabled)
+
+                labeledField("绑定模式") {
+                    Picker("绑定模式", selection: $bindingMode) {
+                        ForEach(bindingOptions, id: \.self) { Text($0).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Button {
+                    Task { await saveRosterPolicy() }
+                } label: {
+                    Text("保存策略")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving)
+            }
+        }
+    }
+
+    // MARK: - 卡片 6：隐私
+
+    private var privacyCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(icon: "lock.shield", title: "隐私", subtitle: "数据保留与删除")
+
+                HStack(spacing: 16) {
+                    labeledField("保留天数") {
+                        TextField("90", text: $retentionDays)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Spacer()
+                }
+
+                Toggle("已阅读隐私须知", isOn: $noticeRead)
+
+                // 归档路径只读显示
+                labeledField("归档路径") {
+                    Text(data?.paths?.archiveDatabase ?? "未配置")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                Button {
+                    Task { await exportData() }
+                } label: {
+                    if exporting {
+                        ProgressView().controlSize(.small)
+                        Text("导出中…")
+                    } else {
+                        Text("导出 WCC 数据")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(exporting)
+
+                Divider()
+
+                // 删除区
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("删除附加数据").font(.body.bold())
+                    Text("输入 DELETE 确认删除本地评审数据；归档数据库与 Student Track 数据不受影响。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("DELETE", text: $deleteConfirmation)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 120)
+                        Button(role: .destructive) {
+                            Task { await deleteData() }
+                        } label: {
+                            Text("删除附加数据")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(deleteConfirmation != "DELETE")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 通用组件
+
+    /// 卡片头部：图标 + 标题 + 副标题
+    private func cardHeader(icon: String, title: String, subtitle: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundColor(.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+
+    /// 带标签的字段容器
+    private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            content()
+        }
+    }
+
+    // MARK: - 数据加载与保存
+
+    /// 加载设置并填充本地 @State
+    private func loadSettings() async {
+        await MainActor.run { loading = true }
+        do {
+            let response = try await appModel.apiClient.fetchSettings()
+            await MainActor.run {
+                data = response
+                apply(response)
+                loading = false
+            }
+        } catch {
+            await MainActor.run {
+                loading = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 把 SettingsResponse 同步到本地编辑字段
+    private func apply(_ response: SettingsResponse) {
+        // 卡片 1
+        cloudModelEnabled = response.model?.cloudModelEnabled ?? false
+        baseUrl = response.model?.baseUrl ?? ""
+        model = response.model?.model ?? ""
+        reasoningEffort = response.model?.reasoningEffort ?? "auto"
+        keychainConfigured = response.keychainConfigured ?? false
+        // 卡片 2
+        profiles = response.modelProfiles ?? []
+        if let first = profiles.first {
+            editingProfileId = first.id
+            profileName = first.name ?? ""
+            profileBaseUrl = first.baseUrl ?? ""
+            profileModel = first.model ?? ""
+            profileLocation = first.location ?? "cloud"
+            profileReasoningEffort = first.reasoningEffort ?? "auto"
+        }
+        // 卡片 3
+        policyEnabled = response.conversationPolicy?.enabled ?? false
+        policyMode = response.conversationPolicy?.mode ?? "all_except_denylist"
+        allowIdsText = lines(response.conversationPolicy?.allowConversationIds ?? [])
+        denyIdsText = lines(response.conversationPolicy?.denyConversationIds ?? [])
+        includePatternsText = lines(response.conversationPolicy?.includeTitlePatterns ?? [])
+        excludePatternsText = lines(response.conversationPolicy?.excludeTitlePatterns ?? [])
+        excludeSubtitlePatternsText = lines(response.conversationPolicy?.excludeSubtitlePatterns ?? [])
+        // 卡片 4
+        stEnabled = response.studentTrack?.enabled ?? false
+        stBaseUrl = response.studentTrack?.baseUrl ?? ""
+        tokenConfigured = response.studentTrack?.tokenConfigured ?? false
+        // 卡片 5
+        rosterEnabled = response.rosterPolicy?.enabled ?? false
+        bindingMode = response.rosterPolicy?.bindingMode ?? "suggest"
+        // 卡片 6
+        retentionDays = String(response.privacy?.retentionDays ?? 90)
+        noticeRead = response.privacy?.noticeRead ?? false
+    }
+
+    /// 保存主配置（卡片 1 + 隐私字段）
+    private func saveMainSettings() async {
+        await MainActor.run { saving = true }
+        do {
+            let request = SettingsSaveRequest(
+                cloudModelEnabled: cloudModelEnabled,
+                provider: "openai",
+                baseUrl: baseUrl,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                retentionDays: Int(retentionDays) ?? 90,
+                noticeRead: noticeRead
+            )
+            _ = try await appModel.apiClient.saveSettings(request)
+            // 若填了 apiKey，单独保存到 Keychain
+            if !apiKey.isEmpty {
+                _ = try await appModel.apiClient.saveModelKey(apiKey: apiKey)
+                await MainActor.run {
+                    keychainConfigured = true
+                    apiKey = ""
+                }
+            }
+            await MainActor.run {
+                saving = false
+                appModel.notify("设置已保存")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                saving = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 保存主链模型 profile 并设为初筛模型
+    private func saveProfile() async {
+        guard !editingProfileId.isEmpty else { return }
+        await MainActor.run { saving = true }
+        do {
+            let request = ModelProfileRequest(
+                id: editingProfileId,
+                name: profileName,
+                baseUrl: profileBaseUrl,
+                model: profileModel,
+                location: profileLocation,
+                enabled: true,
+                timeoutSeconds: 60,
+                reasoningEffort: profileReasoningEffort,
+                apiKey: profileKey
+            )
+            _ = try await appModel.apiClient.saveModelProfile(request)
+            // 设为初筛模型
+            _ = try await appModel.apiClient.saveModelAssignments(
+                ModelAssignmentsRequest(triageProfileId: editingProfileId, summaryProfileId: nil)
+            )
+            await MainActor.run {
+                saving = false
+                profileKey = ""
+                appModel.notify("主链模型已保存并设为初筛模型")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                saving = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 保存会话黑白名单
+    private func saveConversationPolicy() async {
+        await MainActor.run { saving = true }
+        do {
+            let request = ConversationPolicyRequest(
+                enabled: policyEnabled,
+                mode: policyMode,
+                allowConversationIds: parseLines(allowIdsText),
+                denyConversationIds: parseLines(denyIdsText),
+                includeTitlePatterns: parseLines(includePatternsText),
+                excludeTitlePatterns: parseLines(excludePatternsText),
+                excludeSubtitlePatterns: parseLines(excludeSubtitlePatternsText)
+            )
+            _ = try await appModel.apiClient.saveConversationPolicy(request)
+            await MainActor.run {
+                saving = false
+                appModel.notify("会话范围已保存")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                saving = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 保存 Student Track 集成
+    private func saveStudentTrack() async {
+        await MainActor.run { saving = true }
+        do {
+            let request = StudentTrackRequest(
+                enabled: stEnabled,
+                baseUrl: stBaseUrl,
+                token: stToken
+            )
+            _ = try await appModel.apiClient.saveStudentTrackIntegration(request)
+            await MainActor.run {
+                saving = false
+                if !stToken.isEmpty { tokenConfigured = true }
+                stToken = ""
+                appModel.notify("Student Track 集成已保存")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                saving = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 保存花名册白名单策略
+    private func saveRosterPolicy() async {
+        await MainActor.run { saving = true }
+        do {
+            let request = RosterPolicyRequest(
+                enabled: rosterEnabled,
+                bindingMode: bindingMode
+            )
+            _ = try await appModel.apiClient.saveRosterPolicy(request)
+            await MainActor.run {
+                saving = false
+                appModel.notify("花名册策略已保存")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                saving = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 导出 WCC 数据
+    private func exportData() async {
+        await MainActor.run { exporting = true }
+        do {
+            _ = try await appModel.apiClient.exportPrivacyData()
+            await MainActor.run {
+                exporting = false
+                appModel.notify("已导出本地评审数据")
+            }
+        } catch {
+            await MainActor.run {
+                exporting = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 删除附加数据
+    private func deleteData() async {
+        do {
+            _ = try await appModel.apiClient.deletePrivacyData(confirmation: "DELETE")
+            await MainActor.run {
+                deleteConfirmation = ""
+                appModel.notify("已删除本地附加数据")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - TextEditor 与 [String] 互转
+
+    /// [String] -> 多行文本
+    private func lines(_ items: [String]) -> String {
+        items.joined(separator: "\n")
+    }
+
+    /// 多行文本 -> [String]，去空行去首尾空格
+    private func parseLines(_ text: String) -> [String] {
+        text
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+}
