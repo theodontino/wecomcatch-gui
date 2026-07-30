@@ -142,7 +142,7 @@ struct MetricCard: View {
                 .foregroundStyle(.secondary)
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .glassBackground(cornerRadius: 12, tint: accent?.opacity(0.15))
     }
 }
 

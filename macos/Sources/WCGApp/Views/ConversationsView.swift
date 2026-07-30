@@ -52,7 +52,7 @@ struct ConversationsView: View {
                         }
                     }
                     .padding(8)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    .glassBackground(cornerRadius: 8)
                     .padding(12)
 
                     List(selection: Binding(

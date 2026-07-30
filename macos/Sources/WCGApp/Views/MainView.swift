@@ -128,7 +128,7 @@ struct CodeBlock: View {
             .font(.system(.body, design: .monospaced))
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .glassBackground(cornerRadius: 8)
     }
 }
 

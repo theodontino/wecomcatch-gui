@@ -45,20 +45,109 @@ struct PageHeader: View {
     }
 }
 
+// MARK: - Liquid Glass
+
+/// Liquid Glass 背景修饰符：macOS 26+ 用 .glassEffect，降级到 .regularMaterial + 描边 + 阴影
+struct GlassBackgroundModifier: ViewModifier {
+    var cornerRadius: CGFloat = 12
+    var tint: Color? = nil
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            if let tint {
+                content
+                    .glassEffect(in: RoundedRectangle(cornerRadius: cornerRadius))
+                    .glassEffect(.regular.tint(tint))
+            } else {
+                content
+                    .glassEffect(in: RoundedRectangle(cornerRadius: cornerRadius))
+            }
+        } else {
+            content
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .strokeBorder(.white.opacity(0.1), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+        }
+    }
+}
+
+extension View {
+    /// 应用 Liquid Glass 背景（macOS 26+ 原生，降级到 regularMaterial）
+    func glassBackground(cornerRadius: CGFloat = 12, tint: Color? = nil) -> some View {
+        modifier(GlassBackgroundModifier(cornerRadius: cornerRadius, tint: tint))
+    }
+}
+
 // MARK: - WCGCard
 
-/// 通用卡片容器：regularMaterial 背景 + 圆角，用于所有页面区块
+/// 通用卡片容器：Liquid Glass 背景，用于所有页面区块
 struct WCGCard<Content: View>: View {
+    var tint: Color? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
         content
             .padding(16)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .glassBackground(cornerRadius: 12, tint: tint)
+    }
+}
+
+/// Liquid Glass 卡片（设计规范 3.1/3.2）
+struct GlassCard<Content: View>: View {
+    var tint: Color? = nil
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        content
+            .padding(16)
+            .glassBackground(cornerRadius: 12, tint: tint)
+    }
+}
+
+// MARK: - WCGButtonStyle
+
+/// 按钮样式：primary / secondary / ghost / destructive
+struct WCGButtonStyle: ButtonStyle {
+    enum Variant {
+        case primary, secondary, ghost, destructive
+    }
+    let variant: Variant
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 14)
+            .frame(height: 32)
+            .foregroundStyle(foregroundColor)
+            .background(backgroundColor)
+            .clipShape(Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
+                Capsule()
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
             )
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+
+    private var foregroundColor: Color {
+        switch variant {
+        case .primary: .white
+        case .secondary: .primary
+        case .ghost: .secondary
+        case .destructive: .white
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch variant {
+        case .primary: .accentColor.opacity(0.7)
+        case .secondary: Color(nsColor: .controlBackgroundColor).opacity(0.5)
+        case .ghost: .clear
+        case .destructive: .red
+        }
     }
 }
 
@@ -190,11 +279,7 @@ struct ToastView: View {
             .font(.body)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-            )
+            .glassBackground(cornerRadius: 10)
             .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
     }
 }
@@ -234,7 +319,7 @@ struct GlobalActivityBar: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .glassBackground(cornerRadius: 8)
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 24)

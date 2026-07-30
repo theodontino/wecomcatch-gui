@@ -32,7 +32,7 @@ struct AboutView: View {
                     Spacer()
                 }
                 .padding(24)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .glassBackground(cornerRadius: 16)
 
                 // 两卡：使用边界 + 下游职责
                 HStack(alignment: .top, spacing: 16) {
