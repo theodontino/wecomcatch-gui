@@ -56,11 +56,10 @@ struct GlassBackgroundModifier: ViewModifier {
         if #available(macOS 26, *) {
             if let tint {
                 content
-                    .glassEffect(in: RoundedRectangle(cornerRadius: cornerRadius))
-                    .glassEffect(.regular.tint(tint))
+                    .glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: cornerRadius))
             } else {
                 content
-                    .glassEffect(in: RoundedRectangle(cornerRadius: cornerRadius))
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius))
             }
         } else {
             content
