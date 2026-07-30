@@ -9,8 +9,40 @@ struct MainView: View {
         NavigationSplitView {
             SidebarView()
                 .navigationSplitViewColumnWidth(240)
+                .listStyle(.sidebar)
         } detail: {
             DetailContainer()
+        }
+        .background(WindowAccessor { window in
+            // 让窗口透明，Liquid Glass 才能透出桌面
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = true
+            window.titlebarAppearsTransparent = true
+            window.isMovableByWindowBackground = false
+        })
+    }
+}
+
+/// 抓取 NSWindow 以修改原生属性（透明背景等）
+struct WindowAccessor: NSViewRepresentable {
+    let onChange: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            if let window = view?.window {
+                self.onChange(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                self.onChange(window)
+            }
         }
     }
 }

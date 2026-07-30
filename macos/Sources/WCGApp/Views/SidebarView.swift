@@ -31,6 +31,7 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
 
         // 底部状态指示器
         VStack(spacing: 0) {
