@@ -1,0 +1,985 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>设置与隐私 — WeComCatch</title>
+    <style id="theme-vars">
+/*
+ * Pinguo design tokens
+ * Brand: Pinguo
+ * Domain: Consumer imaging product
+ * Style: Restrained, elegant, Apple-inspired
+ * Theme mode: light-dark
+ * Source language: zh
+ * Output language: en
+ *
+ * Color architecture (two layers):
+ *   1. Primitive palette - six categories. brand / background / text / icon
+ *      are each a 10-step scale (50 lightest to 900 darkest). state-success and
+ *      state-error are functional colors anchored on Apple system colors.
+ *      Anchors follow Apple Human Interface Guidelines system colors
+ *      (System Blue #007AFF, System Green #34C759, System Red #FF3B30,
+ *      system grays / label / background colors).
+ *   2. Semantic tokens - :root (light) and .dark map roles onto primitives.
+ *      Components and UI kits must only consume the semantic tokens below.
+ */
+
+/* @group-priority: brand, background, text, icon, state-success, state-error */
+
+:root {
+  
+  /* solo-design consumption aliases: explicit prefix for fill-html-head.mjs */
+  --apple-background: var(--background, #ffffff);
+  --apple-foreground: var(--foreground, #0f172a);
+  --apple-card: var(--card, var(--background));
+  --apple-card-foreground: var(--card-foreground, var(--foreground));
+  --apple-popover: var(--popover, var(--card));
+  --apple-popover-foreground: var(--popover-foreground, var(--card-foreground, var(--foreground)));
+  --apple-primary: var(--primary, #111827);
+  --apple-primary-foreground: var(--primary-foreground, #ffffff);
+  --apple-secondary: var(--secondary, var(--muted, var(--card)));
+  --apple-secondary-foreground: var(--secondary-foreground, var(--foreground));
+  --apple-muted: var(--muted, var(--card));
+  --apple-muted-foreground: var(--muted-foreground, var(--foreground));
+  --apple-accent: var(--accent, var(--secondary, var(--muted, var(--card))));
+  --apple-accent-foreground: var(--accent-foreground, var(--foreground));
+  --apple-destructive: var(--destructive, #ef4444);
+  --apple-destructive-foreground: var(--destructive-foreground, #ffffff);
+  --apple-border: var(--border, currentColor);
+  --apple-input: var(--input, var(--border));
+  --apple-ring: var(--ring, var(--primary));
+  --apple-chart-1: var(--chart-1, var(--primary));
+  --apple-chart-2: var(--chart-2, var(--secondary, var(--primary)));
+  --apple-chart-3: var(--chart-3, var(--accent, var(--primary)));
+  --apple-chart-4: var(--chart-4, var(--muted-foreground, var(--foreground)));
+  --apple-chart-5: var(--chart-5, var(--foreground));
+  --apple-sidebar: var(--sidebar, var(--background));
+  --apple-sidebar-foreground: var(--sidebar-foreground, var(--foreground));
+  --apple-sidebar-primary: var(--sidebar-primary, var(--primary));
+  --apple-sidebar-primary-foreground: var(--sidebar-primary-foreground, var(--primary-foreground));
+  --apple-sidebar-accent: var(--sidebar-accent, var(--accent, var(--muted, var(--card))));
+  --apple-sidebar-accent-foreground: var(--sidebar-accent-foreground, var(--accent-foreground, var(--foreground)));
+
+/* ===== PRIMITIVE PALETTE ===== */
+
+  /* brand */
+  --brand-50: #e8f2ff;
+  --brand-100: #cfe5ff;
+  --brand-200: #9fcbff;
+  --brand-300: #66abff;
+  --brand-400: #2e8dff;
+  --brand-500: #007aff; /* @primary */
+  --brand-600: #0064d6;
+  --brand-700: #004fad;
+  --brand-800: #003b82;
+  --brand-900: #00275a;
+
+  /* background */
+  --background-50: #ffffff;
+  --background-100: #f7f7fa;
+  --background-200: #f2f2f7;
+  --background-300: #e5e5ea;
+  --background-400: #d1d1d6;
+  --background-500: #aeaeb2;
+  --background-600: #8e8e93;
+  --background-700: #3a3a3c;
+  --background-800: #1c1c1e;
+  --background-900: #000000;
+
+  /* text */
+  --text-50: #f5f5f7;
+  --text-100: #e3e3e8;
+  --text-200: #c7c7cc;
+  --text-300: #aeaeb2;
+  --text-400: #8e8e93;
+  --text-500: #6e6e73;
+  --text-600: #48484a;
+  --text-700: #3c3c43;
+  --text-800: #1d1d1f;
+  --text-900: #000000;
+
+  /* icon */
+  --icon-50: #f5f5f7;
+  --icon-100: #e5e5ea;
+  --icon-200: #d1d1d6;
+  --icon-300: #c7c7cc;
+  --icon-400: #aeaeb2;
+  --icon-500: #8e8e93;
+  --icon-600: #6e6e73;
+  --icon-700: #48484a;
+  --icon-800: #2c2c2e;
+  --icon-900: #1d1d1f;
+
+  /* state-success */
+  --state-success: #34c759; /* @primary */
+  --state-success-dark: #30d158;
+  --state-success-surface: #e9f9ee;
+  --state-success-foreground: #ffffff;
+
+  /* state-error */
+  --state-error: #ff3b30; /* @primary */
+  --state-error-dark: #ff453a;
+  --state-error-surface: #ffecea;
+  --state-error-foreground: #ffffff;
+
+  /* ===== SEMANTIC ROLES ===== */
+
+  /* semantic */
+  --background: var(--background-50);
+  --foreground: var(--text-800);
+  --card: var(--background-50);
+  --card-foreground: var(--text-800);
+  --popover: var(--background-50);
+  --popover-foreground: var(--text-900);
+
+  --primary: var(--brand-500);
+  --primary-foreground: var(--background-50);
+  --secondary: var(--background-200);
+  --secondary-foreground: var(--text-800);
+  --muted: var(--background-200);
+  --muted-foreground: var(--text-400);
+  --accent: var(--background-100);
+  --accent-foreground: var(--text-800);
+  --destructive: var(--state-error);
+  --destructive-foreground: var(--state-error-foreground);
+  --success: var(--state-success);
+  --success-foreground: var(--state-success-foreground);
+  --border: var(--background-300);
+  --input: var(--background-400);
+  --ring: var(--brand-500);
+
+  --icon: var(--icon-900);
+  --icon-muted: var(--icon-500);
+
+  /* chart */
+  --chart-1: var(--state-success);
+  --chart-2: var(--brand-500);
+  --chart-3: #ff9500;
+  --chart-4: #5856d6;
+  --chart-5: #af52de;
+
+  /* sidebar */
+  --sidebar: var(--background-200);
+  --sidebar-foreground: var(--text-800);
+  --sidebar-primary: var(--brand-500);
+  --sidebar-primary-foreground: var(--background-50);
+  --sidebar-accent: var(--background-300);
+  --sidebar-accent-foreground: var(--text-800);
+  --sidebar-border: var(--background-300);
+  --sidebar-ring: var(--brand-500);
+
+  /* TYPOGRAPHY */
+  --font-sans: DM Sans, ui-sans-serif, sans-serif, system-ui;
+  --font-serif: DM Sans, ui-sans-serif, sans-serif, system-ui;
+  --font-mono: JetBrains Mono, monospace;
+  --tracking-normal: 0em;
+
+  /* RADIUS */
+  --radius: 1.2rem;
+  --apple-radius-sm: 8px;
+  --apple-radius-md: 12px;
+  --apple-radius-lg: 16px;
+
+  /* SHADOWS */
+  --shadow-2xs: 0 1px 2px -1px rgba(0, 0, 0, 0.04); /* Hairline */
+  --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.04); /* Subtle */
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05), 0 1px 3px -1px rgba(0, 0, 0, 0.05); /* Card */
+  --shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.06), 0 1px 2px -1px rgba(0, 0, 0, 0.05); /* Raised */
+  --shadow-md: 0 4px 8px -2px rgba(0, 0, 0, 0.06), 0 2px 4px -2px rgba(0, 0, 0, 0.05); /* Card Hover */
+  --shadow-lg: 0 8px 24px -8px rgba(0, 0, 0, 0.08), 0 4px 8px -4px rgba(0, 0, 0, 0.05); /* Float */
+  --shadow-xl: 0 16px 40px -10px rgba(0, 0, 0, 0.10), 0 8px 16px -8px rgba(0, 0, 0, 0.06); /* Overlay */
+  --shadow-2xl: 0 24px 64px -12px rgba(0, 0, 0, 0.12); /* Modal */
+
+  /* SPACING */
+  --spacing: 0.24rem;
+}
+
+/* ===== SEMANTIC ROLES - dark (primitive palette inherited) ===== */
+.dark {
+  --background: var(--background-900);
+  --foreground: var(--text-50);
+  --card: var(--background-800);
+  --card-foreground: var(--text-50);
+  --popover: var(--background-700);
+  --popover-foreground: var(--text-50);
+
+  --primary: var(--brand-400);
+  --primary-foreground: var(--background-900);
+  --secondary: var(--background-800);
+  --secondary-foreground: var(--text-50);
+  --muted: var(--background-800);
+  --muted-foreground: var(--text-400);
+  --accent: var(--background-700);
+  --accent-foreground: var(--text-50);
+  --destructive: var(--state-error-dark);
+  --destructive-foreground: var(--state-error-foreground);
+  --success: var(--state-success-dark);
+  --success-foreground: var(--state-success-foreground);
+  --border: var(--background-700);
+  --input: var(--background-700);
+  --ring: var(--brand-400);
+
+  --icon: var(--icon-50);
+  --icon-muted: var(--icon-500);
+
+  --chart-1: var(--state-success-dark);
+  --chart-2: var(--brand-400);
+  --chart-3: #ff9f0a;
+  --chart-4: #5e5ce6;
+  --chart-5: #bf5af2;
+
+  --sidebar: var(--background-800);
+  --sidebar-foreground: var(--text-50);
+  --sidebar-primary: var(--brand-400);
+  --sidebar-primary-foreground: var(--background-900);
+  --sidebar-accent: var(--background-700);
+  --sidebar-accent-foreground: var(--text-50);
+  --sidebar-border: var(--background-700);
+  --sidebar-ring: var(--brand-400);
+
+  --shadow-2xs: 0 1px 2px -1px rgba(0, 0, 0, 0.30);
+  --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.30);
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.36), 0 1px 3px -1px rgba(0, 0, 0, 0.36);
+  --shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.40), 0 1px 2px -1px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 4px 8px -2px rgba(0, 0, 0, 0.44), 0 2px 4px -2px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 8px 24px -8px rgba(0, 0, 0, 0.50), 0 4px 8px -4px rgba(0, 0, 0, 0.40);
+  --shadow-xl: 0 16px 40px -10px rgba(0, 0, 0, 0.55), 0 8px 16px -8px rgba(0, 0, 0, 0.44);
+  --shadow-2xl: 0 24px 64px -12px rgba(0, 0, 0, 0.60);
+}
+
+    </style>
+    <style id="component-vars">
+/* ═══════════════════════════════════════════════════════════════
+   components.css — Design System Component Definitions
+   Auto-extracted from preview/component-*.html
+   DO NOT EDIT MANUALLY — regenerate via extract-components-css.mjs
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ── Button ────────────────────────────────────────────────── */
+/* @anatomy
+   <div class="row"><span class="label">Primary 56</span><button class="btn btn-primary btn-lg">Buy now</button><button class="btn btn-primary btn-lg" disabled>Buy now</button></div>
+   <hr class="divider">
+   <div class="row"><span class="label">Secondary 48</span><button class="btn btn-secondary">Shop the latest</button><button class="btn btn-secondary" disabled>Shop the latest</button></div>
+   <div class="row"><span class="label">Text 48</span><button class="btn btn-text">Learn more ›</button><button class="btn btn-text" disabled>Learn more ›</button></div>
+*/
+body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font-family:var(--font-sans);letter-spacing:var(--tracking-normal)}.row{display:flex;align-items:center;gap:calc(var(--spacing)*3);flex-wrap:wrap;margin:0 0 calc(var(--spacing)*3)}.label{min-width:72px;color:var(--muted-foreground);font:600 10px/1 var(--font-mono);letter-spacing:.12em;text-transform:uppercase}.btn{display:inline-flex;align-items:center;justify-content:center;gap:calc(var(--spacing)*1.5);height:40px;padding:0 20px;border:none;border-radius:calc(var(--radius)*2);background:transparent;color:var(--foreground);font:600 14px/1 var(--font-sans);letter-spacing:var(--tracking-normal);white-space:nowrap;box-shadow:var(--shadow-sm);cursor:pointer;transition:background-color .18s ease,color .18s ease,opacity .18s ease,filter .18s ease}.btn:focus-visible{outline:2px solid var(--ring);outline-offset:2px}.btn:disabled{opacity:.42;cursor:not-allowed}.btn-primary{background:var(--primary);color:var(--primary-foreground)}.btn-primary:hover{filter:brightness(.96)}.btn-secondary{height:48px;padding:0 24px;background:var(--secondary);color:var(--secondary-foreground)}.btn-secondary:hover{background:var(--muted)}.btn-text{height:48px;padding:0 4px;box-shadow:none}.btn-text:hover{color:var(--primary)}.btn-lg{height:56px;padding:0 28px;font-size:16px}.divider{border:0;border-top:1px solid var(--border);margin:calc(var(--spacing)*4) 0}
+
+/* ── Card ──────────────────────────────────────────────────── */
+/* @anatomy
+   <div class="row">
+   <span class="label">Info</span>
+   <article class="card">
+   <div><div class="eyebrow">Pinguo Apple</div><h1 class="title">Built for creators</h1><p class="body-copy">A calm surface for comparing cameras, storage tiers, and bundle benefits across the ecosystem.</p></div>
+   <a class="cta" href="#">Compare models</a>
+   </article>
+   <article class="card disabled" aria-disabled="true">
+   <div><div class="eyebrow">Campus Store</div><h1 class="title">Education pricing</h1><p class="body-copy">Student bundles stay visible while unavailable purchase actions remain clearly disabled.</p></div>
+   <span class="cta">Compare models</span>
+   </article>
+   </div>
+   <hr class="divider">
+   <div class="row">
+   <span class="label">Media</span>
+   <article class="card media-card">
+   <div class="media"></div>
+   <div><div class="meta">Creator bundle</div><h1 class="title">Studio kit with Lens Sync</h1><div class="price">From $799 with Education pricing</div></div>
+   </article>
+   <article class="card media-card dark">
+   <div class="media"></div>
+   <div><div class="meta">Consumer imaging ecosystem</div><h1 class="title">Built for creators</h1><div class="price">Compare models across camera, app, and cloud plans</div></div>
+   </article>
+   </div>
+*/
+body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font:500 14px/1.45 var(--font-sans);letter-spacing:var(--tracking-normal)}.row{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap}.label{width:72px;padding-top:10px;color:var(--muted-foreground);font:700 10px/1 var(--font-sans);letter-spacing:.12em;text-transform:uppercase}.divider{margin:12px 0;border:0;border-top:1px solid var(--border)}.card{width:188px;min-height:148px;padding:calc(var(--spacing)*5);display:flex;flex-direction:column;justify-content:space-between;background:var(--card);color:var(--card-foreground);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-md);transition:transform .18s ease,box-shadow .18s ease}.card:hover{transform:translateY(-2px);box-shadow:var(--shadow-lg)}.card.disabled,.card.disabled:hover{opacity:.5;transform:none;box-shadow:var(--shadow-md)}.eyebrow,.meta{color:var(--muted-foreground);font-size:11px;letter-spacing:.08em;text-transform:uppercase}.title{margin:6px 0 8px;font-size:18px;line-height:1.15}.body-copy{margin:0;color:var(--muted-foreground);font-size:13px}.cta{display:inline-flex;align-items:center;justify-content:center;width:max-content;margin-top:12px;padding:calc(var(--spacing)*2) calc(var(--spacing)*3.5);border-radius:999px;background:var(--primary);color:var(--primary-foreground);font-size:12px;font-weight:700;text-decoration:none}.media{aspect-ratio:4/3;border-radius:calc(var(--radius) - 4px);background:linear-gradient(135deg,var(--secondary),var(--accent));border:1px solid var(--border)}.media-card{min-height:212px;padding:calc(var(--spacing)*4)}.media-card .title{font-size:16px;margin:10px 0 6px}.price{font-size:12px;color:var(--muted-foreground)}.dark{background:var(--card);color:var(--card-foreground)}
+
+/* ── Comparison Table ──────────────────────────────────────── */
+/* @anatomy
+   <div class="row"><span class="label">Default</span><div class="t"><div class="c m">Compare models</div><div class="c h"><span class="k">Mini</span><span class="s">Pinguo Apple</span></div><div class="c h"><span class="k">Air</span><span class="s">Popular</span></div><div class="c h b"><span class="k">Pro</span><span class="s">Creator</span></div><div class="c m">Battery life</div><div class="c v">12h</div><div class="c v">16h</div><div class="c v">20h</div><div class="c m">Storage</div><div class="c v">256GB</div><div class="c v">512GB</div><div class="c v">1TB</div><div class="c m">Camera system</div><div class="c n">Dual</div><div class="c n">48MP</div><div class="c n">48MP+T</div></div><div class="t x" aria-disabled="true"><div class="c m">Compare models</div><div class="c h"><span class="k">Mini</span><span class="s">Pinguo Apple</span></div><div class="c h"><span class="k">Air</span><span class="s">Popular</span></div><div class="c h b"><span class="k">Pro</span><span class="s">Creator</span></div><div class="c m">Battery life</div><div class="c v">12h</div><div class="c v">16h</div><div class="c v">20h</div><div class="c m">Storage</div><div class="c v">256GB</div><div class="c v">512GB</div><div class="c v">1TB</div><div class="c m">Camera system</div><div class="c n">Dual</div><div class="c n">48MP</div><div class="c n">48MP+T</div></div></div>
+   <hr class="divider">
+   <div class="row"><span class="label">Compact</span><div class="t q dark"><div class="c m">Compare models</div><div class="c h"><span class="k">Mini</span></div><div class="c h"><span class="k">Air</span></div><div class="c h b"><span class="k">Pro</span></div><div class="c h"><span class="k">Ultra</span></div><div class="c m">Battery life</div><div class="c v">12h</div><div class="c v">16h</div><div class="c v">20h</div><div class="c v">24h</div><div class="c m">Storage</div><div class="c v">256GB</div><div class="c v">512GB</div><div class="c v">1TB</div><div class="c v">2TB</div><div class="c m">Camera system</div><div class="c n">Dual</div><div class="c n">48MP</div><div class="c n">48MP+T</div><div class="c n">Triple</div></div></div>
+*/
+body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font:500 13px/1.4 var(--font-sans);letter-spacing:var(--tracking-normal)}.row{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:8px}.label{width:72px;padding-top:10px;color:var(--muted-foreground);font:700 10px/1 var(--font-mono);letter-spacing:.12em;text-transform:uppercase}.divider{margin:12px 0;border:0;border-top:1px solid var(--border)}.t{display:grid;grid-template-columns:96px repeat(3,1fr);overflow:hidden;border:1px solid var(--border);border-radius:var(--radius);background:var(--card);color:var(--card-foreground);box-shadow:var(--shadow-sm)}.q{grid-template-columns:82px repeat(4,1fr)}.c{padding:10px;border-right:1px solid var(--border);border-bottom:1px solid var(--border)}.t>.c:nth-child(4n),.q>.c:nth-child(5n){border-right:0}.t>.c:nth-last-child(-n+4),.q>.c:nth-last-child(-n+5){border-bottom:0}.m{background:var(--background);color:var(--muted-foreground);font:700 10px/1 var(--font-mono);letter-spacing:.12em;text-transform:uppercase}.h{background:var(--background);font-weight:700}.k{display:block;font-size:14px;line-height:1.1}.s{display:block;margin-top:4px;color:var(--chart-2);font-size:11px;font-weight:700}.b .k{color:var(--chart-2)}.v{font-weight:600}.n{color:var(--muted-foreground);font-size:12px}.x{opacity:.45}
+
+/* ── Input ─────────────────────────────────────────────────── */
+/* @anatomy
+   <div class="row">
+   <span class="label">Search 44</span>
+   <div class="field">
+   <span class="icon">⌕</span>
+   <input class="control" aria-label="Search products" placeholder="Search products">
+   <button class="clear" type="button" aria-label="Clear search">×</button>
+   </div>
+   <div class="field disabled">
+   <span class="icon">⌕</span>
+   <input class="control" aria-label="Search products disabled" placeholder="Search products" disabled>
+   <button class="clear" type="button" aria-label="Clear search disabled" disabled>×</button>
+   </div>
+   </div>
+   <hr class="divider">
+   <div class="row">
+   <span class="label">Dark 40</span>
+   <div class="surface dark">
+   <div class="field small">
+   <input class="control" aria-label="Email address" placeholder="Email address">
+   </div>
+   </div>
+   <div class="surface dark">
+   <div class="field small disabled">
+   <input class="control" aria-label="Track your order disabled" placeholder="Track your order" disabled>
+   </div>
+   </div>
+   </div>
+*/
+body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font:500 13px/1.4 var(--font-sans)}.row{display:flex;align-items:center;gap:calc(var(--spacing)*3);flex-wrap:wrap;margin-bottom:8px}.label{min-width:58px;font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted-foreground)}.divider{border:0;border-top:1px solid var(--border);margin:10px 0}.surface{display:flex;gap:calc(var(--spacing)*2);padding:calc(var(--spacing)*3);border:1px solid var(--border);border-radius:var(--radius);background:var(--card);box-shadow:var(--shadow-sm)}.dark{background:var(--background);color:var(--foreground)}.field{display:flex;align-items:center;gap:calc(var(--spacing)*2);min-width:240px;height:44px;padding:0 calc(var(--spacing)*3);border:1px solid var(--input);border-radius:var(--radius);background:var(--background);color:var(--foreground);box-shadow:var(--shadow-xs)}.field.small{height:40px}.field:focus-within{border-color:var(--ring);box-shadow:0 0 0 1px var(--ring)}.field.disabled{opacity:.55}.icon,.clear{padding:0;border:0;background:transparent;color:var(--icon-muted);font:inherit}.icon{font-size:13px}.control{flex:1;border:0;outline:0;background:transparent;color:inherit;font:inherit}.control::placeholder{color:var(--muted-foreground)}
+
+/* ── Navigation ────────────────────────────────────────────── */
+/* @anatomy
+   <div class="row"><span class="label">Global 44</span><nav class="webbar dark" aria-label="Pinguo Apple global navigation"><span class="brand">Pinguo Apple</span><div class="rail"><a class="link" href="#">Store</a><a class="link" href="#">Explore</a><a class="link" href="#">Community</a><a class="link" href="#">Support</a></div></nav><nav class="webbar dark disabled" aria-label="Pinguo Apple global navigation disabled"><span class="brand">Pinguo Apple</span><div class="rail"><span class="link">Store</span><span class="link">Explore</span><span class="link">Community</span><span class="link">Support</span></div></nav></div>
+   <hr class="divider">
+   <div class="row"><span class="label">Tab Bar</span><div class="mobile"><div class="screen"><nav class="tabbar" aria-label="Pinguo Apple tab bar"><a class="tab" href="#"><span class="dot"></span><span>Store</span></a><a class="tab" href="#"><span class="dot"></span><span>Explore</span></a><a class="tab" href="#"><span class="dot"></span><span>Community</span></a><a class="tab" href="#"><span class="dot"></span><span>Support</span></a></nav></div></div><div class="mobile disabled"><div class="screen"><nav class="tabbar" aria-label="Pinguo Apple tab bar disabled"><span class="tab"><span class="dot"></span><span>Store</span></span><span class="tab"><span class="dot"></span><span>Explore</span></span><span class="tab"><span class="dot"></span><span>Community</span></span><span class="tab"><span class="dot"></span><span>Support</span></span></nav></div></div></div>
+*/
+body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font:500 13px/1.4 var(--font-sans);letter-spacing:var(--tracking-normal)}.row{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:8px}.label{width:72px;padding-top:10px;color:var(--muted-foreground);font:700 10px/1 var(--font-mono);letter-spacing:.12em;text-transform:uppercase}.divider{margin:12px 0;border:0;border-top:1px solid var(--border)}.webbar,.mobile{border:1px solid var(--border);box-shadow:var(--shadow-sm)}.webbar{display:flex;align-items:center;gap:calc(var(--spacing)*2);min-width:320px;height:44px;padding:0 calc(var(--spacing)*3);border-radius:var(--radius);background:var(--sidebar)}.brand{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}.rail{display:flex;gap:calc(var(--spacing)*1.5);margin-left:auto}.link,.tab{display:inline-flex;align-items:center;justify-content:center;border-radius:999px;color:inherit;text-decoration:none;white-space:nowrap;transition:background-color .18s ease,color .18s ease,opacity .18s ease}.link{height:32px;padding:0 calc(var(--spacing)*2.5)}.link:hover,.tab:hover{background:var(--secondary)}.link:focus-visible,.tab:focus-visible{outline:2px solid var(--ring);outline-offset:2px}.dark{background:var(--sidebar);color:var(--foreground)}.disabled{opacity:.48}.disabled .link,.disabled .tab{pointer-events:none}.mobile{padding:calc(var(--spacing)*2);border-radius:calc(var(--radius)*1.1);background:var(--card)}.screen{display:flex;align-items:flex-end;justify-content:center;width:188px;height:164px;padding:calc(var(--spacing)*3);border-radius:calc(var(--radius)*.9);background:linear-gradient(180deg,var(--background),var(--secondary))}.tabbar{display:flex;gap:calc(var(--spacing)*1.5);padding:calc(var(--spacing)*1.5);border:1px solid var(--border);border-radius:999px;background:var(--card);box-shadow:var(--shadow-md)}.tab{flex-direction:column;gap:2px;min-width:56px;height:56px;padding:0 calc(var(--spacing)*1.5);font-size:11px;text-align:center}.dot{width:18px;height:18px;border-radius:999px;background:var(--secondary);box-shadow:inset 0 0 0 1px var(--border)}.tab:hover .dot{background:var(--primary)}
+
+/* ── Product Grid ──────────────────────────────────────────── */
+/* @anatomy
+   <div class="row">
+   <span class="label">4-up</span>
+   <div class="grid grid-4">
+   <article class="card"><div class="media"></div><span class="eyebrow">New this season</span><strong class="title">Pinguo Lens Pro</strong><span class="price">From $999</span><a class="cta" href="/">Compare all models</a></article>
+   <article class="card"><div class="media"></div><span class="eyebrow">Creator kit</span><strong class="title">Pinguo Air Cam</strong><span class="price">From $749</span><a class="cta" href="/">Build your setup</a></article>
+   <article class="card"><div class="media"></div><span class="eyebrow">Studio ready</span><strong class="title">Pinguo Dock One</strong><span class="price">From $299</span><a class="cta" href="/">See accessories</a></article>
+   <article class="card is-disabled"><div class="media"></div><span class="eyebrow">Coming soon</span><strong class="title">Pinguo Vision Mini</strong><span class="price muted">Notify me</span><span class="cta">Unavailable</span></article>
+   </div>
+   </div>
+   <hr class="divider">
+   <div class="row">
+   <span class="label">Story</span>
+   <div class="grid grid-2">
+   <article class="card story"><div class="media"></div><span class="eyebrow">Consumer imaging product ecosystem</span><strong class="title">Travel light with one camera, one dock, and one cloud-ready edit flow.</strong><span class="price muted">Pinguo Apple picks for weekend shoots</span><a class="cta" href="/">Shop the story</a></article>
+   <article class="card story"><div class="media"></div><span class="eyebrow">Compare lineup</span><strong class="title">Choose between compact capture, pro optics, and desktop-grade finishing tools.</strong><span class="price muted">Made for photo-first households</span><a class="cta" href="/">Compare all models</a></article>
+   </div>
+   </div>
+*/
+body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font:500 14px/1.4 var(--font-sans)}.row{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px}.label{width:72px;padding-top:6px;color:var(--muted-foreground);font-size:10px;letter-spacing:.12em;text-transform:uppercase;flex:0 0 auto}.grid{display:grid;gap:8px;flex:1}.grid-4{grid-template-columns:repeat(4,minmax(0,1fr))}.grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}.card{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card);color:var(--card-foreground);box-shadow:var(--shadow-xs);transition:border-color .2s ease,transform .2s ease}.card:hover{border-color:var(--primary);transform:translateY(-1px)}.media{aspect-ratio:1;border-radius:calc(var(--radius) - 4px);background:linear-gradient(135deg,var(--secondary),var(--background));border:1px solid var(--border)}.story .media{aspect-ratio:1.25;background:linear-gradient(135deg,var(--foreground),var(--secondary))}.eyebrow{color:var(--muted-foreground);font-size:10px;letter-spacing:.08em;text-transform:uppercase}.title{font-size:15px;line-height:1.25}.price{font-variant-numeric:tabular-nums}.cta{display:inline-flex;align-self:flex-start;padding:7px 10px;border-radius:999px;background:var(--primary);color:var(--primary-foreground);font-size:12px;text-decoration:none}.muted{color:var(--muted-foreground)}.is-disabled{opacity:.55}.divider{margin:10px 0;border:0;border-top:1px solid var(--border)}
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.1/dist/index.global.js"></script>
+    <script src="https://unpkg.com/lucide@1.8.0/dist/umd/lucide.min.js"></script>
+    <style type="text/tailwindcss">
+  @theme inline {
+    --color-background: var(--apple-background);
+    --color-foreground: var(--apple-foreground);
+    --color-card: var(--apple-card);
+    --color-card-foreground: var(--apple-card-foreground);
+    --color-popover: var(--apple-popover);
+    --color-popover-foreground: var(--apple-popover-foreground);
+    --color-primary: var(--apple-primary);
+    --color-primary-foreground: var(--apple-primary-foreground);
+    --color-secondary: var(--apple-secondary);
+    --color-secondary-foreground: var(--apple-secondary-foreground);
+    --color-muted: var(--apple-muted);
+    --color-muted-foreground: var(--apple-muted-foreground);
+    --color-accent: var(--apple-accent);
+    --color-accent-foreground: var(--apple-accent-foreground);
+    --color-destructive: var(--apple-destructive);
+    --color-destructive-foreground: var(--apple-destructive-foreground);
+    --color-border: var(--apple-border);
+    --color-input: var(--apple-input);
+    --color-ring: var(--apple-ring);
+    --color-chart-1: var(--apple-chart-1);
+    --color-chart-2: var(--apple-chart-2);
+    --color-chart-3: var(--apple-chart-3);
+    --color-chart-4: var(--apple-chart-4);
+    --color-chart-5: var(--apple-chart-5);
+    --color-sidebar: var(--apple-sidebar);
+    --color-sidebar-foreground: var(--apple-sidebar-foreground);
+    --color-sidebar-primary: var(--apple-sidebar-primary);
+    --color-sidebar-primary-foreground: var(--apple-sidebar-primary-foreground);
+    --color-sidebar-accent: var(--apple-sidebar-accent);
+    --color-sidebar-accent-foreground: var(--apple-sidebar-accent-foreground);
+    --radius-sm: var(--apple-radius-sm);
+    --radius-md: var(--apple-radius-md);
+    --radius-lg: var(--apple-radius-lg);
+  }
+  @layer base {
+    body { background: var(--apple-background); color: var(--apple-foreground); }
+    td, th { @apply break-words; word-break: break-all; word-break: auto-phrase; }
+    th { @apply whitespace-nowrap; }
+  }
+    </style>
+    <style id="semantic-token-fallback">
+      .bg-background { background-color: var(--apple-background); }
+      .text-background { color: var(--apple-background); }
+      .border-background { border-color: var(--apple-background); }
+      .ring-background { --tw-ring-color: var(--apple-background); }
+      .bg-foreground { background-color: var(--apple-foreground); }
+      .text-foreground { color: var(--apple-foreground); }
+      .border-foreground { border-color: var(--apple-foreground); }
+      .ring-foreground { --tw-ring-color: var(--apple-foreground); }
+      .bg-card { background-color: var(--apple-card); }
+      .text-card { color: var(--apple-card); }
+      .border-card { border-color: var(--apple-card); }
+      .ring-card { --tw-ring-color: var(--apple-card); }
+      .bg-card-foreground { background-color: var(--apple-card-foreground); }
+      .text-card-foreground { color: var(--apple-card-foreground); }
+      .border-card-foreground { border-color: var(--apple-card-foreground); }
+      .ring-card-foreground { --tw-ring-color: var(--apple-card-foreground); }
+      .bg-popover { background-color: var(--apple-popover); }
+      .text-popover { color: var(--apple-popover); }
+      .border-popover { border-color: var(--apple-popover); }
+      .ring-popover { --tw-ring-color: var(--apple-popover); }
+      .bg-popover-foreground { background-color: var(--apple-popover-foreground); }
+      .text-popover-foreground { color: var(--apple-popover-foreground); }
+      .border-popover-foreground { border-color: var(--apple-popover-foreground); }
+      .ring-popover-foreground { --tw-ring-color: var(--apple-popover-foreground); }
+      .bg-primary { background-color: var(--apple-primary); }
+      .text-primary { color: var(--apple-primary); }
+      .border-primary { border-color: var(--apple-primary); }
+      .ring-primary { --tw-ring-color: var(--apple-primary); }
+      .bg-primary-foreground { background-color: var(--apple-primary-foreground); }
+      .text-primary-foreground { color: var(--apple-primary-foreground); }
+      .border-primary-foreground { border-color: var(--apple-primary-foreground); }
+      .ring-primary-foreground { --tw-ring-color: var(--apple-primary-foreground); }
+      .bg-secondary { background-color: var(--apple-secondary); }
+      .text-secondary { color: var(--apple-secondary); }
+      .border-secondary { border-color: var(--apple-secondary); }
+      .ring-secondary { --tw-ring-color: var(--apple-secondary); }
+      .bg-secondary-foreground { background-color: var(--apple-secondary-foreground); }
+      .text-secondary-foreground { color: var(--apple-secondary-foreground); }
+      .border-secondary-foreground { border-color: var(--apple-secondary-foreground); }
+      .ring-secondary-foreground { --tw-ring-color: var(--apple-secondary-foreground); }
+      .bg-muted { background-color: var(--apple-muted); }
+      .text-muted { color: var(--apple-muted); }
+      .border-muted { border-color: var(--apple-muted); }
+      .ring-muted { --tw-ring-color: var(--apple-muted); }
+      .bg-muted-foreground { background-color: var(--apple-muted-foreground); }
+      .text-muted-foreground { color: var(--apple-muted-foreground); }
+      .border-muted-foreground { border-color: var(--apple-muted-foreground); }
+      .ring-muted-foreground { --tw-ring-color: var(--apple-muted-foreground); }
+      .bg-accent { background-color: var(--apple-accent); }
+      .text-accent { color: var(--apple-accent); }
+      .border-accent { border-color: var(--apple-accent); }
+      .ring-accent { --tw-ring-color: var(--apple-accent); }
+      .bg-accent-foreground { background-color: var(--apple-accent-foreground); }
+      .text-accent-foreground { color: var(--apple-accent-foreground); }
+      .border-accent-foreground { border-color: var(--apple-accent-foreground); }
+      .ring-accent-foreground { --tw-ring-color: var(--apple-accent-foreground); }
+      .bg-destructive { background-color: var(--apple-destructive); }
+      .text-destructive { color: var(--apple-destructive); }
+      .border-destructive { border-color: var(--apple-destructive); }
+      .ring-destructive { --tw-ring-color: var(--apple-destructive); }
+      .bg-destructive-foreground { background-color: var(--apple-destructive-foreground); }
+      .text-destructive-foreground { color: var(--apple-destructive-foreground); }
+      .border-destructive-foreground { border-color: var(--apple-destructive-foreground); }
+      .ring-destructive-foreground { --tw-ring-color: var(--apple-destructive-foreground); }
+      .bg-border { background-color: var(--apple-border); }
+      .text-border { color: var(--apple-border); }
+      .border-border { border-color: var(--apple-border); }
+      .ring-border { --tw-ring-color: var(--apple-border); }
+      .bg-input { background-color: var(--apple-input); }
+      .text-input { color: var(--apple-input); }
+      .border-input { border-color: var(--apple-input); }
+      .ring-input { --tw-ring-color: var(--apple-input); }
+      .bg-ring { background-color: var(--apple-ring); }
+      .text-ring { color: var(--apple-ring); }
+      .border-ring { border-color: var(--apple-ring); }
+      .ring-ring { --tw-ring-color: var(--apple-ring); }
+      .bg-chart-1 { background-color: var(--apple-chart-1); }
+      .text-chart-1 { color: var(--apple-chart-1); }
+      .border-chart-1 { border-color: var(--apple-chart-1); }
+      .ring-chart-1 { --tw-ring-color: var(--apple-chart-1); }
+      .bg-chart-2 { background-color: var(--apple-chart-2); }
+      .text-chart-2 { color: var(--apple-chart-2); }
+      .border-chart-2 { border-color: var(--apple-chart-2); }
+      .ring-chart-2 { --tw-ring-color: var(--apple-chart-2); }
+      .bg-chart-3 { background-color: var(--apple-chart-3); }
+      .text-chart-3 { color: var(--apple-chart-3); }
+      .border-chart-3 { border-color: var(--apple-chart-3); }
+      .ring-chart-3 { --tw-ring-color: var(--apple-chart-3); }
+      .bg-chart-4 { background-color: var(--apple-chart-4); }
+      .text-chart-4 { color: var(--apple-chart-4); }
+      .border-chart-4 { border-color: var(--apple-chart-4); }
+      .ring-chart-4 { --tw-ring-color: var(--apple-chart-4); }
+      .bg-chart-5 { background-color: var(--apple-chart-5); }
+      .text-chart-5 { color: var(--apple-chart-5); }
+      .border-chart-5 { border-color: var(--apple-chart-5); }
+      .ring-chart-5 { --tw-ring-color: var(--apple-chart-5); }
+      .bg-sidebar { background-color: var(--apple-sidebar); }
+      .text-sidebar { color: var(--apple-sidebar); }
+      .border-sidebar { border-color: var(--apple-sidebar); }
+      .ring-sidebar { --tw-ring-color: var(--apple-sidebar); }
+      .bg-sidebar-foreground { background-color: var(--apple-sidebar-foreground); }
+      .text-sidebar-foreground { color: var(--apple-sidebar-foreground); }
+      .border-sidebar-foreground { border-color: var(--apple-sidebar-foreground); }
+      .ring-sidebar-foreground { --tw-ring-color: var(--apple-sidebar-foreground); }
+      .bg-sidebar-primary { background-color: var(--apple-sidebar-primary); }
+      .text-sidebar-primary { color: var(--apple-sidebar-primary); }
+      .border-sidebar-primary { border-color: var(--apple-sidebar-primary); }
+      .ring-sidebar-primary { --tw-ring-color: var(--apple-sidebar-primary); }
+      .bg-sidebar-primary-foreground { background-color: var(--apple-sidebar-primary-foreground); }
+      .text-sidebar-primary-foreground { color: var(--apple-sidebar-primary-foreground); }
+      .border-sidebar-primary-foreground { border-color: var(--apple-sidebar-primary-foreground); }
+      .ring-sidebar-primary-foreground { --tw-ring-color: var(--apple-sidebar-primary-foreground); }
+      .bg-sidebar-accent { background-color: var(--apple-sidebar-accent); }
+      .text-sidebar-accent { color: var(--apple-sidebar-accent); }
+      .border-sidebar-accent { border-color: var(--apple-sidebar-accent); }
+      .ring-sidebar-accent { --tw-ring-color: var(--apple-sidebar-accent); }
+      .bg-sidebar-accent-foreground { background-color: var(--apple-sidebar-accent-foreground); }
+      .text-sidebar-accent-foreground { color: var(--apple-sidebar-accent-foreground); }
+      .border-sidebar-accent-foreground { border-color: var(--apple-sidebar-accent-foreground); }
+      .ring-sidebar-accent-foreground { --tw-ring-color: var(--apple-sidebar-accent-foreground); }
+    </style>
+    <style>
+      .no-scrollbar::-webkit-scrollbar { display: none; }
+      .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+      [data-icon] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        -webkit-mask-size: contain;
+        mask-size: contain;
+        -webkit-mask-repeat: no-repeat;
+        mask-repeat: no-repeat;
+        -webkit-mask-position: center;
+        mask-position: center;
+        background-color: currentColor;
+      }
+    </style>
+</head>
+<body class="font-sans antialiased">
+    <style>
+      /* macOS Shell CSS */
+      body{margin:0;padding:0;background:var(--apple-background);color:var(--apple-foreground);font-family:var(--font-sans);letter-spacing:var(--tracking-normal);overflow:hidden}
+      .mac-desktop-bg{position:fixed;inset:0;z-index:-1;background:
+        radial-gradient(ellipse 80% 60% at 20% 30%, #6366f1 0%, transparent 50%),
+        radial-gradient(ellipse 70% 50% at 80% 20%, #ec4899 0%, transparent 45%),
+        radial-gradient(ellipse 60% 70% at 70% 80%, #f59e0b 0%, transparent 50%),
+        radial-gradient(ellipse 50% 60% at 30% 70%, #06b6d4 0%, transparent 45%),
+        linear-gradient(135deg, #1e1b4b 0%, #831843 40%, #7c2d12 70%, #0c4a6e 100%)}
+      .mac-window{display:flex;height:100vh;overflow:hidden;position:relative}
+      .mac-sidebar{width:240px;flex-shrink:0;display:flex;flex-direction:column;background:color-mix(in srgb,var(--apple-sidebar) 55%,transparent);backdrop-filter:blur(30px) saturate(200%) brightness(1.08);-webkit-backdrop-filter:blur(30px) saturate(200%) brightness(1.08);border-right:1px solid rgba(255,255,255,0.12);box-shadow:inset 1px 0 0 rgba(255,255,255,0.15),inset -1px 0 0 rgba(255,255,255,0.05);position:relative}
+      .mac-sidebar::before{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(255,255,255,0.06) 0%,transparent 30%,transparent 70%,rgba(255,255,255,0.03) 100%);pointer-events:none;border-radius:inherit}
+      .mac-traffic{display:flex;align-items:center;gap:8px;padding:0 16px;height:52px;flex-shrink:0}
+      .mac-traffic span{width:12px;height:12px;border-radius:50%;display:block;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.08)}
+      .mac-nav{flex:1;overflow-y:auto;padding:0 12px 8px}
+      .mac-nav::-webkit-scrollbar{display:none}
+      .mac-nav{-ms-overflow-style:none;scrollbar-width:none}
+      .nav-link{display:flex;align-items:center;gap:10px;padding:6px 12px;border-radius:8px;font-size:13px;font-weight:500;color:var(--apple-muted-foreground);text-decoration:none;transition:background-color .15s ease,color .15s ease;cursor:pointer;margin-bottom:1px}
+      .nav-link:hover{background:color-mix(in srgb,var(--apple-secondary) 50%,transparent);backdrop-filter:blur(10px);color:var(--apple-foreground)}
+      .nav-link.active{background:color-mix(in srgb,var(--apple-primary) 25%,transparent);backdrop-filter:blur(10px) saturate(180%);color:var(--apple-foreground);box-shadow:inset 0 1px 0 rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.08)}
+      .nav-group-label{padding:14px 12px 6px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--apple-muted-foreground)}
+      .mac-status{flex-shrink:0;padding:10px 16px;border-top:1px solid var(--apple-border);display:flex;align-items:center;gap:8px}
+      .mac-status-dot{width:8px;height:8px;border-radius:50%;background:var(--apple-chart-1);box-shadow:0 0 6px var(--apple-chart-1)}
+      .mac-main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0}
+      .mac-toolbar{height:52px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 24px;background:color-mix(in srgb,var(--apple-card) 50%,transparent);backdrop-filter:blur(30px) saturate(200%) brightness(1.08);-webkit-backdrop-filter:blur(30px) saturate(200%) brightness(1.08);border-bottom:1px solid rgba(255,255,255,0.1);box-shadow:inset 0 1px 0 rgba(255,255,255,0.12);position:relative}
+      .mac-toolbar-title{font-size:15px;font-weight:600;letter-spacing:-.01em;color:var(--apple-foreground)}
+      .mac-content{flex:1;overflow-y:auto;padding:24px 28px;max-width:720px}
+      .mac-card{background:color-mix(in srgb,var(--apple-card) 60%,transparent);backdrop-filter:blur(20px) saturate(180%) brightness(1.05);-webkit-backdrop-filter:blur(20px) saturate(180%) brightness(1.05);border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:16px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.1),var(--shadow-sm);transition:transform .18s ease,box-shadow .18s ease;margin-bottom:16px;position:relative}
+      .mac-card:hover{transform:translateY(-2px);box-shadow:inset 0 1px 0 rgba(255,255,255,0.15),var(--shadow-md)}
+      .section-title{font-size:13px;font-weight:600;letter-spacing:.02em;color:var(--apple-foreground);margin-bottom:12px}
+      .mac-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 14px;border:1px solid rgba(255,255,255,0.12);border-radius:999px;background:color-mix(in srgb,var(--apple-primary) 70%,transparent);backdrop-filter:blur(10px) saturate(180%);-webkit-backdrop-filter:blur(10px) saturate(180%);color:var(--apple-primary-foreground);font-size:12px;font-weight:600;cursor:pointer;transition:all .15s ease;font-family:var(--font-sans);box-shadow:inset 0 1px 0 rgba(255,255,255,0.2),0 1px 2px rgba(0,0,0,0.08)}
+      .mac-btn:hover{filter:brightness(.95)}
+      .mac-btn-secondary{background:var(--apple-secondary);color:var(--apple-secondary-foreground)}
+      .mac-btn-ghost{background:transparent;color:var(--apple-muted-foreground);box-shadow:none}
+      .mac-btn-ghost:hover{background:var(--apple-secondary);color:var(--apple-foreground);filter:none}
+      .mac-btn-destructive{background:var(--apple-destructive);color:var(--apple-destructive-foreground)}
+      .mac-icon-btn{width:32px;height:32px;border-radius:8px;border:none;background:transparent;color:var(--apple-muted-foreground);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+      .mac-icon-btn:hover{background:var(--apple-secondary);color:var(--apple-foreground)}
+      .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}
+      .badge-success{background:color-mix(in srgb,var(--apple-chart-1) 15%,transparent);color:var(--apple-chart-1)}
+      .badge-warning{background:color-mix(in srgb,var(--apple-chart-3) 15%,transparent);color:var(--apple-chart-3)}
+      .badge-error{background:color-mix(in srgb,var(--apple-destructive) 15%,transparent);color:var(--apple-destructive)}
+      .badge-neutral{background:var(--apple-secondary);color:var(--apple-muted-foreground)}
+      /* Settings form styles */
+      .setting-row{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--apple-border)}
+      .setting-row:last-child{border-bottom:none}
+      .setting-label{font-size:13px;font-weight:500;color:var(--apple-foreground)}
+      .setting-desc{font-size:11px;color:var(--apple-muted-foreground);margin-top:2px}
+      .setting-control{flex-shrink:0;margin-left:16px}
+      /* Toggle switch */
+      .toggle{position:relative;width:36px;height:22px;border-radius:999px;background:var(--apple-secondary);border:1px solid var(--apple-border);cursor:pointer;transition:background-color .2s ease}
+      .toggle.on{background:var(--apple-chart-1);border-color:var(--apple-chart-1)}
+      .toggle::after{content:'';position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .2s ease}
+      .toggle.on::after{transform:translateX(14px)}
+      .toggle.disabled{opacity:.5;cursor:not-allowed}
+      /* Segmented control */
+      .segmented{display:inline-flex;background:var(--apple-secondary);border-radius:8px;padding:2px;gap:2px}
+      .segmented button{border:none;background:transparent;padding:4px 12px;border-radius:6px;font-size:12px;font-weight:500;color:var(--apple-muted-foreground);cursor:pointer;transition:background-color .15s ease,color .15s ease;font-family:var(--font-sans)}
+      .segmented button.active{background:var(--apple-card);color:var(--apple-foreground);box-shadow:var(--shadow-xs)}
+      /* Input field */
+      .mac-input{height:32px;padding:0 10px;border:1px solid var(--apple-input);border-radius:8px;background:var(--apple-background);color:var(--apple-foreground);font-size:13px;font-family:var(--font-mono);min-width:240px;outline:none;transition:border-color .15s ease,box-shadow .15s ease}
+      .mac-input:focus{border-color:var(--apple-ring);box-shadow:0 0 0 2px color-mix(in srgb,var(--apple-ring) 20%,transparent)}
+      .mac-input::placeholder{color:var(--apple-muted-foreground)}
+      .mac-input.readonly{background:var(--apple-secondary);color:var(--apple-muted-foreground)}
+      /* Stepper */
+      .stepper{display:inline-flex;align-items:center;gap:8px}
+      .stepper button{width:24px;height:24px;border-radius:6px;border:1px solid var(--apple-border);background:var(--apple-card);color:var(--apple-muted-foreground);cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:14px}
+      .stepper button:hover{background:var(--apple-secondary)}
+      .stepper span{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;min-width:32px;text-align:center}
+      /* Textarea */
+      .mac-textarea{min-height:60px;padding:8px 10px;border:1px solid var(--apple-input);border-radius:8px;background:var(--apple-background);color:var(--apple-foreground);font-size:13px;font-family:var(--font-mono);outline:none;transition:border-color .15s ease,box-shadow .15s ease;width:100%}
+      .mac-textarea:focus{border-color:var(--apple-ring);box-shadow:0 0 0 2px color-mix(in srgb,var(--apple-ring) 20%,transparent)}
+      /* Input with button */
+      .input-with-btn{display:flex;align-items:center;gap:4px}
+      /* Section header */
+      .section-header{display:flex;align-items:center;gap:8px;margin-bottom:4px}
+    </style>
+    <div class="mac-desktop-bg"></div>
+    <div class="mac-window" data-viewport-mode="app-shell">
+      <aside class="mac-sidebar">
+        <div class="mac-traffic">
+          <span style="background:#FF5F57"></span>
+          <span style="background:#FEBC2E"></span>
+          <span style="background:#28C840"></span>
+        </div>
+        <nav class="mac-nav">
+          <a href="#" data-dom-id="nav-overview" class="nav-link">
+            <i data-lucide="house" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>概览</span>
+          </a>
+          <div class="nav-group-label">工作流</div>
+          <a href="#" data-dom-id="nav-sync" class="nav-link">
+            <i data-lucide="arrow-down" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>同步与日志</span>
+          </a>
+          <a href="#" data-dom-id="nav-pipeline" class="nav-link">
+            <i data-lucide="funnel" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>处理流水线</span>
+          </a>
+          <a href="#" data-dom-id="nav-exceptions" class="nav-link">
+            <i data-lucide="triangle-alert" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>异常中心</span>
+          </a>
+          <a href="#" data-dom-id="nav-handoff" class="nav-link">
+            <i data-lucide="send-horizontal" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>中转仓库</span>
+          </a>
+          <div class="nav-group-label">附加工具</div>
+          <a href="#" data-dom-id="nav-summaries" class="nav-link">
+            <i data-lucide="pen-line" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>批量增量摘要</span>
+          </a>
+          <a href="#" data-dom-id="nav-reports" class="nav-link">
+            <i data-lucide="file" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>日报与周报</span>
+          </a>
+          <div class="nav-group-label">系统</div>
+          <a href="#" data-dom-id="nav-settings" class="nav-link active">
+            <i data-lucide="grip" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>设置与隐私</span>
+          </a>
+          <a href="#" data-dom-id="nav-about" class="nav-link">
+            <i data-lucide="circle-question-mark" style="width:15px;height:15px;flex-shrink:0"></i>
+            <span>关于</span>
+          </a>
+        </nav>
+        <div class="mac-status">
+          <span class="mac-status-dot"></span>
+          <span style="font-size:11px;font-weight:500;color:var(--apple-muted-foreground)">Python 后端运行中</span>
+          <span style="margin-left:auto;font-size:10px;font-family:var(--font-mono);color:var(--apple-muted-foreground)">:3210</span>
+        </div>
+      </aside>
+      <div class="mac-main">
+        <header class="mac-toolbar">
+          <h1 class="mac-toolbar-title">设置与隐私</h1>
+          <div style="display:flex;align-items:center;gap:8px">
+            <button class="mac-icon-btn" onclick="document.documentElement.classList.toggle('dark')" title="切换深色模式">
+              <i data-lucide="chevrons-up-down" style="width:16px;height:16px"></i>
+            </button>
+          </div>
+        </header>
+        <main class="mac-content overflow-y-auto" data-scroll-region="primary">
+          <!-- 1. 通用 -->
+          <div class="mac-card">
+            <div class="section-header">
+              <i data-lucide="house" style="width:15px;height:15px;color:var(--apple-muted-foreground)"></i>
+              <h2 class="section-title" style="margin-bottom:0">通用</h2>
+            </div>
+            <div style="margin-top:8px">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">主题模式</div>
+                </div>
+                <div class="setting-control">
+                  <div class="segmented">
+                    <button class="active">跟随系统</button>
+                    <button>浅色</button>
+                    <button>深色</button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">自动同步</div>
+                  <div class="setting-desc">每 5 分钟自动扫描归档</div>
+                </div>
+                <div class="setting-control">
+                  <div class="toggle on" onclick="this.classList.toggle('on')"></div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">同步间隔</div>
+                </div>
+                <div class="setting-control">
+                  <div class="stepper">
+                    <button>−</button>
+                    <span>5</span>
+                    <button>+</button>
+                    <span style="font-size:11px;color:var(--apple-muted-foreground);min-width:auto">分钟</span>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">开机自启动</div>
+                  <div class="setting-desc">登录 macOS 时自动启动 WCG</div>
+                </div>
+                <div class="setting-control">
+                  <div class="toggle" onclick="this.classList.toggle('on')"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. 过滤规则 -->
+          <div class="mac-card">
+            <div class="section-header">
+              <i data-lucide="funnel" style="width:15px;height:15px;color:var(--apple-muted-foreground)"></i>
+              <h2 class="section-title" style="margin-bottom:0">过滤规则</h2>
+            </div>
+            <div style="margin-top:8px">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">水位线</div>
+                  <div class="setting-desc">仅扫描此时间之后的消息</div>
+                </div>
+                <div class="setting-control">
+                  <input class="mac-input" type="text" value="2026-07-28 09:00" readonly>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">花名册路径</div>
+                </div>
+                <div class="setting-control">
+                  <div class="input-with-btn">
+                    <input class="mac-input" type="text" value="~/Library/Application Support/WCG/roster.json">
+                    <button class="mac-icon-btn" title="打开">
+                      <i data-lucide="folder-open" style="width:16px;height:16px"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">会话映射</div>
+                </div>
+                <div class="setting-control">
+                  <div class="input-with-btn">
+                    <input class="mac-input" type="text" value="~/Library/Application Support/WCG/conv_map.json">
+                    <button class="mac-icon-btn" title="打开">
+                      <i data-lucide="folder-open" style="width:16px;height:16px"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row" style="align-items:flex-start">
+                <div style="flex:1">
+                  <div class="setting-label" style="margin-bottom:6px">关键词过滤</div>
+                  <div class="mac-textarea" contenteditable="true">课后反馈, 课程咨询, 作业提交, 请假</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 模型配置 -->
+          <div class="mac-card">
+            <div class="section-header">
+              <i data-lucide="circle-play" style="width:15px;height:15px;color:var(--apple-muted-foreground)"></i>
+              <h2 class="section-title" style="margin-bottom:0">模型配置</h2>
+            </div>
+            <div style="margin-top:8px">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">API 端点</div>
+                </div>
+                <div class="setting-control">
+                  <input class="mac-input" type="text" value="127.0.0.1:1234/v1">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">模型名称</div>
+                </div>
+                <div class="setting-control">
+                  <input class="mac-input" type="text" value="Qwen3.6-35B">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">推理强度</div>
+                  <div class="setting-desc">低强度优先节省 Token</div>
+                </div>
+                <div class="setting-control">
+                  <div class="segmented">
+                    <button class="active">low</button>
+                    <button>medium</button>
+                    <button>high</button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">超时时间</div>
+                </div>
+                <div class="setting-control">
+                  <div class="stepper">
+                    <button>−</button>
+                    <span>30</span>
+                    <button>+</button>
+                    <span style="font-size:11px;color:var(--apple-muted-foreground);min-width:auto">秒</span>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">连接状态</div>
+                </div>
+                <div class="setting-control" style="display:flex;align-items:center;gap:8px">
+                  <button class="mac-btn mac-btn-secondary">
+                    <i data-lucide="circle-check" style="width:14px;height:14px"></i>
+                    测试连接
+                  </button>
+                  <span class="badge badge-success">
+                    <i data-lucide="circle-check" style="width:12px;height:12px"></i>
+                    已连接
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4. 隐私与安全 -->
+          <div class="mac-card">
+            <div class="section-header">
+              <i data-lucide="triangle-alert" style="width:15px;height:15px;color:var(--apple-muted-foreground)"></i>
+              <h2 class="section-title" style="margin-bottom:0">隐私与安全</h2>
+            </div>
+            <div style="margin-top:8px">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">隐私日志拦截</div>
+                  <div class="setting-desc">拦截聊天正文、学生姓名、会话 ID 等敏感内容</div>
+                </div>
+                <div class="setting-control">
+                  <div class="toggle on" onclick="this.classList.toggle('on')"></div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">数据存储路径</div>
+                </div>
+                <div class="setting-control">
+                  <div class="input-with-btn">
+                    <input class="mac-input" type="text" value="~/Library/Application Support/WCG/">
+                    <button class="mac-icon-btn" title="打开">
+                      <i data-lucide="folder-open" style="width:16px;height:16px"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">Keychain 状态</div>
+                  <div class="setting-desc">API 密钥安全存储于 macOS Keychain</div>
+                </div>
+                <div class="setting-control">
+                  <span class="badge badge-success">
+                    <i data-lucide="lock" style="width:12px;height:12px"></i>
+                    已配置
+                  </span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">清除缓存</div>
+                  <div class="setting-desc">仅清除临时文件，不影响归档数据</div>
+                </div>
+                <div class="setting-control">
+                  <button class="mac-btn mac-btn-destructive">
+                    <i data-lucide="trash-2" style="width:14px;height:14px"></i>
+                    清除本地缓存
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5. ST 中转集成 -->
+          <div class="mac-card">
+            <div class="section-header">
+              <i data-lucide="send-horizontal" style="width:15px;height:15px;color:var(--apple-muted-foreground)"></i>
+              <h2 class="section-title" style="margin-bottom:0">ST 中转集成</h2>
+            </div>
+            <div style="margin-top:8px">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">中转根目录</div>
+                  <div class="setting-desc">WCG 只写 packages，Student Track 只写 receipts</div>
+                </div>
+                <div class="setting-control">
+                  <div class="input-with-btn">
+                    <input class="mac-input" type="text" value="~/Library/Application Support/WCC Student Track Exchange">
+                    <button class="mac-icon-btn" title="打开">
+                      <i data-lucide="folder-open" style="width:16px;height:16px"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">Source Profile ID</div>
+                </div>
+                <div class="setting-control">
+                  <input class="mac-input" type="text" value="wcg-default">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">协议版本</div>
+                </div>
+                <div class="setting-control" style="display:flex;align-items:center;gap:8px">
+                  <span style="font-family:var(--font-mono);font-size:13px;color:var(--apple-muted-foreground)">wcc.student-track-file.v1</span>
+                  <span class="badge badge-neutral">只读</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">包不可变</div>
+                  <div class="setting-desc">同一 packageId 不同哈希视为冲突，不覆盖</div>
+                </div>
+                <div class="setting-control">
+                  <div class="toggle on disabled" title="协议约束，不可关闭"></div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">投递测试</div>
+                  <div class="setting-desc">向中转根目录写入一个空测试包</div>
+                </div>
+                <div class="setting-control">
+                  <button class="mac-btn mac-btn-secondary">
+                    <i data-lucide="send-horizontal" style="width:14px;height:14px"></i>
+                    测试投递
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+    <script>lucide.createIcons();</script>
+</body>
+</html>

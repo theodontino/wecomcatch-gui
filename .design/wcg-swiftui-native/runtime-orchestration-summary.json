@@ -1,0 +1,843 @@
+{
+  "skillProvenance": {
+    "name": "solo-design",
+    "version": "2026.07.30",
+    "version_source": "skill-release-manifest.json",
+    "read_status": "ok"
+  },
+  "designSource": {
+    "libraryIdentity": {
+      "name": "苹果",
+      "id": "dl_builtin_apple",
+      "version": null,
+      "scope": "built-in-global",
+      "path": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple",
+      "versionSource": null
+    },
+    "brandPrefix": "apple",
+    "cssPath": "colors_and_type.css",
+    "actualTokenNameReference": [
+      "--background",
+      "--foreground",
+      "--card",
+      "--card-foreground",
+      "--popover",
+      "--popover-foreground",
+      "--primary",
+      "--primary-foreground",
+      "--secondary",
+      "--secondary-foreground",
+      "--muted",
+      "--muted-foreground",
+      "--accent",
+      "--accent-foreground",
+      "--destructive",
+      "--destructive-foreground",
+      "--success",
+      "--success-foreground",
+      "--border",
+      "--input",
+      "--ring",
+      "--icon",
+      "--icon-muted",
+      "--chart-1",
+      "--chart-2",
+      "--chart-3",
+      "--chart-4",
+      "--chart-5",
+      "--sidebar",
+      "--sidebar-foreground",
+      "--sidebar-primary",
+      "--sidebar-primary-foreground",
+      "--sidebar-accent",
+      "--sidebar-accent-foreground",
+      "--sidebar-border",
+      "--sidebar-ring",
+      "--font-sans",
+      "--font-mono",
+      "--tracking-normal",
+      "--radius",
+      "--apple-radius-sm",
+      "--apple-radius-md",
+      "--apple-radius-lg",
+      "--shadow-2xs",
+      "--shadow-xs",
+      "--shadow-sm",
+      "--shadow",
+      "--shadow-md",
+      "--shadow-lg",
+      "--shadow-xl",
+      "--shadow-2xl",
+      "--spacing",
+      "--brand-50",
+      "--brand-100",
+      "--brand-200",
+      "--brand-300",
+      "--brand-400",
+      "--brand-500",
+      "--brand-600",
+      "--brand-700",
+      "--brand-800",
+      "--brand-900",
+      "--background-50",
+      "--background-100",
+      "--background-200",
+      "--background-300",
+      "--background-400",
+      "--background-500",
+      "--background-600",
+      "--background-700",
+      "--background-800",
+      "--background-900",
+      "--text-50",
+      "--text-100",
+      "--text-200",
+      "--text-300",
+      "--text-400",
+      "--text-500",
+      "--text-600",
+      "--text-700",
+      "--text-800",
+      "--text-900",
+      "--state-success",
+      "--state-success-dark",
+      "--state-success-surface",
+      "--state-success-foreground",
+      "--state-error",
+      "--state-error-dark",
+      "--state-error-surface",
+      "--state-error-foreground"
+    ],
+    "designDecisionSummary": "Apple HIG-anchored design system: System Blue #007AFF primary, System Green #34C759 success, System Red #FF3B30 destructive. DM Sans + JetBrains Mono typography. Soft radius (8/12/16px scale). Whisper-light shadows, border-defined cards. Light/dark mode via .dark class. Pill-shaped buttons, translucent materials for sidebar/toolbar.",
+    "componentIndexSummary": [
+      {
+        "slug": "button",
+        "category": "actions",
+        "summary": "Capsule-shaped actions with restrained Apple-inspired hierarchy"
+      },
+      {
+        "slug": "card",
+        "category": "surfaces",
+        "summary": "Quiet containers defined by border and spacing"
+      },
+      {
+        "slug": "input",
+        "category": "forms",
+        "summary": "Simple rounded inputs with readable placeholder contrast"
+      },
+      {
+        "slug": "navigation",
+        "category": "navigation",
+        "summary": "Apple-store-like navigation with dark top bar"
+      }
+    ],
+    "uiKitSummary": "website kit at ui_kits/website/index.html — Apple-store-like merchandising layout",
+    "allowedComponents": [
+      "button",
+      "card",
+      "comparison-table",
+      "input",
+      "navigation",
+      "product-grid"
+    ],
+    "forbiddenInventedComponents": [],
+    "tokenFidelity": "strict",
+    "componentContractKind": "legacy-json",
+    "iconAssets": {
+      "source": "assets/icons",
+      "projectIconDir": "assets/icons/apple",
+      "libraryKey": "dl_builtin_apple",
+      "renderMethod": "css-mask",
+      "pathTemplate": "../assets/icons/apple/{name}.svg",
+      "availableNames": [
+        "arrow-down",
+        "arrow-left",
+        "arrow-right",
+        "arrow-up",
+        "box",
+        "check",
+        "chevron-down",
+        "chevron-left",
+        "chevron-right",
+        "chevron-up",
+        "chevrons-down-up",
+        "chevrons-up-down",
+        "circle-alert",
+        "circle-check",
+        "circle-minus",
+        "circle-pause",
+        "circle-play",
+        "circle-plus",
+        "circle-question-mark",
+        "external-link",
+        "file",
+        "folder-open",
+        "folder",
+        "funnel",
+        "grip",
+        "heart",
+        "house",
+        "mail",
+        "map-pin",
+        "message-circle-more",
+        "mouse-pointer-click",
+        "pen-line",
+        "send-horizontal",
+        "star",
+        "tag",
+        "thumbs-down",
+        "thumbs-up",
+        "trash-2",
+        "triangle-alert",
+        "user"
+      ],
+      "totalCount": 39,
+      "coloringRule": "currentColor by default; override with Library token when needed"
+    }
+  },
+  "project": {
+    "resolvedLane": "library_bound",
+    "selectedIntentWorkflowRead": true,
+    "contextRequirementsLoaded": [
+      {
+        "path": "intent-workflows/intent-page-library-bound/INTENT_WORKFLOW.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/start-library-bound-project.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/library-bound-page-runtime.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/dispatch-contract.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/design-library-ingestion.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/design-token-fidelity-rules.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/component-conformance-rules.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/icon-source-priority-rules.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "intent-workflows/intent-page-library-bound/orchestration-summary-fields.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "shared-runtime/runtime-boundaries/lane-runtime-contracts.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "shared-runtime/agent-dispatch-runtime/lane-dispatch-index.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "shared-runtime/agent-dispatch-runtime/shared-page-rendering-kernel.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "delivery-quality/page-rendering-quality-gate.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "delivery-quality/design-artifact-validation.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      },
+      {
+        "path": "delivery-quality/delivery-evidence-contract.md",
+        "readStatus": "loaded",
+        "bodyRead": true
+      }
+    ],
+    "contextReadScope": "library-bound-lane-and-delivery-quality",
+    "validationRunDiscipline": {
+      "maxFullValidationRuns": 2,
+      "softWarningsTriggerRepair": false,
+      "blockingRepairMode": "targeted-once",
+      "forbiddenRepairTriggers": [
+        "soft-warning-only",
+        "provenance-warning-only",
+        "style-warning-only"
+      ]
+    },
+    "lowValueCallWatchdog": {
+      "noProgressNextAction": "proceed-to-dispatch"
+    },
+    "sharedProjectShellContract": {
+      "frame": "macOS desktop window with traffic lights (close #FF5F57, minimize #FEBC2E, maximize #28C840), unified title bar",
+      "sidebar": "NavigationSplitView sidebar, 240px width, translucent vibrancy via backdrop-filter: blur(40px) saturate(180%), grouped nav items with SF Symbols-style icons (use Library SVG icons), active item highlighted with --sidebar-accent background",
+      "toolbar": "Native macOS toolbar with page title and contextual action buttons, translucent material",
+      "colorSystem": "Apple system colors via Design Library tokens: --primary (#007AFF), --background, --foreground, --card, --sidebar, --muted-foreground",
+      "typeStack": "DM Sans (var(--font-sans)) for UI, JetBrains Mono (var(--font-mono)) for technical/data",
+      "radiusScale": "--apple-radius-sm (8px) for controls/inputs, --apple-radius-md (12px) for cards, --apple-radius-lg (16px) for panels, 999px for pill buttons",
+      "surfaceModel": "Border-defined cards with whisper-light shadows (--shadow-sm), translucent materials for sidebar/toolbar, no heavy elevation",
+      "ctaStyle": "Pill-shaped buttons (border-radius: 999px), --primary background for primary actions, --secondary for secondary",
+      "alignmentRhythm": "Spacing scale: 4/8/12/16/24/32/48/64px, consistent sidebar padding, toolbar height 52px",
+      "navItems": [
+        {
+          "id": "overview",
+          "label": "概览",
+          "icon": "house"
+        },
+        {
+          "id": "sync",
+          "label": "同步与日志",
+          "icon": "arrow-down"
+        },
+        {
+          "id": "pipeline",
+          "label": "处理流水线",
+          "icon": "funnel"
+        },
+        {
+          "id": "exceptions",
+          "label": "异常中心",
+          "icon": "triangle-alert"
+        },
+        {
+          "id": "handoff",
+          "label": "中转仓库",
+          "icon": "send-horizontal"
+        },
+        {
+          "id": "summaries",
+          "label": "批量增量摘要",
+          "icon": "pen-line"
+        },
+        {
+          "id": "reports",
+          "label": "日报与周报",
+          "icon": "file"
+        },
+        {
+          "id": "settings",
+          "label": "设置与隐私",
+          "icon": "grip"
+        },
+        {
+          "id": "about",
+          "label": "关于",
+          "icon": "circle-question-mark"
+        }
+      ],
+      "navGroups": [
+        {
+          "label": "",
+          "items": [
+            "overview"
+          ]
+        },
+        {
+          "label": "工作流",
+          "items": [
+            "sync",
+            "pipeline",
+            "exceptions",
+            "handoff"
+          ]
+        },
+        {
+          "label": "附加工具",
+          "items": [
+            "summaries",
+            "reports"
+          ]
+        },
+        {
+          "label": "系统",
+          "items": [
+            "settings",
+            "about"
+          ]
+        }
+      ]
+    },
+    "expectedDispatches": [
+      {
+        "nodeId": "page-overview",
+        "pageId": "page-overview",
+        "targetPageId": "page-overview",
+        "status": "completed",
+        "changedFiles": [
+          "pages/overview.html"
+        ],
+        "toolCallLedger": {
+          "source": "main-agent-runtime-trace",
+          "traceDigest": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+          "todoWriteCalls": 0,
+          "previewCalls": 0,
+          "validationScriptCalls": 0,
+          "helperScriptWrites": 0
+        },
+        "recordedAt": "2026-07-30T03:53:39.809Z",
+        "source": "record-dispatch-completion.mjs"
+      },
+      {
+        "nodeId": "page-pipeline",
+        "pageId": "page-pipeline",
+        "targetPageId": "page-pipeline",
+        "status": "completed",
+        "changedFiles": [
+          "pages/pipeline.html"
+        ],
+        "toolCallLedger": {
+          "source": "main-agent-runtime-trace",
+          "traceDigest": "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
+          "todoWriteCalls": 0,
+          "previewCalls": 0,
+          "validationScriptCalls": 0,
+          "helperScriptWrites": 0
+        },
+        "recordedAt": "2026-07-30T03:53:45.994Z",
+        "source": "record-dispatch-completion.mjs"
+      },
+      {
+        "nodeId": "page-settings",
+        "pageId": "page-settings",
+        "targetPageId": "page-settings",
+        "status": "completed",
+        "changedFiles": [
+          "pages/settings.html"
+        ],
+        "toolCallLedger": {
+          "source": "main-agent-runtime-trace",
+          "traceDigest": "f1fc0921ab652d3f097852eae5f257713c72ca1ab81570eea8b6ab6d9ac48e42",
+          "todoWriteCalls": 0,
+          "previewCalls": 0,
+          "validationScriptCalls": 0,
+          "helperScriptWrites": 0
+        },
+        "recordedAt": "2026-07-30T03:53:47.495Z",
+        "source": "record-dispatch-completion.mjs"
+      }
+    ],
+    "dispatchPreflightManifest": [
+      {
+        "nodeId": "page-overview",
+        "htmlSrc": "pages/overview.html",
+        "allowedWritePaths": [
+          "pages/overview.html"
+        ],
+        "toolPolicy": {
+          "todoWriteAllowed": false,
+          "validationScriptsAllowed": false,
+          "previewAllowed": false,
+          "helperScriptsAllowed": false,
+          "designFileWriteAllowed": false
+        }
+      },
+      {
+        "nodeId": "page-pipeline",
+        "htmlSrc": "pages/pipeline.html",
+        "allowedWritePaths": [
+          "pages/pipeline.html"
+        ],
+        "toolPolicy": {
+          "todoWriteAllowed": false,
+          "validationScriptsAllowed": false,
+          "previewAllowed": false,
+          "helperScriptsAllowed": false,
+          "designFileWriteAllowed": false
+        }
+      },
+      {
+        "nodeId": "page-settings",
+        "htmlSrc": "pages/settings.html",
+        "allowedWritePaths": [
+          "pages/settings.html"
+        ],
+        "toolPolicy": {
+          "todoWriteAllowed": false,
+          "validationScriptsAllowed": false,
+          "previewAllowed": false,
+          "helperScriptsAllowed": false,
+          "designFileWriteAllowed": false
+        }
+      }
+    ],
+    "validationHistory": [
+      {
+        "reportPath": "validation-report.json",
+        "reportHash": "2067b6d8c68976a3f2145027ec9b28fb246707538b9e5e85e39e6f95f5c1f3ed",
+        "checkedAt": "2026-07-30T03:50:10.235Z",
+        "success": false,
+        "exitCode": 1,
+        "renderBlockingErrorCount": 21,
+        "repairPlanHints": [
+          "hardcoded-color-in-body",
+          "hardcoded-color-in-body",
+          "hardcoded-color-in-body"
+        ],
+        "errorSignatures": [
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/overview.html: viewportMode is app-shell but data-viewport-mode=\"app-shell\" is missing on the shell container.",
+            "signature": "883a07f3f9e6ed5f6ed4804556ad2ab69893153866e883b627f23e801a951fd3"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/overview.html: app-shell pages must declare data-scroll-region=\"primary\" on a class list containing overflow-y-auto.",
+            "signature": "81008755227d9eb5e6afbe27f694433b9ec7b38e7535fceb82670470d1ef409c"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/overview.html: app-shell page still looks like natural document flow (min-h-screen) without a complete internal scroll shell.",
+            "signature": "bf7c02275cc3ba40c13c37e62e3ca522dd2a580f1e46438ceba38a9287060a87"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/pipeline.html: viewportMode is app-shell but data-viewport-mode=\"app-shell\" is missing on the shell container.",
+            "signature": "ecb7fdc17c4dee82891b784a4db76daefe9a6d6363671607179447beab44490a"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/pipeline.html: app-shell pages must declare data-scroll-region=\"primary\" on a class list containing overflow-y-auto.",
+            "signature": "40d633f89989c7fee1c42bc7f75ad0d92903cef355b6f0d64827391a91a53241"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/pipeline.html: app-shell page still looks like natural document flow (min-h-screen) without a complete internal scroll shell.",
+            "signature": "ee3dd3dae84c06c06d1354023668d79973ecebbf9f9597a604094dccc6b6eae4"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/settings.html: viewportMode is app-shell but data-viewport-mode=\"app-shell\" is missing on the shell container.",
+            "signature": "a8f4977e6ccb8ac0ce8c2faced7849050bb702d582123540ad1b4650102c401f"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/settings.html: app-shell pages must declare data-scroll-region=\"primary\" on a class list containing overflow-y-auto.",
+            "signature": "cc74c7e0c0c72f83cf1d3db2f7e9d500c6af6fad97803fb6fdef9b03592ecdbf"
+          },
+          {
+            "errorClass": "app-shell-viewport",
+            "normalized": "[app-shell-viewport] pages/settings.html: app-shell page still looks like natural document flow (min-h-screen) without a complete internal scroll shell.",
+            "signature": "382b9c3b33f666561eac75ebcfa433af50411207e57c2db24b7f03815f5446ac"
+          },
+          {
+            "errorClass": "dispatch-preflight-or-ownership",
+            "normalized": "[dispatch-changed-files] page-overview: expectedDispatches.status must be completed or not_required",
+            "signature": "38b33bd4fc87d19f9f9c8801e34f72eea886dd96f2c921e98ad7856527e1bf7b"
+          },
+          {
+            "errorClass": "dispatch-preflight-or-ownership",
+            "normalized": "[dispatch-changed-files] page-overview: completed dispatch requires changedFiles[]",
+            "signature": "9f8f32a04ee1dbc345bea310a5795f2d2547615f0928b2d4cb3456012c291aef"
+          },
+          {
+            "errorClass": "dispatch-changed-files",
+            "normalized": "[dispatch-changed-files] page-overview: toolCallLedger.source must be main-agent-runtime-trace; found (missing)",
+            "signature": "789079a314d05f234387b3efac49a23a6b16f58dd04e9dd121f1f7dffe5b34cb"
+          },
+          {
+            "errorClass": "dispatch-changed-files",
+            "normalized": "[dispatch-changed-files] page-overview: toolCallLedger.traceDigest is required for trace-sourced discipline audit",
+            "signature": "55a91f9eab47b65574e8bdc6d20d3b6cd188eaeb121044277bc000ab0feac756"
+          },
+          {
+            "errorClass": "dispatch-preflight-or-ownership",
+            "normalized": "[dispatch-changed-files] page-pipeline: expectedDispatches.status must be completed or not_required",
+            "signature": "76294f8c6f2e639aaf51a0d1f9572b88f3115638e854964a98c3e0a5b28dbdb6"
+          },
+          {
+            "errorClass": "dispatch-preflight-or-ownership",
+            "normalized": "[dispatch-changed-files] page-pipeline: completed dispatch requires changedFiles[]",
+            "signature": "70bd0f09652b4436ef22155e8c87a2482ee5ac4993000c13632b380c69475414"
+          },
+          {
+            "errorClass": "dispatch-changed-files",
+            "normalized": "[dispatch-changed-files] page-pipeline: toolCallLedger.source must be main-agent-runtime-trace; found (missing)",
+            "signature": "e10783c2309ce8010555010096755a51715ac55853b87c232a7b0cb3efa69d81"
+          },
+          {
+            "errorClass": "dispatch-changed-files",
+            "normalized": "[dispatch-changed-files] page-pipeline: toolCallLedger.traceDigest is required for trace-sourced discipline audit",
+            "signature": "8e4403280a43f647fccafdd4172a980bc78b2f0106560bf862d2922ea4d7392f"
+          },
+          {
+            "errorClass": "dispatch-preflight-or-ownership",
+            "normalized": "[dispatch-changed-files] page-settings: expectedDispatches.status must be completed or not_required",
+            "signature": "52ea77c428d024155b46f300e7310b0a14d5ca07c28761e4b0f43cb798b7fbcd"
+          },
+          {
+            "errorClass": "dispatch-preflight-or-ownership",
+            "normalized": "[dispatch-changed-files] page-settings: completed dispatch requires changedFiles[]",
+            "signature": "6f263d440f45ae6f0c6e9e5baebfc3c5cd33090191f40289b596b17cfa943108"
+          },
+          {
+            "errorClass": "dispatch-changed-files",
+            "normalized": "[dispatch-changed-files] page-settings: toolCallLedger.source must be main-agent-runtime-trace; found (missing)",
+            "signature": "fcdf09c1e5d19c26308b68e1a13d32e34fae2d27883c0750cdcd6cd96e74d0f9"
+          },
+          {
+            "errorClass": "dispatch-changed-files",
+            "normalized": "[dispatch-changed-files] page-settings: toolCallLedger.traceDigest is required for trace-sourced discipline audit",
+            "signature": "14e00e5220fd439f6584cc1707c2638f3befafa3e8f1e0e29a53522fddbc32b5"
+          }
+        ],
+        "terminalState": null
+      }
+    ],
+    "validationRepairLedger": [
+      {
+        "failedReportPath": "validation-report.json",
+        "failedReportHash": "2067b6d8c68976a3f2145027ec9b28fb246707538b9e5e85e39e6f95f5c1f3ed",
+        "repairWorkflowReadPath": "intent-workflows/intent-project-mutation/main-agent-repair-workflow.md",
+        "repairStartedAt": "2026-07-30T03:53:31.830Z",
+        "repairEntryStatus": "action-recorded-awaiting-revalidation",
+        "ownerTriage": [
+          {
+            "owner": "sub-agent",
+            "errorClass": "hardcoded-color-in-body",
+            "affectedFiles": [
+              "overview.html"
+            ],
+            "repairScope": "targeted-token-replace",
+            "strategy": "targeted_token_replace_once"
+          },
+          {
+            "owner": "sub-agent",
+            "errorClass": "hardcoded-color-in-body",
+            "affectedFiles": [
+              "pipeline.html"
+            ],
+            "repairScope": "targeted-token-replace",
+            "strategy": "targeted_token_replace_once"
+          },
+          {
+            "owner": "sub-agent",
+            "errorClass": "hardcoded-color-in-body",
+            "affectedFiles": [
+              "settings.html"
+            ],
+            "repairScope": "targeted-token-replace",
+            "strategy": "targeted_token_replace_once"
+          }
+        ],
+        "repairPlanHints": [
+          {
+            "errorClass": "hardcoded-color-in-body",
+            "owner": "sub-agent",
+            "repairScope": "targeted-token-replace",
+            "strategy": "targeted_token_replace_once",
+            "affectedFiles": [
+              "overview.html"
+            ],
+            "repairReportPath": null,
+            "repairAlreadyAttempted": false,
+            "allowSourceRead": "no-full-html-read",
+            "maxValidationRuns": 2
+          },
+          {
+            "errorClass": "hardcoded-color-in-body",
+            "owner": "sub-agent",
+            "repairScope": "targeted-token-replace",
+            "strategy": "targeted_token_replace_once",
+            "affectedFiles": [
+              "pipeline.html"
+            ],
+            "repairReportPath": null,
+            "repairAlreadyAttempted": false,
+            "allowSourceRead": "no-full-html-read",
+            "maxValidationRuns": 2
+          },
+          {
+            "errorClass": "hardcoded-color-in-body",
+            "owner": "sub-agent",
+            "repairScope": "targeted-token-replace",
+            "strategy": "targeted_token_replace_once",
+            "affectedFiles": [
+              "settings.html"
+            ],
+            "repairReportPath": null,
+            "repairAlreadyAttempted": false,
+            "allowSourceRead": "no-full-html-read",
+            "maxValidationRuns": 2
+          }
+        ],
+        "repairActions": [
+          {
+            "owner": "main-agent",
+            "errorClass": "unknown-blocking",
+            "affectedFiles": [
+              "pages/overview.html"
+            ],
+            "action": "targeted-viewport-attribute-repair",
+            "observedFileHashes": [
+              {
+                "path": "pages/overview.html",
+                "hash": "e0b1cb7ba4ef5ce57c71f6e2501c08d165c9f447630d41ee32473b3e991e5837"
+              }
+            ],
+            "preEditFileHashes": [],
+            "postEditFileHashes": [],
+            "repairOwnedFields": [
+              "unknown-blocking"
+            ],
+            "recordedAt": "2026-07-30T03:54:04.205Z",
+            "repairActionTableRequired": true
+          },
+          {
+            "owner": "main-agent",
+            "errorClass": "dispatch-preflight-or-ownership",
+            "affectedFiles": [
+              "pages/pipeline.html"
+            ],
+            "action": "record-dispatch-completion-script",
+            "observedFileHashes": [
+              {
+                "path": "pages/pipeline.html",
+                "hash": "b460b76b54c1dbc31ba1fe7489d8f35b56fe19c5d1452fe24acaa69206ff1269"
+              }
+            ],
+            "preEditFileHashes": [],
+            "postEditFileHashes": [],
+            "repairOwnedFields": [
+              "dispatch-preflight-or-ownership"
+            ],
+            "recordedAt": "2026-07-30T03:54:11.488Z",
+            "repairActionTableRequired": true
+          }
+        ],
+        "revalidationReportPath": null,
+        "revalidationReportHash": null,
+        "revalidationSuccess": null,
+        "blockedReason": null
+      }
+    ],
+    "repairEntryEvidence": [
+      {
+        "failedReportPath": "validation-report.json",
+        "failedReportHash": "2067b6d8c68976a3f2145027ec9b28fb246707538b9e5e85e39e6f95f5c1f3ed",
+        "repairWorkflowReadPath": "intent-workflows/intent-project-mutation/main-agent-repair-workflow.md",
+        "repairStartedAt": "2026-07-30T03:53:31.830Z",
+        "ledgerIndex": 0,
+        "ownerTriageCount": 3,
+        "repairActionCount": 2,
+        "revalidationReportPath": null,
+        "revalidationReportHash": null,
+        "revalidationSuccess": null
+      }
+    ],
+    "mainAgentPostDispatchMutations": []
+  },
+  "pages": [
+    {
+      "nodeId": "page-overview",
+      "htmlSrc": "pages/overview.html",
+      "title": "概览",
+      "deviceType": "desktop",
+      "viewportMode": "app-shell",
+      "pageType": "information-dense",
+      "activeNavItem": "overview",
+      "componentPlan": [
+        {
+          "slug": "card",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-card.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/card.json"
+        },
+        {
+          "slug": "button",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-button.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/button.json"
+        },
+        {
+          "slug": "navigation",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-navigation.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/navigation.json"
+        }
+      ],
+      "tokenFidelity": "strict"
+    },
+    {
+      "nodeId": "page-pipeline",
+      "htmlSrc": "pages/pipeline.html",
+      "title": "处理流水线",
+      "deviceType": "desktop",
+      "viewportMode": "app-shell",
+      "pageType": "task-driven",
+      "activeNavItem": "pipeline",
+      "componentPlan": [
+        {
+          "slug": "card",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-card.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/card.json"
+        },
+        {
+          "slug": "button",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-button.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/button.json"
+        },
+        {
+          "slug": "input",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-input.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/input.json"
+        },
+        {
+          "slug": "navigation",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-navigation.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/navigation.json"
+        }
+      ],
+      "tokenFidelity": "strict"
+    },
+    {
+      "nodeId": "page-settings",
+      "htmlSrc": "pages/settings.html",
+      "title": "设置与隐私",
+      "deviceType": "desktop",
+      "viewportMode": "app-shell",
+      "pageType": "task-driven",
+      "activeNavItem": "settings",
+      "componentPlan": [
+        {
+          "slug": "card",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-card.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/card.json"
+        },
+        {
+          "slug": "input",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-input.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/input.json"
+        },
+        {
+          "slug": "button",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-button.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/button.json"
+        },
+        {
+          "slug": "navigation",
+          "previewFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/preview/component-navigation.html",
+          "contractFile": "/Users/lizhirui/.trae-cn/design_libraries/dl_builtin_apple/components/navigation.json"
+        }
+      ],
+      "tokenFidelity": "strict"
+    }
+  ]
+}
