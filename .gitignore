@@ -14,8 +14,3 @@ web/*.tsbuildinfo
 web/vite.config.js
 web/vite.config.d.ts
 src/*.egg-info/
-
-# Swift / SPM 构建产物
-macos/.build/
-macos/.swiftpm/
-macos/Package.resolved
