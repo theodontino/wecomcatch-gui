@@ -1,11 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from wecomcatch import database, gui_api, gui_database, message_packages
+from wecomcatch import database, drafting, gui_api, gui_database, message_packages
 from wecomcatch.gui_api import ALLOWED_ORIGIN, create_app
 
 
@@ -84,6 +84,76 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual(1, response.json()["deleted"]["candidates"])
         self.assertEqual([], gui_database.list_candidates())
+
+    def test_draft_mode_uses_one_time_versioned_authorization(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+
+        rejected = self.client.post(
+            "/api/v1/settings/operations",
+            headers=headers,
+            json={"enabled": True, "acknowledgeNoSendBoundary": False},
+        )
+        self.assertEqual(400, rejected.status_code)
+        self.assertEqual("draft_authorization_required", rejected.json()["detail"]["code"])
+
+        enabled = self.client.post(
+            "/api/v1/settings/operations",
+            headers=headers,
+            json={"enabled": True, "acknowledgeNoSendBoundary": True},
+        )
+        self.assertEqual(200, enabled.status_code)
+        self.assertTrue(enabled.json()["draftInsertionEnabled"])
+        self.assertEqual("draft-fill-v1", enabled.json()["draftAuthorizationVersion"])
+        self.assertFalse(enabled.json()["messageSendingEnabled"])
+
+        self.client.post(
+            "/api/v1/settings/operations", headers=headers, json={"enabled": False}
+        )
+        reenabled = self.client.post(
+            "/api/v1/settings/operations", headers=headers, json={"enabled": True}
+        )
+        self.assertEqual(200, reenabled.status_code)
+        self.assertTrue(reenabled.json()["draftInsertionEnabled"])
+
+    def test_draft_endpoint_forwards_text_without_per_action_confirmation(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        result = {
+            "ok": True,
+            "conversationId": "chat-1",
+            "draftLength": 4,
+            "messageSent": False,
+        }
+        with patch.object(
+            gui_api, "fill_conversation_draft", return_value=result
+        ) as fill:
+            response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={"text": "测试草稿"},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertFalse(response.json()["messageSent"])
+        fill.assert_called_once_with("chat-1", "测试草稿")
+
+    def test_draft_endpoint_returns_structured_operation_failure(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        error = drafting.DraftOperationError(
+            "existing_draft_present", "企微输入框已有未发送内容，未覆盖原草稿"
+        )
+        with patch.object(gui_api, "fill_conversation_draft", side_effect=error):
+            response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={"text": "测试草稿"},
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("existing_draft_present", response.json()["detail"]["code"])
+        self.assertEqual("item", response.json()["detail"]["scope"])
 
     def test_loopback_summary_model_does_not_require_keychain_secret(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

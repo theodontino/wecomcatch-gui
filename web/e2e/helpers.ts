@@ -55,6 +55,12 @@ export async function mockSettingsMinimal(page: Page) {
         },
         studentTrack: { enabled: false, baseUrl: "", tokenConfigured: false },
         rosterPolicy: { enabled: false, refreshIntervalHours: 24, bindingMode: "suggest" },
+        operations: {
+          draftInsertionEnabled: false,
+          draftAuthorizationVersion: null,
+          draftAuthorizedAt: null,
+          messageSendingEnabled: false,
+        },
         paths: { archiveDatabase: "/tmp/archive.sqlite3" },
       },
     });

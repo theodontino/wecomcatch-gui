@@ -28,6 +28,12 @@ const settingsWithPath = (archivePath: string) => ({
   },
   studentTrack: { enabled: false, baseUrl: "", tokenConfigured: false },
   rosterPolicy: { enabled: false, refreshIntervalHours: 24, bindingMode: "suggest" },
+  operations: {
+    draftInsertionEnabled: false,
+    draftAuthorizationVersion: null,
+    draftAuthorizedAt: null,
+    messageSendingEnabled: false,
+  },
   paths: { archiveDatabase: archivePath },
 });
 
@@ -134,5 +140,35 @@ test.describe("Settings 隐私", () => {
       expect(payload).not.toHaveProperty("paths");
       expect(payload).not.toHaveProperty("archiveDatabase");
     }
+  });
+
+  test("草稿能力只在首次启用时确认，授权不包含发送", async ({ page }) => {
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await route.fulfill({ json: settingsWithPath("/tmp/archive.sqlite3") });
+    });
+    await page.route("**/api/v1/settings/operations", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(JSON.parse(route.request().postData() || "{}")).toEqual({
+        enabled: true,
+        acknowledgeNoSendBoundary: true,
+      });
+      await route.fulfill({
+        json: {
+          draftInsertionEnabled: true,
+          draftAuthorizationVersion: "draft-fill-v1",
+          draftAuthorizedAt: "2026-07-31T00:00:00Z",
+          messageSendingEnabled: false,
+        },
+      });
+    });
+
+    await page.goto("/#settings");
+    await page.getByText("我确认启用 draft-fill-v1").click();
+    await page.getByRole("button", { name: "确认并启用草稿操作" }).click();
+
+    await expect(page.locator(".toast")).toContainText("不再逐次确认");
+    await expect(page.getByRole("button", { name: "停用草稿操作" })).toBeVisible();
+    await expect(page.getByText("我确认启用 draft-fill-v1")).toHaveCount(0);
   });
 });
