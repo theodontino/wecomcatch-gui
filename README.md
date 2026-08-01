@@ -1,29 +1,36 @@
 # WeComCatch GUI（WCG）
 
-WeComCatch 是一个本地优先的 macOS 企业微信文本归档工具。它通过 Accessibility
-读取企业微信客户端已经加载的会话和聊天文本，整理为 SQLite、JSONL 和 Markdown。
+WeComCatch 是一个本地优先的 macOS 企业微信文本归档与受控操作工具。它通过 Accessibility
+读取企业微信客户端已经加载的会话和聊天文本，整理为 SQLite、JSONL 和 Markdown；经一次
+能力授权后，也可以把草稿填入经过校验的现有会话。
 
 当前稳定版本为 **0.4.0**；WCG 是 WeComCatch 的唯一开发主线。与 Student Track 1.0.0 的业务交付使用固定的
 `wcc.student-track-file.v1` handoff 文件协议。兼容性与发布文档见
 [docs/RELEASES.md](docs/RELEASES.md)。
 
-当前开发版本为 **0.5.0-beta.1**，与 Student Track **1.1.0-beta.1** 联合验证。
+当前开发版本为 **0.5.0-beta.2**，与 Student Track **1.1.0-beta.1** 联合验证。
 0.5 在 handoff v1 不变的前提下增加证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 
 WCL（WeComCatch Legacy）是独立保留的历史版本，只维护其既有 OpenClaw 相关能力；WCG 不再记录或扩展该能力。
 
-它不会破解企业微信数据库、下载附件、注入进程或发送消息。
+它不会破解企业微信数据库、下载附件、注入进程或自动发送消息。
 
 ## 安全边界
 
-`safety_mode` 固定为 `no_outbound_communication`。程序只允许滚动现有列表、
-选择已有会话和读取聊天内容，禁止：
+`safety_mode` 固定为 `no_outbound_communication`。归档主链只允许滚动现有列表、
+选择已有会话和读取聊天内容。独立的 `draft-fill-v1` 操作能力在用户首次确认后，允许
+WCG 切换到唯一匹配的已有会话并设置空白输入框的值，但禁止：
 
-- 发送消息或在输入框中键入文本
+- 点击发送、模拟回车或以其他方式发送消息
 - 发起新会话、语音或视频通话
 - 添加联系人、回复、点赞或表情回应
 - 操作任何可能通知客户或同事的控件
+
+草稿能力不会逐次询问；授权会保存在 WCG 本机数据库中，用户可以随时停用。每次填入仍会
+重新校验目标，发现同名会话或输入框已有内容时直接停止。草稿通过原生 helper 的标准输入
+传递，不进入命令行参数和运行日志。未来发送能力必须使用新的授权版本，不能沿用
+`draft-fill-v1`。
 
 切换已有会话可能改变已读状态，这一点无法保证恢复。锁屏或休眠会使 macOS
 Accessibility 暂时失效，长任务运行期间应保持电脑解锁。扫描和归档期间不要缩放、

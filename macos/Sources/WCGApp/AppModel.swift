@@ -5,9 +5,10 @@ import Foundation
 import Observation
 
 @Observable
+@MainActor
 final class AppModel {
     // 后端连接
-    var apiBaseURL: URL = URL(string: "http://127.0.0.1:3210")!
+    var apiBaseURL: URL
     var backendStatus: BackendStatus = .unknown
     var lastOverview: OverviewData?
 
@@ -21,6 +22,7 @@ final class AppModel {
     var toastMessage: String?
     var backgroundTasks: [TaskInfo] = []
     var pipelineActivity: PipelineActivityInfo?
+    var activePipelineOperation: String?
 
     let apiClient: APIClient
 
@@ -28,17 +30,35 @@ final class AppModel {
     private var listenerTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
-    init() {
-        self.apiClient = APIClient(baseURL: URL(string: "http://127.0.0.1:3210")!)
+    init(
+        baseURL: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let resolvedBaseURL = baseURL ?? Self.resolveAPIBaseURL(environment: environment)
+        self.apiBaseURL = resolvedBaseURL
+        self.apiClient = APIClient(baseURL: resolvedBaseURL)
+    }
+
+    /// 开发/测试可用不同 loopback 端口，生产默认仍固定为 3210。
+    /// 非 loopback 或非 HTTP(S) 地址一律忽略，避免测试入口扩大网络边界。
+    nonisolated static func resolveAPIBaseURL(environment: [String: String]) -> URL {
+        let fallback = URL(string: "http://127.0.0.1:3210")!
+        guard let rawValue = environment["WCG_API_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawValue.isEmpty,
+              let candidate = URL(string: rawValue),
+              ["http", "https"].contains(candidate.scheme?.lowercased() ?? ""),
+              ["127.0.0.1", "::1", "localhost"].contains(candidate.host?.lowercased() ?? "")
+        else {
+            return fallback
+        }
+        return candidate
     }
 
     /// 探测后端是否在线，在线则拉取概览数据
     func probeBackend() async {
         do {
-            let overview = try await apiClient.fetchOverview()
-            lastOverview = overview
+            try await refreshDashboard()
             backendStatus = .running
-            await refreshBackgroundTasks()
             startEventListener()
         } catch let error as URLError where error.code == .cannotConnectToHost {
             backendStatus = .stopped
@@ -54,32 +74,54 @@ final class AppModel {
         toastMessage = message
         toastTask?.cancel()
         let snapshot = message
-        toastTask = Task { [weak self] in
+        toastTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_600_000_000)
             if Task.isCancelled { return }
-            await MainActor.run {
-                if self?.toastMessage == snapshot {
-                    self?.toastMessage = nil
-                }
+            if self?.toastMessage == snapshot {
+                self?.toastMessage = nil
             }
         }
     }
 
-    /// 拉取 /api/v1/overview 原始 JSON，提取 tasks 字段更新 backgroundTasks。
-    /// OverviewData 模型不保留 tasks，这里用 JSONSerialization 直接取数组后解码。
+    /// 同一数据库只允许一个流水线长操作；页面重建不会释放这个租约。
+    func beginPipelineOperation(_ operation: String) -> Bool {
+        guard activePipelineOperation == nil else { return false }
+        activePipelineOperation = operation
+        return true
+    }
+
+    func endPipelineOperation(_ operation: String) {
+        if activePipelineOperation == operation {
+            activePipelineOperation = nil
+        }
+    }
+
+    /// 重新拉取 overview，并从同一响应更新后台任务，避免第二套原始 JSON 请求。
     func refreshBackgroundTasks() async {
-        do {
-            let url = apiClient.baseURL.appendingPathComponent("api/v1/overview")
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tasks = dict["tasks"] as? [[String: Any]] else { return }
-            let taskData = try JSONSerialization.data(withJSONObject: tasks)
-            let decoded = (try? JSONDecoder().decode([TaskInfo].self, from: taskData)) ?? []
-            await MainActor.run {
-                backgroundTasks = decoded
-            }
-        } catch {
-            // 静默失败：任务列表非关键路径
+        try? await refreshDashboard()
+    }
+
+    /// 更新概览本体后，独立补充流水线、中转和异常指标。
+    /// 任一附加指标失败都不覆盖已经成功加载的概览数据。
+    func refreshDashboard() async throws {
+        let overview = try await apiClient.fetchOverview()
+        lastOverview = overview
+        backgroundTasks = overview.tasks
+
+        async let triageTask = apiClient.fetchTriageProgress()
+        async let handoffTask = apiClient.fetchHandoff()
+        async let exceptionsTask = apiClient.fetchExceptions(limit: 200)
+
+        if let triage = try? await triageTask {
+            let fallback = lastOverview?.pendingTriage ?? 0
+            lastOverview?.pendingTriage = triage.pendingTriage ?? fallback
+        }
+        if let handoff = try? await handoffTask {
+            lastOverview?.messagePackages = handoff.publishedCount
+            lastOverview?.pendingHandoff = handoff.readyCount
+        }
+        if let exceptions = try? await exceptionsTask {
+            lastOverview?.openExceptions = exceptions.total
         }
     }
 
@@ -88,13 +130,11 @@ final class AppModel {
     func startEventListener() {
         guard listenerTask == nil else { return }
         let client = apiClient
-        listenerTask = Task { [weak self] in
+        listenerTask = Task { @MainActor [weak self] in
             for await event in client.events() {
                 if Task.isCancelled { return }
                 guard let self else { return }
-                await MainActor.run {
-                    self.handleServerEvent(event)
-                }
+                self.handleServerEvent(event)
             }
         }
     }
@@ -106,6 +146,14 @@ final class AppModel {
         var updated = [task] + backgroundTasks.filter { $0.id != task.id }
         if updated.count > 20 { updated = Array(updated.prefix(20)) }
         backgroundTasks = updated
+
+        // 终态事件是刷新概览指标的明确触发点；不使用固定轮询，且只补一
+        // 次后端快照，确保跨页任务结果能及时反映到概览和异常计数。
+        if !["queued", "pending", "running"].contains(task.status) {
+            Task { @MainActor [weak self] in
+                try? await self?.refreshDashboard()
+            }
+        }
     }
 }
 

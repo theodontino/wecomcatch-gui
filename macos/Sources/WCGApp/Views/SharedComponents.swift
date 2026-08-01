@@ -308,7 +308,7 @@ struct GlobalActivityBar: View {
                     }
                     Spacer()
                     if let progress = activity.progress {
-                        Text("\(Int(progress))%")
+                        Text("\(Int(min(1, max(0, progress)) * 100))%")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }

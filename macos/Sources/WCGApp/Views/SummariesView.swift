@@ -30,10 +30,11 @@ struct SummariesView: View {
     ]
 
     private var filtered: [SummaryTarget] {
-        targets.filter { item in
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return targets.filter { item in
             let hay = "\(item.conversationTitle ?? "") \(item.subtitle ?? "")".lowercased()
             let day = (item.lastMessageAt ?? "").prefix(10)
-            return hay.contains(query.lowercased())
+            return (normalizedQuery.isEmpty || hay.contains(normalizedQuery))
                 && (scope == "all" || (item.newMessageCount ?? 0) > 0 || (item.inScope ?? false))
                 && (fromDate.isEmpty || String(day) >= fromDate)
                 && (toDate.isEmpty || String(day) <= toDate)
@@ -254,6 +255,9 @@ struct SummariesView: View {
         .task {
             await refresh()
         }
+        .onChange(of: appModel.backgroundTasks) { _, tasks in
+            syncTask(tasks)
+        }
     }
 
     /// 拉取目标和设置
@@ -269,15 +273,19 @@ struct SummariesView: View {
                 settings = s
                 loading = false
                 // 同步当前正在运行的 summarize-batch 任务
-                if let running = appModel.backgroundTasks.first(where: { $0.command == "summarize-batch" && $0.status == "running" }) {
-                    task = running
-                }
+                syncTask(appModel.backgroundTasks)
             }
         } catch {
             await MainActor.run {
                 notify(error.localizedDescription)
                 loading = false
             }
+        }
+    }
+
+    private func syncTask(_ tasks: [TaskInfo]) {
+        if let latest = tasks.first(where: { $0.command == "summarize-batch" }) {
+            task = latest
         }
     }
 

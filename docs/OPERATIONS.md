@@ -73,7 +73,7 @@ records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
 For stable WCG v0.4.0, the recommended downstream pair is Student Track v1.0.0
-or newer. WCG v0.5.0-beta.1 must pair with Student Track v1.1.0-beta.1 for
+or newer. WCG v0.5.0-beta.2 must pair with Student Track v1.1.0-beta.1 for
 revision publishing. The handoff v1 fields, directory structure and atomic write
 order are stable across these minor releases.
 The neutral relay root defaults to
@@ -139,7 +139,16 @@ settings and Keychain entry intact.
   unfinished targets from the previous sync are resumed.
 - A conversation absent from the latest full sidebar scan is not selected.
 
-## No outbound communication
+## Guarded draft fill; no outbound communication
 
-The native helpers expose no text entry, send action, call action, reaction, or
-contact mutation. The composer and all communication controls remain prohibited.
+The archive native helpers expose no text entry, send action, call action,
+reaction, or contact mutation. After a one-time `draft-fill-v1` authorization,
+the separate draft helper may set one empty composer in a uniquely identified
+existing conversation. It never presses Send or Return and never overwrites an
+existing draft.
+
+Enable or disable the capability in **设置与隐私 → 草稿填入授权**. Once enabled,
+open **已归档会话**, select a conversation, write the draft and choose
+**填入企微（不发送）**. Keep WeCom open and unlocked. A busy control lease,
+same-title ambiguity, a stale target, a missing composer or existing composer
+content stops the operation without changing the input box.

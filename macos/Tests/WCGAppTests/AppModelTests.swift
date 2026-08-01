@@ -6,6 +6,20 @@ import XCTest
 
 final class AppModelTests: XCTestCase {
 
+    func testAPIBaseURLCanUseAlternateLoopbackPortForIsolatedSmokeTests() {
+        let url = AppModel.resolveAPIBaseURL(
+            environment: ["WCG_API_BASE_URL": "http://127.0.0.1:3211"]
+        )
+        XCTAssertEqual(url.absoluteString, "http://127.0.0.1:3211")
+    }
+
+    func testAPIBaseURLRejectsNonLoopbackOverrides() {
+        for value in ["https://example.com", "file:///tmp/backend", "not a url"] {
+            let url = AppModel.resolveAPIBaseURL(environment: ["WCG_API_BASE_URL": value])
+            XCTAssertEqual(url.absoluteString, "http://127.0.0.1:3210")
+        }
+    }
+
     override func setUp() {
         super.setUp()
         MockURLProtocol.reset()

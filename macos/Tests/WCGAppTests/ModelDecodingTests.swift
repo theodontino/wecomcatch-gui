@@ -194,7 +194,10 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(handoff.revisionCandidates.count, 1)
         XCTAssertEqual(handoff.revisionCandidates[0].packageId, "pkg-test-001")
         XCTAssertEqual(handoff.revisionCandidates[0].revisionNumber, 1)
-        XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?["messages"], "added")
+        XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?.previousMessageCount, 2)
+        XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?.currentMessageCount, 3)
+        XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?.addedMessageIds, ["msg-003"])
+        XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?.classificationChanged, true)
     }
 
     // MARK: - ExceptionsResponse 解码
@@ -281,11 +284,12 @@ final class ModelDecodingTests: XCTestCase {
         // {detail: "string"} 形式
         let error = APIError.from(statusCode: 400, data: sampleErrorStringJSON.data(using: .utf8)!)
 
-        if case let .httpError(statusCode, message, code, retryable) = error {
+        if case let .httpError(statusCode, message, code, retryable, scope) = error {
             XCTAssertEqual(statusCode, 400)
             XCTAssertEqual(message, "请求参数错误")
             XCTAssertNil(code)
             XCTAssertNil(retryable)
+            XCTAssertNil(scope)
         } else {
             XCTFail("期望 httpError，实际：\(error)")
         }
@@ -295,11 +299,12 @@ final class ModelDecodingTests: XCTestCase {
         // {detail: {code, scope, retryable, message, runId}} 形式
         let error = APIError.from(statusCode: 409, data: sampleErrorObjectJSON.data(using: .utf8)!)
 
-        if case let .httpError(statusCode, message, code, retryable) = error {
+        if case let .httpError(statusCode, message, code, retryable, scope) = error {
             XCTAssertEqual(statusCode, 409)
             XCTAssertEqual(message, "已有任务在运行")
             XCTAssertEqual(code, "pipeline_busy")
             XCTAssertEqual(retryable, true)
+            XCTAssertEqual(scope, "system")
         } else {
             XCTFail("期望 httpError，实际：\(error)")
         }
@@ -309,11 +314,12 @@ final class ModelDecodingTests: XCTestCase {
         // 无效 JSON body 应返回无 message 的 httpError
         let error = APIError.from(statusCode: 500, data: "not json".data(using: .utf8)!)
 
-        if case let .httpError(statusCode, message, code, retryable) = error {
+        if case let .httpError(statusCode, message, code, retryable, scope) = error {
             XCTAssertEqual(statusCode, 500)
             XCTAssertNil(message)
             XCTAssertNil(code)
             XCTAssertNil(retryable)
+            XCTAssertNil(scope)
         } else {
             XCTFail("期望 httpError，实际：\(error)")
         }

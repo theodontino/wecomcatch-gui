@@ -96,6 +96,7 @@ struct PipelineView: View {
     @State private var retryProgress: RetryProgressState?
     @State private var archiveMonths = 6
     @State private var retiredData: RetiredEligibilityResponse?
+    @State private var retiredError: String?
     @State private var archivingRetired = false
     @State private var rosterStatus: RosterRefreshStatus?
     @State private var modelRouting: ModelRouting = .init(primary: nil, cloudFallback: nil)
@@ -194,14 +195,17 @@ struct PipelineView: View {
         (retiredData?.items ?? []).filter { $0.eligible ?? false }
     }
 
+    private var pipelineBusy: Bool { appModel.activePipelineOperation != nil }
+
     // MARK: - 头部胶囊
 
     @ViewBuilder
     private var headerPill: some View {
         Pill(
-            text: attentionCount > 0 ? "建议先处理 \(attentionCount) 个待确认项"
-                : (ingestionCount > 0 ? "下一步：LLM 入库 \(ingestionCount) 项" : "下一步：确定性扫描"),
-            tone: attentionCount > 0 ? .amber : (ingestionCount > 0 ? .green : .blue)
+            text: pipelineBusy ? "流水线正在运行：\(appModel.activePipelineOperation ?? "处理中")"
+                : (attentionCount > 0 ? "建议先处理 \(attentionCount) 个待确认项"
+                : (ingestionCount > 0 ? "下一步：LLM 入库 \(ingestionCount) 项" : "下一步：确定性扫描")),
+            tone: pipelineBusy ? .amber : (attentionCount > 0 ? .amber : (ingestionCount > 0 ? .green : .blue))
         )
     }
 
@@ -340,13 +344,21 @@ struct PipelineView: View {
                 Spacer(minLength: 0)
             }
 
+            if let retiredError {
+                AmberBanner(
+                    text: "过去学生资格暂不可用",
+                    description: retiredError + "；先完成一次花名册扫描，流水线其他队列不受影响。",
+                    slim: true
+                )
+            }
+
             Button {
                 Task { await scanRoster() }
             } label: {
                 Text(scanningRoster ? "正在读取 ST 花名册…" : "更新花名册")
             }
             .buttonStyle(.bordered)
-            .disabled(scanningRoster || scanningQueue || running)
+            .disabled(scanningRoster || scanningQueue || running || pipelineBusy)
 
             if rosterCacheState == "stale" {
                 AmberBanner(text: "花名册快照已超过 24 小时", description: "建议更新；已有队列仍可继续处理。", slim: true)
@@ -410,7 +422,7 @@ struct PipelineView: View {
                     Text(screenProgress?.complete == true ? "再次扫描新增消息" : "开始确定性初筛")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(scanningQueue || running || scanningRoster || rosterBlocksNewQueue)
+                .disabled(scanningQueue || running || scanningRoster || pipelineBusy || rosterBlocksNewQueue)
 
                 if scanningQueue {
                     Button {
@@ -477,7 +489,7 @@ struct PipelineView: View {
                     Text("开启后连续消费完整队列，直到清空或你主动停止。").font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            .disabled(running)
+            .disabled(running || pipelineBusy)
 
             HStack(spacing: 12) {
                 Button {
@@ -486,7 +498,7 @@ struct PipelineView: View {
                     Text(continuousRun ? "开始持续筛选" : (hasMore || ingestionCount > 0 ? "继续下一批" : "当前没有待处理内容"))
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(running || scanningQueue || ingestionCount == 0)
+                .disabled(running || scanningQueue || pipelineBusy || ingestionCount == 0)
 
                 if running {
                     Button {
@@ -580,7 +592,7 @@ struct PipelineView: View {
             }
             .buttonStyle(.bordered)
             .tint(.orange)
-            .disabled(selectedRetries.isEmpty || (retryProgress.map { $0.done < $0.total } ?? false))
+            .disabled(selectedRetries.isEmpty || pipelineBusy || (retryProgress.map { $0.done < $0.total } ?? false))
         }
         .padding(10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
@@ -624,7 +636,7 @@ struct PipelineView: View {
             }
             .buttonStyle(.bordered)
             .tint(.orange)
-            .disabled(archivingRetired || eligibleRetired.isEmpty)
+            .disabled(archivingRetired || pipelineBusy || eligibleRetired.isEmpty)
 
             if !eligibleRetired.isEmpty {
                 let preview = eligibleRetired.prefix(16).map { "\($0.studentName)（最后 \(formatDateOnly($0.lastMessageAt))）" }.joined(separator: "、")
@@ -874,7 +886,14 @@ struct PipelineView: View {
     // MARK: - API 错误辅助
 
     private func errorCode(_ error: Error) -> String {
-        if case let APIError.httpError(_, _, code, _) = error { return code ?? "" }
+        guard let apiError = error as? APIError else { return "" }
+        if case let .httpError(_, _, code, _, _) = apiError { return code ?? "" }
+        return ""
+    }
+
+    private func errorScope(_ error: Error) -> String {
+        guard let apiError = error as? APIError else { return "" }
+        if case let .httpError(_, _, _, _, scope) = apiError { return scope ?? "" }
         return ""
     }
 
@@ -905,7 +924,7 @@ struct PipelineView: View {
         }
     }
 
-    // MARK: - 刷新（并发拉取 6 个接口）
+    // MARK: - 刷新（并发拉取，单项失败不清空整页）
 
     @MainActor
     private func refresh() async {
@@ -917,25 +936,37 @@ struct PipelineView: View {
             async let rosterStatusTask = appModel.apiClient.fetchRosterRefreshStatus()
             async let settingsTask = appModel.apiClient.fetchSettings()
 
-            let (segments, dir, progress, retired, rosterRefresh, settingsResponse) = try await (
-                segmentsTask, directoryTask, progressTask, retiredTask, rosterStatusTask, settingsTask
-            )
+            let segments = try? await segmentsTask
+            let dir = try? await directoryTask
+            let progress = try? await progressTask
+            let retired = try? await retiredTask
+            let rosterRefresh = try? await rosterStatusTask
+            let settingsResponse = try? await settingsTask
 
-            let profiles = settingsResponse.modelProfiles ?? []
-            let primary = profiles.first { $0.id == settingsResponse.modelAssignments?.triageProfileId }
-            let cloudFallback = profiles.first {
-                $0.id != primary?.id && $0.enabled != false && $0.location == "cloud"
+            if let segments { items = segments }
+            if let dir { directory = dir }
+            if let progress {
+                pipelineStats = progress
+                if let threshold = progress.archiveThresholdMonths { archiveMonths = threshold }
+                hasMore = (progress.pendingTriage ?? 0) > 0 || (progress.gatePending ?? 0) > 0
             }
-
-            items = segments
-            directory = dir
-            pipelineStats = progress
-            if let threshold = progress.archiveThresholdMonths { archiveMonths = threshold }
-            retiredData = retired
-            rosterStatus = rosterRefresh
-            settings = settingsResponse
-            modelRouting = ModelRouting(primary: primary, cloudFallback: cloudFallback)
-            hasMore = (progress.pendingTriage ?? 0) > 0 || (progress.gatePending ?? 0) > 0
+            if let retired {
+                retiredData = retired
+                retiredError = nil
+            } else {
+                retiredData = nil
+                retiredError = "当前没有可用的花名册快照"
+            }
+            if let rosterRefresh { rosterStatus = rosterRefresh }
+            if let settingsResponse {
+                let profiles = settingsResponse.modelProfiles ?? []
+                let primary = profiles.first { $0.id == settingsResponse.modelAssignments?.triageProfileId }
+                let cloudFallback = profiles.first {
+                    $0.id != primary?.id && $0.enabled != false && $0.location == "cloud"
+                }
+                settings = settingsResponse
+                modelRouting = ModelRouting(primary: primary, cloudFallback: cloudFallback)
+            }
 
             // attentionCount 已根据新 items 重算；align 视图无待处理项时自动切走
             if view == .align && attentionCount == 0 && !items.isEmpty {
@@ -951,6 +982,11 @@ struct PipelineView: View {
 
     @MainActor
     private func runDeterministicScreen() async {
+        guard appModel.beginPipelineOperation("roster-gate") else {
+            notify("已有流水线长任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("roster-gate") }
         let startedAt = Date()
         var page = 0
         var queued = 0
@@ -1020,6 +1056,11 @@ struct PipelineView: View {
             notify(message)
             return
         }
+        guard appModel.beginPipelineOperation("triage") else {
+            notify("已有流水线长任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("triage") }
 
         let runStartedAt = Date()
         let runContinuously = continuousRun
@@ -1032,7 +1073,7 @@ struct PipelineView: View {
         var deliveryFailed = 0
         var needsAttention = 0
         var archived = 0
-        var deliveryFailureMessage = ""
+        var deliverySystemFailureMessage = ""
 
         running = true
         view = .triage
@@ -1069,15 +1110,36 @@ struct PipelineView: View {
                     } catch {
                         deliveryFailed += 1
                         let hint = deliveryFailureHint(error.localizedDescription, code: errorCode(error))
-                        // 简化：无法从 APIError 区分 item scope，统一停止整批以保留队列
-                        deliveryFailureMessage = hint
                         ready.removeAll { $0.id == deliverable.id }
                         let elapsedSeconds = Date().timeIntervalSince(startedAt)
                         let secondsPerItem = completed > 0 ? elapsedSeconds / Double(completed) : 0
                         let remaining = pendingTriage + ready.count
+                        if errorScope(error) == "item" {
+                            // 单项契约冲突已由后端隔离；计入本次尝试并继续，
+                            // 后续刷新会把它留在异常中心供人工处理。
+                            completed += 1
+                            runProgress = RunProgressState(
+                                completed: completed, target: initialTotal, continuous: runContinuously,
+                                phase: "已隔离发布失败项，继续处理剩余队列",
+                                percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 0,
+                                remaining: remaining, readyRemaining: ready.count,
+                                enteredReview: enteredReview,
+                                deliveryFailed: deliveryFailed, needsAttention: needsAttention,
+                                archived: archived,
+                                etaSeconds: Double(remaining) * secondsPerItem,
+                                secondsPerItem: secondsPerItem,
+                                startedAt: runStartedAt
+                            )
+                            hasMore = pendingTriage > 0 || !ready.isEmpty
+                            pushActivity()
+                            continue
+                        }
+
+                        // 系统级错误必须停止，避免继续放大认证、服务或协议故障。
+                        deliverySystemFailureMessage = hint
                         runProgress = RunProgressState(
                             completed: completed, target: initialTotal, continuous: runContinuously,
-                            phase: "已安全停止：\(deliveryFailureMessage)",
+                            phase: "已安全停止：\(deliverySystemFailureMessage)",
                             percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 0,
                             remaining: remaining, readyRemaining: ready.count,
                             enteredReview: enteredReview,
@@ -1160,14 +1222,14 @@ struct PipelineView: View {
             let unresolved = items.filter {
                 ["pending_alignment", "needs_triage", "delivery_failed"].contains($0.status ?? "")
             }.count
-            if !deliveryFailureMessage.isEmpty {
-                notify("中转仓库发布失败，已立即停止；剩余队列完整保留。\(deliveryFailureMessage)")
+            if !deliverySystemFailureMessage.isEmpty {
+                notify("中转仓库发布失败，已立即停止；剩余队列完整保留。\(deliverySystemFailureMessage)")
             } else if stopRequested.value {
                 notify("已在安全检查点停止；本次处理 \(completed) 项，\(enteredReview) 项已发布到中转仓库")
             } else {
                 notify("LLM 筛选完成 \(completed) 项：\(enteredReview) 项已发布到中转仓库\(deliveryFailed > 0 ? "，\(deliveryFailed) 项发布失败" : "")")
             }
-            if unresolved > 0 && deliveryFailureMessage.isEmpty {
+            if unresolved > 0 && deliverySystemFailureMessage.isEmpty {
                 view = .align
             }
         } catch {
@@ -1259,6 +1321,11 @@ struct PipelineView: View {
 
     @MainActor
     private func retrySelected() async {
+        guard appModel.beginPipelineOperation("triage") else {
+            notify("已有流水线长任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("triage") }
         guard !selectedRetries.isEmpty else {
             notify("请先勾选要重新运行 LLM 入库的项目")
             return

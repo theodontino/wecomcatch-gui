@@ -914,6 +914,33 @@ def set_conversation_status(conversation_id: str, archive_status: str) -> None:
         )
 
 
+def get_conversation_state(conversation_id: str) -> dict:
+    """Return the latest archived identity used for guarded desktop operations."""
+    initialize()
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT id, title, subtitle, identity_hint, row_index, visible_time,
+                   unread_count_hint, is_filtered
+            FROM conversation_current_state
+            WHERE id = ?
+            """,
+            (conversation_id,),
+        ).fetchone()
+    if row is None:
+        raise ValueError("conversation not found")
+    return {
+        "id": row["id"],
+        "title": row["title"] or "",
+        "subtitle": row["subtitle"],
+        "identity_hint": row["identity_hint"],
+        "row_index": int(row["row_index"]) if row["row_index"] is not None else 0,
+        "visible_time": row["visible_time"],
+        "unread_count_hint": int(row["unread_count_hint"] or 0),
+        "is_filtered": bool(row["is_filtered"]),
+    }
+
+
 def update_conversation_row_index(conversation_id: str, row_index: int) -> None:
     now = datetime.now(timezone.utc).isoformat()
     scan_id = f"row-index-update-{datetime.now().strftime('%Y%m%d-%H%M%S')}"

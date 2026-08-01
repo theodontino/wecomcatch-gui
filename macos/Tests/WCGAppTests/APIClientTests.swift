@@ -274,10 +274,11 @@ final class APIClientTests: XCTestCase {
             _ = try await client.fetchOverview()
             XCTFail("应抛出 APIError")
         } catch let error as APIError {
-            if case let .httpError(_, message, code, retryable) = error {
+            if case let .httpError(_, message, code, retryable, scope) = error {
                 XCTAssertEqual(message, "请求参数错误")
                 XCTAssertNil(code)
                 XCTAssertNil(retryable)
+                XCTAssertNil(scope)
             } else {
                 XCTFail("期望 httpError，实际：\(error)")
             }
@@ -298,10 +299,11 @@ final class APIClientTests: XCTestCase {
             _ = try await client.fetchOverview()
             XCTFail("应抛出 APIError")
         } catch let error as APIError {
-            if case let .httpError(_, message, code, retryable) = error {
+            if case let .httpError(_, message, code, retryable, scope) = error {
                 XCTAssertEqual(message, "已有任务在运行")
                 XCTAssertEqual(code, "pipeline_busy")
                 XCTAssertEqual(retryable, true)
+                XCTAssertEqual(scope, "system")
             } else {
                 XCTFail("期望 httpError，实际：\(error)")
             }
@@ -312,7 +314,7 @@ final class APIClientTests: XCTestCase {
 
     func testErrorResponseDescription() {
         // 验证 errorDescription 拼接格式
-        let error = APIError.httpError(statusCode: 409, message: "已有任务在运行", code: "pipeline_busy", retryable: true)
+        let error = APIError.httpError(statusCode: 409, message: "已有任务在运行", code: "pipeline_busy", retryable: true, scope: "system")
         let desc = error.errorDescription ?? ""
         XCTAssertTrue(desc.contains("409"), "描述应含状态码")
         XCTAssertTrue(desc.contains("pipeline_busy"), "描述应含 code")
@@ -451,23 +453,42 @@ final class APIClientTests: XCTestCase {
 
     func testPathEncoding() async throws {
         // 验证含特殊字符的路径段被百分号编码
-        // 注意：APIClient.encoded 使用 addingPercentEncoding，appendingPathComponent 可能再次编码
-        // 这里只验证编码确实发生了（路径中不再含原始空格）
         MockURLProtocol.handler = { request in
             let body = "[]".data(using: .utf8)!
             return (makeResponse(url: request.url!), body)
         }
 
         let client = APIClient(baseURL: testBaseURL)
-        _ = try await client.fetchMessages(conversationId: "conv test 001")
+        _ = try await client.fetchMessages(conversationId: "conv test/001")
 
         let request = MockURLProtocol.receivedRequests.first
-        let url = request?.url?.absoluteString ?? ""
-        // 原始空格不应出现在 URL 中（应被编码为 %20 或 %2520 等形式）
-        XCTAssertFalse(url.contains("conv test 001"),
-                       "路径中的空格应被编码，URL=\(url)")
-        XCTAssertTrue(url.contains("conv") && url.contains("001"),
-                      "URL 应包含原始 ID 字符，URL=\(url)")
+        let encodedPath = request.flatMap { $0.url }
+            .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath }
+            ?? ""
+        XCTAssertTrue(encodedPath.contains("conv%20test%2F001"),
+                      "动态路径段应只编码一次，path=\(encodedPath)")
+        XCTAssertFalse(encodedPath.contains("%2520"), "不应出现空格二次编码")
+        XCTAssertFalse(encodedPath.contains("%252F"), "不应出现斜杠二次编码")
+    }
+
+    func testLongRunningMutationUsesExtendedTimeout() async throws {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                let body = #"{"token":"timeout-token"}"#.data(using: .utf8)!
+                return (makeResponse(url: request.url!), body)
+            }
+            if path.hasSuffix("/api/v1/triage/run") {
+                XCTAssertGreaterThanOrEqual(request.timeoutInterval, 899)
+                let body = #"{"processed":0,"segments":[],"hasMore":false,"remainingPending":0}"#.data(using: .utf8)!
+                return (makeResponse(url: request.url!), body)
+            }
+            throw URLError(.resourceUnavailable)
+        }
+
+        let client = APIClient(baseURL: testBaseURL)
+        let result = try await client.runTriage(limit: 1)
+        XCTAssertEqual(result.processed, 0)
     }
 
     // MARK: - fetchCSRF 公开方法

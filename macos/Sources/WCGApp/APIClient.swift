@@ -16,7 +16,7 @@ import Foundation
 final class APIClient {
     let baseURL: URL
 
-    /// 普通请求 session：5s 请求超时，10s 资源超时
+    /// 普通请求 session；单个请求会根据操作类型覆盖超时。
     private let session: URLSession
     /// SSE 长连接 session：5s 请求超时，无资源超时
     private let sseSession: URLSession
@@ -39,14 +39,14 @@ final class APIClient {
         self.origin = components?.url?.absoluteString ?? baseURL.absoluteString
 
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 5
-        config.timeoutIntervalForResource = 10
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 900
         config.httpShouldSetCookies = true
         config.httpCookieAcceptPolicy = .always
         self.session = URLSession(configuration: config)
 
         let sseConfig = URLSessionConfiguration.default
-        sseConfig.timeoutIntervalForRequest = 5
+        sseConfig.timeoutIntervalForRequest = 60
         sseConfig.timeoutIntervalForResource = .greatestFiniteMagnitude
         sseConfig.httpShouldSetCookies = false
         self.sseSession = URLSession(configuration: sseConfig)
@@ -91,6 +91,7 @@ final class APIClient {
         }
 
         var request = URLRequest(url: buildURL(path: path, query: query))
+        request.timeoutInterval = requestTimeout(path: path, method: method)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(origin, forHTTPHeaderField: "Origin")
@@ -129,14 +130,32 @@ final class APIClient {
 
     /// 构建带查询参数的 URL
     private func buildURL(path: String, query: [URLQueryItem]) -> URL {
-        var components = URLComponents(
-            url: baseURL.appendingPathComponent(path),
-            resolvingAgainstBaseURL: false
-        )
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        let basePath = components?.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        let childPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components?.percentEncodedPath = "/" + ([basePath, childPath]
+            .filter { !$0.isEmpty }
+            .joined(separator: "/"))
         if !query.isEmpty {
             components?.queryItems = query
         }
         return components?.url ?? baseURL
+    }
+
+    private func requestTimeout(path: String, method: String) -> TimeInterval {
+        guard method != "GET" else { return 30 }
+        let longPrefixes = [
+            "api/v1/roster-gate/run",
+            "api/v1/directory/refresh",
+            "api/v1/triage/run",
+            "api/v1/triage/archive-retired",
+            "api/v1/handoff/publish",
+            "api/v1/summaries/plan",
+            "api/v1/reports",
+            "api/v1/privacy/",
+            "api/v1/tasks/",
+        ]
+        return longPrefixes.contains(where: path.hasPrefix) ? 900 : 30
     }
 
     /// JSON 编码请求体（利用 Swift 5.7+ 隐式打开 existential）
@@ -716,7 +735,8 @@ final class APIClient {
 
     /// URL 路径段百分号编码，防止会话 ID 含特殊字符
     private func encoded(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 }
 
@@ -790,18 +810,19 @@ private struct ExceptionSegmentIdsBody: Encodable {
 
 enum APIError: LocalizedError {
     case invalidResponse
-    case httpError(statusCode: Int, message: String?, code: String?, retryable: Bool?)
+    case httpError(statusCode: Int, message: String?, code: String?, retryable: Bool?, scope: String?)
     case decodingError(Error)
 
     var errorDescription: String? {
         switch self {
         case .invalidResponse:
             return "无效响应"
-        case .httpError(let statusCode, let message, let code, let retryable):
+        case .httpError(let statusCode, let message, let code, let retryable, let scope):
             var parts = ["HTTP \(statusCode)"]
             if let code { parts.append("(\(code))") }
             if let message, !message.isEmpty { parts.append(message) }
             if let retryable, retryable { parts.append("可重试") }
+            if let scope, scope == "system" { parts.append("系统错误") }
             return parts.joined(separator: " ")
         case .decodingError(let error):
             return "数据解析失败：\(error.localizedDescription)"
@@ -811,19 +832,20 @@ enum APIError: LocalizedError {
     /// 从后端响应解析错误：统一处理 `{detail: "string"}` 与 `{detail: {code, ...}}`
     static func from(statusCode: Int, data: Data) -> APIError {
         guard let body = try? JSONDecoder().decode(ErrorBody.self, from: data) else {
-            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil)
+            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil, scope: nil)
         }
         switch body.detail {
         case .none:
-            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil)
+            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil, scope: nil)
         case .string(let message):
-            return .httpError(statusCode: statusCode, message: message, code: nil, retryable: nil)
+            return .httpError(statusCode: statusCode, message: message, code: nil, retryable: nil, scope: nil)
         case .object(let info):
             return .httpError(
                 statusCode: statusCode,
                 message: info.message,
                 code: info.code,
-                retryable: info.retryable
+                retryable: info.retryable,
+                scope: info.scope
             )
         }
     }

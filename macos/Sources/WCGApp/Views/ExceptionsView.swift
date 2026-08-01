@@ -27,9 +27,31 @@ struct ExceptionsView: View {
     private var items: [ExceptionListItem] { data?.items ?? [] }
 
     private var filtered: [ExceptionListItem] {
-        items.filter { item in
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return items.filter { item in
+            if normalizedQuery.isEmpty { return true }
             let hay = "\(item.title ?? "") \(item.conversationId ?? "") \(item.students.map { $0.name ?? "" }.joined(separator: " "))".lowercased()
-            return hay.contains(query.lowercased())
+            return hay.contains(normalizedQuery)
+        }
+    }
+
+    private var selectedItems: [ExceptionListItem] {
+        items.filter { item in
+            guard let id = item.id else { return false }
+            return selected.contains(id)
+        }
+    }
+
+    private func canApply(_ action: String) -> Bool {
+        guard !selectedItems.isEmpty else { return false }
+        return selectedItems.allSatisfy { item in
+            switch action {
+            case "defer": return item.deferrable == true
+            case "trash": return item.trashable == true
+            case "resume": return item.deferredAt != nil
+            case "restore": return item.trashedAt != nil
+            default: return false
+            }
         }
     }
 
@@ -120,7 +142,6 @@ struct ExceptionsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-
                 // 异常项列表
                 if filtered.isEmpty {
                     EmptyState(
@@ -157,23 +178,20 @@ struct ExceptionsView: View {
         Group {
             if activeCategory == "needs_human" || activeCategory == "retryable" {
                 Button("暂缓所选") { Task { await runAction("defer") } }
-                    .buttonStyle(.bordered).disabled(disabled)
+                    .buttonStyle(.bordered).disabled(disabled || !canApply("defer"))
                 Button("归档到垃圾桶") { Task { await runAction("trash") } }
-                    .buttonStyle(.borderedProminent).tint(.orange).disabled(disabled)
+                    .buttonStyle(.borderedProminent).tint(.orange).disabled(disabled || !canApply("trash"))
             } else if activeCategory == "trash" {
                 Button("撤销归档") { Task { await runAction("restore") } }
-                    .buttonStyle(.borderedProminent).disabled(disabled)
-            } else if activeCategory == "system_blocking" {
-                Button("暂缓所选") { Task { await runAction("defer") } }
-                    .buttonStyle(.bordered).disabled(disabled)
+                    .buttonStyle(.borderedProminent).disabled(disabled || !canApply("restore"))
             }
             if activeScope == "deferred" {
                 Button("恢复所选") { Task { await runAction("resume") } }
-                    .buttonStyle(.borderedProminent).disabled(disabled)
+                    .buttonStyle(.borderedProminent).disabled(disabled || !canApply("resume"))
             }
             if activeScope == "trashed" {
                 Button("恢复所选") { Task { await runAction("restore") } }
-                    .buttonStyle(.borderedProminent).disabled(disabled)
+                    .buttonStyle(.borderedProminent).disabled(disabled || !canApply("restore"))
             }
         }
     }
@@ -416,25 +434,33 @@ private struct ExceptionItemCard: View {
             // 单条操作按钮
             VStack(alignment: .trailing, spacing: 6) {
                 if !isTrashed {
-                    Button(isDeferred ? "恢复" : "暂缓") {
-                        if let id = item.id {
-                            onAction(isDeferred ? "resume" : "defer", id)
+                    if isDeferred {
+                        Button("恢复") {
+                            if let id = item.id { onAction("resume", id) }
                         }
+                        .buttonStyle(.bordered)
+                        .disabled(!busy.isEmpty)
+                    } else if item.deferrable == true {
+                        Button("暂缓") {
+                            if let id = item.id { onAction("defer", id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!busy.isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(!busy.isEmpty)
-                    Button("归档到垃圾桶") {
-                        if let id = item.id { onAction("trash", id) }
+                    if item.trashable == true {
+                        Button("归档到垃圾桶") {
+                            if let id = item.id { onAction("trash", id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .disabled(!busy.isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
-                    .disabled(!busy.isEmpty)
                 } else {
                     Button("撤销归档") {
                         if let id = item.id { onAction("restore", id) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!busy.isEmpty)
+                    .disabled(!busy.isEmpty || item.trashedAt == nil)
                 }
             }
             .frame(width: 130)

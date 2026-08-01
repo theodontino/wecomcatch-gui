@@ -50,8 +50,8 @@ struct OverviewView: View {
         ], spacing: 12) {
             MetricCard(label: "会话", value: "\(overview.conversations)", systemImage: "message")
             MetricCard(label: "消息", value: "\(overview.messages)", systemImage: "text.bubble")
-            MetricCard(label: "消息包", value: "\(overview.messagePackages)", systemImage: "box")
-            MetricCard(label: "待分诊", value: "\(overview.pendingTriage)", systemImage: "funnel", accent: overview.pendingTriage > 0 ? .orange : nil)
+            MetricCard(label: "已发布包", value: "\(overview.messagePackages)", systemImage: "box")
+            MetricCard(label: "待 LLM", value: "\(overview.pendingTriage)", systemImage: "funnel", accent: overview.pendingTriage > 0 ? .orange : nil)
             MetricCard(label: "待中转", value: "\(overview.pendingHandoff)", systemImage: "paperplane", accent: overview.pendingHandoff > 0 ? .blue : nil)
             MetricCard(label: "异常", value: "\(overview.openExceptions)", systemImage: "exclamationmark.triangle", accent: overview.openExceptions > 0 ? .red : nil)
         }

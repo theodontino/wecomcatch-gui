@@ -212,7 +212,14 @@ let sampleHandoffJSON = """
       "evidenceFingerprint": "fp-pkg-001",
       "status": "pending",
       "packageSha256": "abc123",
-      "diffSummary": {"messages": "added"},
+      "diffSummary": {
+        "previousMessageCount": 2,
+        "currentMessageCount": 3,
+        "addedMessageIds": ["msg-003"],
+        "removedMessageIds": [],
+        "timeRangeChanged": false,
+        "classificationChanged": true
+      },
       "createdAt": "2024-01-15T09:40:00Z",
       "updatedAt": "2024-01-15T09:45:00Z",
       "publishedAt": null

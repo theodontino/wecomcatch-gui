@@ -28,11 +28,11 @@ struct HandoffView: View {
                                 ProgressView().controlSize(.small).tint(.white)
                                 Text("正在发布…")
                             } else {
-                                Text(readyCount > 0 ? "发布全部待转交（\(readyCount)）" : "暂无待转交")
+                                Text(readyCount > 0 ? "发布本批（最多 200，\(readyCount)）" : "暂无待转交")
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(publishing || readyCount == 0)
+                        .disabled(publishing || publishingId != nil || readyCount == 0)
                     )
                 )
 
@@ -86,12 +86,13 @@ struct HandoffView: View {
                 if data.readyItems.isEmpty && data.packages.isEmpty {
                     EmptyState(
                         title: "中转仓库为空",
-                        body: "处理流水线完成初筛后，待发布候展会出现在这里。"
+                        body: "处理流水线完成初筛后，待发布候选会出现在这里。"
                     )
                 } else if !data.readyItems.isEmpty {
                     ReadyItemsTable(
                         items: data.readyItems,
                         publishingId: publishingId,
+                        publishing: publishing,
                         onPublish: { id in
                             Task { await publishOne(id: id) }
                         }
@@ -127,6 +128,7 @@ struct HandoffView: View {
                     items: data.revisionCandidates,
                     capabilityReady: data.revisionCapabilityReady ?? false,
                     publishingId: publishingId,
+                    publishing: publishing,
                     onPublish: { candidate in
                         Task { await publishRevision(candidate) }
                     }
@@ -183,7 +185,7 @@ struct HandoffView: View {
 
     /// 批量发布全部就绪片段
     private func publishAll() async {
-        guard !publishing else { return }
+        guard !publishing, publishingId == nil else { return }
         await MainActor.run { publishing = true }
         do {
             let result = try await appModel.apiClient.publishHandoff(segmentIds: [], limit: 200)
@@ -200,6 +202,7 @@ struct HandoffView: View {
 
     /// 发布单条片段
     private func publishOne(id: String) async {
+        guard !publishing, publishingId == nil else { return }
         await MainActor.run { publishingId = id }
         do {
             let result = try await appModel.apiClient.publishHandoffSegment(segmentId: id)
@@ -213,6 +216,7 @@ struct HandoffView: View {
 
     /// 发布修订包
     private func publishRevision(_ candidate: HandoffRevisionCandidate) async {
+        guard !publishing, publishingId == nil else { return }
         let packageId = candidate.packageId
         let fingerprint = candidate.evidenceFingerprint ?? ""
         await MainActor.run { publishingId = packageId }
@@ -235,6 +239,7 @@ struct HandoffView: View {
 private struct ReadyItemsTable: View {
     let items: [HandoffReadyItem]
     let publishingId: String?
+    let publishing: Bool
     let onPublish: (String) -> Void
 
     var body: some View {
@@ -293,7 +298,7 @@ private struct ReadyItemsTable: View {
                     .font(.caption)
             }
             .buttonStyle(.bordered)
-            .disabled(publishingId != nil)
+            .disabled(publishing || publishingId != nil)
             .frame(width: 80, alignment: .trailing)
         }
         .padding(.horizontal, 10)
@@ -312,6 +317,7 @@ private struct RevisionTable: View {
     let items: [HandoffRevisionCandidate]
     let capabilityReady: Bool
     let publishingId: String?
+    let publishing: Bool
     let onPublish: (HandoffRevisionCandidate) -> Void
 
     var body: some View {
@@ -368,7 +374,7 @@ private struct RevisionTable: View {
                     .font(.caption)
             }
             .buttonStyle(.bordered)
-            .disabled(!capabilityReady || publishingId != nil)
+            .disabled(!capabilityReady || publishing || publishingId != nil)
             .frame(width: 100, alignment: .trailing)
         }
         .padding(.horizontal, 10)
@@ -376,13 +382,13 @@ private struct RevisionTable: View {
     }
 
     private func diffSummary(_ item: HandoffRevisionCandidate) -> String {
-        let previous = item.diffSummary?["previousMessageCount"] ?? "—"
-        let current = item.diffSummary?["currentMessageCount"] ?? "—"
+        let previous = item.diffSummary?.previousMessageCount.map(String.init) ?? "—"
+        let current = item.diffSummary?.currentMessageCount.map(String.init) ?? "—"
         var parts = ["消息 \(previous) → \(current)"]
-        if let changed = item.diffSummary?["classificationChanged"], changed == "true" {
+        if item.diffSummary?.classificationChanged == true {
             parts.append("分类有变化")
         }
-        if let changed = item.diffSummary?["timeRangeChanged"], changed == "true" {
+        if item.diffSummary?.timeRangeChanged == true {
             parts.append("时间范围有变化")
         }
         return parts.joined(separator: "；")

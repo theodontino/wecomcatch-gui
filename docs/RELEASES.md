@@ -13,7 +13,7 @@ WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只�
 
 | 组件 | 版本 | 联合验证范围 |
 |---|---:|---|
-| WCG | 0.5.0-beta.1 | handoff 谱系、证据指纹、显式不可变修订发布。 |
+| WCG | 0.5.0-beta.2 | 修复 SwiftUI 主流程、异常计数与恢复，新增隔离主链和假企微 AX 烟测；handoff v1 不变。 |
 | Student Track | 1.1.0-beta.1 | `handoff-revisions-v1` 能力与 replacement/correction 消费。 |
 
 发布顺序固定为先 Student Track beta、刷新新鲜目录快照，再发布 WCG beta。稳定版前

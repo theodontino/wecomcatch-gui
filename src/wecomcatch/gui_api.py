@@ -23,9 +23,16 @@ from . import __version__
 from .config import load_config, save_conversation_filter
 from .database import status as archive_status
 from .directory import StudentTrackApiDirectoryProvider, validate_student_track_base_url
+from .drafting import (
+    DraftOperationError,
+    draft_operation_settings,
+    fill_conversation_draft,
+    save_draft_operation_settings,
+)
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
+    ExceptionActionError,
     defer_segment,
     defer_segments,
     list_exceptions,
@@ -219,6 +226,15 @@ class ApiKeyRequest(BaseModel):
     apiKey: str = Field(min_length=1, max_length=4096)
 
 
+class DraftOperationSettingsRequest(BaseModel):
+    enabled: bool
+    acknowledgeNoSendBoundary: bool = False
+
+
+class DraftFillRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+
+
 class DeleteDataRequest(BaseModel):
     confirmation: str
 
@@ -393,6 +409,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             },
             "tasks": TASKS.snapshot(),
             "safetyMode": "no_outbound_communication",
+            "draftInsertionEnabled": draft_operation_settings().get("draftInsertionEnabled", False),
             "cloudModelEnabled": bool(
                 load_settings().get("model", {}).get("cloudModelEnabled", False)
             ),
@@ -455,6 +472,38 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 (conversation_id, max(1, min(limit, 500))),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    @app.post("/api/v1/conversations/{conversation_id}/draft")
+    def fill_draft(conversation_id: str, request: DraftFillRequest):
+        try:
+            return fill_conversation_draft(conversation_id, request.text)
+        except DraftOperationError as error:
+            status = (
+                400 if error.code in {"draft_empty", "draft_invalid", "draft_too_long"} else 409
+            )
+            scope = (
+                "item"
+                if error.code
+                in {
+                    "conversation_filtered",
+                    "conversation_not_found",
+                    "conversation_identity_missing",
+                    "conversation_identity_ambiguous",
+                    "conversation_not_available",
+                    "conversation_changed",
+                    "existing_draft_present",
+                }
+                else "system"
+            )
+            raise HTTPException(
+                status,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
 
     @app.get("/api/v1/message-packages")
     def message_packages(
@@ -1273,6 +1322,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def defer_exception(segment_id: str):
         try:
             return defer_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1280,6 +1339,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def resume_exception(segment_id: str):
         try:
             return resume_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1287,6 +1356,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def trash_exception(segment_id: str):
         try:
             return trash_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1294,6 +1373,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def restore_exception(segment_id: str):
         try:
             return restore_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1301,6 +1390,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def defer_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return defer_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1308,6 +1407,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def resume_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return resume_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1315,6 +1424,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def trash_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return trash_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1322,6 +1441,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def restore_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return restore_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1454,7 +1583,26 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 "tokenConfigured": ModelKeychain("student-track-integration").exists(),
             },
             "rosterPolicy": _roster_policy(stored),
+            "operations": draft_operation_settings(stored),
         }
+
+    @app.post("/api/v1/settings/operations")
+    def save_operation_settings(request: DraftOperationSettingsRequest):
+        try:
+            return save_draft_operation_settings(
+                request.enabled,
+                acknowledge=request.acknowledgeNoSendBoundary,
+            )
+        except DraftOperationError as error:
+            raise HTTPException(
+                400,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": "system",
+                    "retryable": False,
+                },
+            ) from error
 
     @app.post("/api/v1/settings/model-profiles")
     def save_model_profile(request: ModelProfileRequest):

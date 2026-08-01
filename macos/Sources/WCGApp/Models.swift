@@ -10,19 +10,21 @@ import Foundation
 struct OverviewData: Codable {
     let conversations: Int
     let messages: Int
-    let messagePackages: Int
-    let pendingTriage: Int
-    let pendingHandoff: Int
-    let openExceptions: Int
+    var messagePackages: Int
+    var pendingTriage: Int
+    var pendingHandoff: Int
+    var openExceptions: Int
     let lastSyncAt: String?
     let safetyMode: String
     let cloudModelEnabled: Bool
+    let draftInsertionEnabled: Bool
+    let tasks: [TaskInfo]
 
     // 解码用的后端嵌套键
     private enum BackendKeys: String, CodingKey {
         case archive, candidates, sync, tasks
         case safetyMode
-        case cloudModelEnabled
+        case cloudModelEnabled, draftInsertionEnabled
     }
 
     private enum ArchiveKeys: String, CodingKey {
@@ -37,7 +39,7 @@ struct OverviewData: Codable {
     enum CodingKeys: String, CodingKey {
         case conversations, messages, messagePackages
         case pendingTriage, pendingHandoff, openExceptions
-        case lastSyncAt, safetyMode, cloudModelEnabled
+        case lastSyncAt, safetyMode, cloudModelEnabled, draftInsertionEnabled, tasks
     }
 
     init(from decoder: Decoder) throws {
@@ -64,6 +66,8 @@ struct OverviewData: Codable {
 
         safetyMode = try container.decodeIfPresent(String.self, forKey: .safetyMode) ?? ""
         cloudModelEnabled = try container.decodeIfPresent(Bool.self, forKey: .cloudModelEnabled) ?? false
+        draftInsertionEnabled = try container.decodeIfPresent(Bool.self, forKey: .draftInsertionEnabled) ?? false
+        tasks = try container.decodeIfPresent([TaskInfo].self, forKey: .tasks) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -77,6 +81,8 @@ struct OverviewData: Codable {
         try container.encodeIfPresent(lastSyncAt, forKey: .lastSyncAt)
         try container.encode(safetyMode, forKey: .safetyMode)
         try container.encode(cloudModelEnabled, forKey: .cloudModelEnabled)
+        try container.encode(draftInsertionEnabled, forKey: .draftInsertionEnabled)
+        try container.encode(tasks, forKey: .tasks)
     }
 }
 
@@ -574,10 +580,22 @@ struct HandoffRevisionCandidate: Codable {
     let evidenceFingerprint: String?
     let status: String?
     let packageSha256: String?
-    let diffSummary: [String: String]?
+    let diffSummary: HandoffRevisionDiffSummary?
     let createdAt: String?
     let updatedAt: String?
     let publishedAt: String?
+}
+
+/// `_revision_diff` contains values with different JSON types. Keeping the
+/// shape typed prevents one revision from making the whole handoff response
+/// undecodable.
+struct HandoffRevisionDiffSummary: Codable, Equatable {
+    let previousMessageCount: Int?
+    let currentMessageCount: Int?
+    let addedMessageIds: [String]?
+    let removedMessageIds: [String]?
+    let timeRangeChanged: Bool?
+    let classificationChanged: Bool?
 }
 
 /// POST /api/v1/handoff/publish 响应（批量发布）
@@ -823,6 +841,14 @@ struct SettingsResponse: Codable {
     let conversationPolicy: ConversationPolicy?
     let studentTrack: StudentTrackConfig?
     let rosterPolicy: RosterPolicy?
+    let operations: DraftOperationSettings?
+}
+
+struct DraftOperationSettings: Codable, Equatable {
+    let draftInsertionEnabled: Bool?
+    let draftAuthorizationVersion: String?
+    let draftAuthorizedAt: String?
+    let messageSendingEnabled: Bool?
 }
 
 struct ModelSettings: Codable {

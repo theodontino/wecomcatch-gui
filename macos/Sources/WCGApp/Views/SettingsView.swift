@@ -514,13 +514,14 @@ struct SettingsView: View {
         keychainConfigured = response.keychainConfigured ?? false
         // 卡片 2
         profiles = response.modelProfiles ?? []
-        if let first = profiles.first {
-            editingProfileId = first.id
-            profileName = first.name ?? ""
-            profileBaseUrl = first.baseUrl ?? ""
-            profileModel = first.model ?? ""
-            profileLocation = first.location ?? "cloud"
-            profileReasoningEffort = first.reasoningEffort ?? "auto"
+        let assignedId = response.modelAssignments?.triageProfileId
+        if let selected = profiles.first(where: { $0.id == assignedId }) ?? profiles.first {
+            editingProfileId = selected.id
+            profileName = selected.name ?? ""
+            profileBaseUrl = selected.baseUrl ?? ""
+            profileModel = selected.model ?? ""
+            profileLocation = selected.location ?? "cloud"
+            profileReasoningEffort = selected.reasoningEffort ?? "auto"
         }
         // 卡片 3
         policyEnabled = response.conversationPolicy?.enabled ?? false
@@ -582,21 +583,25 @@ struct SettingsView: View {
         guard !editingProfileId.isEmpty else { return }
         await MainActor.run { saving = true }
         do {
+            let existing = profiles.first(where: { $0.id == editingProfileId })
             let request = ModelProfileRequest(
                 id: editingProfileId,
                 name: profileName,
                 baseUrl: profileBaseUrl,
                 model: profileModel,
                 location: profileLocation,
-                enabled: true,
-                timeoutSeconds: 60,
+                enabled: existing?.enabled ?? true,
+                timeoutSeconds: existing?.timeoutSeconds ?? 60,
                 reasoningEffort: profileReasoningEffort,
                 apiKey: profileKey
             )
             _ = try await appModel.apiClient.saveModelProfile(request)
             // 设为初筛模型
             _ = try await appModel.apiClient.saveModelAssignments(
-                ModelAssignmentsRequest(triageProfileId: editingProfileId, summaryProfileId: nil)
+                ModelAssignmentsRequest(
+                    triageProfileId: editingProfileId,
+                    summaryProfileId: data?.modelAssignments?.summaryProfileId
+                )
             )
             await MainActor.run {
                 saving = false

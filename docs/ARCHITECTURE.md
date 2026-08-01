@@ -105,6 +105,22 @@ incoming message reordered the rows. Selection verifies the expected title
 before changing `AXSelected`, so a stale row cannot silently archive another
 conversation.
 
+## Guarded draft operations
+
+Draft insertion is a separate control path and never runs from archive, triage,
+summary, report, dashboard or page-load code. The persisted `draft-fill-v1`
+authorization is acknowledged once and can be disabled later. Each request takes
+the cross-profile WeCom control lease, performs a fresh guarded sidebar scan,
+rejects duplicate visible titles, selects the expected existing conversation and
+asks a dedicated native helper to set exactly one empty, writable composer.
+
+The draft body is sent to the helper over stdin. It is never placed in process
+arguments, diagnostics or task logs. The helper exposes no press, Return-key or
+send action and refuses to overwrite any existing composer value. A future
+Student Track command channel must remain a separate control-plane protocol; it
+must not change or overload immutable `wcc.student-track-file.v1` packages and
+receipts.
+
 Message capture serializes only the selected sidebar row plus the message
 table. Direction repair scans visible message pages and runs only while text
 messages with unknown direction remain. Non-text attachment placeholders do
