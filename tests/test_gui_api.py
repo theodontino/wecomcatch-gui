@@ -155,6 +155,21 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual("existing_draft_present", response.json()["detail"]["code"])
         self.assertEqual("item", response.json()["detail"]["scope"])
 
+    def test_exception_action_returns_structured_item_conflict(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        error = gui_api.ExceptionActionError("项目当前不能暂缓")
+        with patch.object(gui_api, "defer_segment", side_effect=error):
+            response = self.client.post(
+                "/api/v1/exceptions/segment-1/defer",
+                headers=headers,
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("exception_action_not_allowed", response.json()["detail"]["code"])
+        self.assertEqual("item", response.json()["detail"]["scope"])
+        self.assertFalse(response.json()["detail"]["retryable"])
+
     def test_loopback_summary_model_does_not_require_keychain_secret(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}

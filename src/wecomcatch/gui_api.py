@@ -32,6 +32,7 @@ from .drafting import (
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
+    ExceptionActionError,
     defer_segment,
     defer_segments,
     list_exceptions,
@@ -1321,6 +1322,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def defer_exception(segment_id: str):
         try:
             return defer_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1328,6 +1339,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def resume_exception(segment_id: str):
         try:
             return resume_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1335,6 +1356,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def trash_exception(segment_id: str):
         try:
             return trash_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1342,6 +1373,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def restore_exception(segment_id: str):
         try:
             return restore_segment(segment_id)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
 
@@ -1349,6 +1390,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def defer_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return defer_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1356,6 +1407,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def resume_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return resume_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1363,6 +1424,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def trash_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return trash_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
@@ -1370,6 +1441,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def restore_exceptions_bulk(request: ExceptionSegmentIdsRequest):
         try:
             return restore_segments(request.segmentIds)
+        except ExceptionActionError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": error.scope,
+                    "retryable": error.retryable,
+                },
+            ) from error
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 

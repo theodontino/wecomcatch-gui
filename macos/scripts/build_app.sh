@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MACOS_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd -- "$MACOS_ROOT/.." && pwd)"
+BUILD_ROOT="${WCG_BUILD_ROOT:-$REPO_ROOT/build/wcg-app}"
+OUTPUT_APP="${1:-$BUILD_ROOT/WCGApp.app}"
+IDENTITY="${CODESIGN_IDENTITY:--}"
+APP_VERSION="${WCG_APP_VERSION:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/pyproject.toml" | head -n 1)}"
+MARKETING_VERSION="${APP_VERSION%%-*}"
+DEFAULT_BUILD_VERSION=1
+if [[ "$APP_VERSION" =~ \.([0-9]+)$ ]]; then
+    DEFAULT_BUILD_VERSION="${BASH_REMATCH[1]}"
+fi
+APP_BUILD_VERSION="${WCG_BUILD_VERSION:-$DEFAULT_BUILD_VERSION}"
+
+if [[ -z "$APP_VERSION" || -z "$MARKETING_VERSION" ]]; then
+    echo "could not determine WCG version from pyproject.toml" >&2
+    exit 1
+fi
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "WCG .app packaging requires macOS" >&2
+    exit 2
+fi
+
+mkdir -p "$BUILD_ROOT"
+swift build \
+    --package-path "$MACOS_ROOT" \
+    --scratch-path "$BUILD_ROOT/swift-build" \
+    -c release \
+    -Xswiftc -warnings-as-errors
+
+EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -path '*/release/WCGApp' -perm -111 -print -quit)"
+if [[ ! -x "$EXECUTABLE" ]]; then
+    echo "Swift release executable was not produced" >&2
+    exit 1
+fi
+
+if [[ -e "$OUTPUT_APP" ]]; then
+    if [[ "$OUTPUT_APP" != /* ]] || [[ "$OUTPUT_APP" == "/" ]] || [[ "$OUTPUT_APP" == "$REPO_ROOT" ]]; then
+        echo "refusing to replace an unsafe app path: $OUTPUT_APP" >&2
+        exit 2
+    fi
+    find "$OUTPUT_APP" -depth -delete
+fi
+mkdir -p "$OUTPUT_APP/Contents/MacOS" "$OUTPUT_APP/Contents/Resources"
+cp "$EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/WCGApp"
+chmod +x "$OUTPUT_APP/Contents/MacOS/WCGApp"
+
+cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>WCG</string>
+    <key>CFBundleExecutable</key>
+    <string>WCGApp</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.wecomcatch.wcg</string>
+    <key>CFBundleName</key>
+    <string>WCG</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$MARKETING_VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$APP_BUILD_VERSION</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --sign "$IDENTITY" "$OUTPUT_APP"
+codesign --verify --deep --strict "$OUTPUT_APP"
+
+if [[ "$IDENTITY" == "-" ]]; then
+    echo "Built version $APP_VERSION and ad-hoc signed: $OUTPUT_APP"
+    echo "Set CODESIGN_IDENTITY to a Developer ID identity for distribution signing."
+else
+    echo "Built and signed with identity '$IDENTITY': $OUTPUT_APP"
+fi
+codesign -dv --verbose=2 "$OUTPUT_APP" 2>&1 | sed -n '1,8p'

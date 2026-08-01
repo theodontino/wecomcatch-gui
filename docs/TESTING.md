@@ -144,6 +144,26 @@ GUI 运行库可能因 SQLite WAL/启动检查而发生文件头变化，因此�
 
 只在 WCG 的 macOS 原生采集逻辑变化时手工运行，不进入普通 CI：
 
+在接触真实企业微信前，先使用 `tests/fixtures/fake_wecom`。它提供唯一应用名
+`WCGFakeWeCom`、虚构会话、宽消息表格和空白草稿输入框，但没有发送按钮、回车发送逻辑、
+网络访问或持久化。测试配置中的 `application_names` 必须只包含 `WCGFakeWeCom`。
+
+```bash
+tests/fixtures/fake_wecom/run_smoke.sh
+```
+
+这个一键烟测会在临时目录构建并启动 `WCGFakeWeCom`，读取会话和可见消息，然后验证
+`draft-fill-v1` 的首次填入、已有草稿拒绝和错误会话拒绝。它只会终止自己启动的假企微进程，
+不会触碰真实企业微信、真实数据库或真实配置。若需要手工观察窗口，也可以单独运行：
+
+```bash
+swift run --package-path tests/fixtures/fake_wecom WCGFakeWeCom
+```
+
+假企微烟测至少验证：会话与可见消息可被现有 AX helper 读取；错误会话被拒绝；空输入框可在
+`draft-fill-v1` 下填入；再次填入返回 `existing_draft_present`；结果始终为
+`message_sent=false`。假企微通过后，才考虑以下专门测试会话步骤：
+
 - 使用专门测试会话，不使用真实家长会话。
 - 验证窗口规范化后恢复原尺寸。
 - 验证扫描无变化时不进入归档任务。

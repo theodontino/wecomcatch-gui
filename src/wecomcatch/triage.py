@@ -241,6 +241,7 @@ def run_semantic_triage(
                     )
                 except HTTPError as error:
                     last_error = error
+                    error.close()
                     break
                 except (URLError, socket.timeout) as error:
                     last_error = error

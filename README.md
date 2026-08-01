@@ -8,7 +8,7 @@ WeComCatch 是一个本地优先的 macOS 企业微信文本归档与受控操�
 `wcc.student-track-file.v1` handoff 文件协议。兼容性与发布文档见
 [docs/RELEASES.md](docs/RELEASES.md)。
 
-当前开发版本为 **0.5.0-beta.1**，与 Student Track **1.1.0-beta.1** 联合验证。
+当前开发版本为 **0.5.0-beta.2**，与 Student Track **1.1.0-beta.1** 联合验证。
 0.5 在 handoff v1 不变的前提下增加证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 

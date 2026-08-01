@@ -111,6 +111,21 @@ class ExceptionCenterTest(unittest.TestCase):
         needs_human = exceptions.list_exceptions(category="needs_human", limit=200)
         self.assertEqual(1, needs_human["total"])
         self.assertEqual("seg-1", needs_human["items"][0]["id"])
+        self.assertEqual(1, needs_human["counts"]["needs_human"])
+        self.assertEqual(1, needs_human["counts"]["retryable"])
+
+    def test_list_exceptions_counts_full_scope_when_rows_are_limited(self):
+        _seed_segment("seg-1", decision="student_related", status="ready_delivery",
+                      reason_codes=["duplicate_exact_name"])
+        _seed_segment("seg-2", decision="other_important", status="needs_triage",
+                      reason_codes=["model_failed:timeout"])
+
+        result = exceptions.list_exceptions(limit=1)
+
+        self.assertEqual(2, result["total"])
+        self.assertEqual(1, len(result["items"]))
+        self.assertEqual(1, result["counts"]["needs_human"])
+        self.assertEqual(1, result["counts"]["retryable"])
 
     def test_list_exceptions_scope_excludes_trashed_and_deferred_by_default(self):
         _seed_segment("seg-active", decision="student_related", status="ready_delivery",
@@ -172,6 +187,37 @@ class ExceptionCenterTest(unittest.TestCase):
                       reason_codes=["advertising"])
         result = exceptions.trash_segments(["seg-1", "seg-missing", "seg-2"])
         self.assertEqual(2, result["updated"])
+
+    def test_actions_reject_ineligible_segment_without_mutating_it(self):
+        _seed_segment("seg-human", decision="student_related", status="ready_delivery",
+                      reason_codes=["duplicate_exact_name"])
+        with self.assertRaises(exceptions.ExceptionActionError) as raised:
+            exceptions.trash_segment("seg-human")
+        self.assertEqual("exception_action_not_allowed", raised.exception.code)
+        self.assertEqual("item", raised.exception.scope)
+        self.assertFalse(raised.exception.retryable)
+        unchanged = gui_database.get_triage_segment("seg-human")
+        self.assertEqual("ready_delivery", unchanged["status"])
+        self.assertIsNone(unchanged["trashedAt"])
+
+        _seed_segment("seg-trash", decision="low_value", status="ready_delivery",
+                      reason_codes=["advertising"])
+        exceptions.trash_segment("seg-trash")
+        with self.assertRaises(exceptions.ExceptionActionError):
+            exceptions.defer_segment("seg-trash")
+        trashed = gui_database.get_triage_segment("seg-trash")
+        self.assertEqual("archived_only", trashed["status"])
+        self.assertIsNone(trashed["deferredAt"])
+
+    def test_bulk_action_validates_before_partial_mutation(self):
+        _seed_segment("seg-valid", decision="low_value", status="ready_delivery",
+                      reason_codes=["advertising"])
+        _seed_segment("seg-invalid", decision="student_related", status="ready_delivery",
+                      reason_codes=["duplicate_exact_name"])
+        with self.assertRaises(exceptions.ExceptionActionError):
+            exceptions.trash_segments(["seg-valid", "seg-invalid"])
+        self.assertEqual("ready_delivery", gui_database.get_triage_segment("seg-valid")["status"])
+        self.assertEqual("ready_delivery", gui_database.get_triage_segment("seg-invalid")["status"])
 
     def test_unknown_segment_raises(self):
         with self.assertRaises(ValueError):
