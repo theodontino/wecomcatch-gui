@@ -138,6 +138,103 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertFalse(response.json()["messageSent"])
         fill.assert_called_once_with("chat-1", "测试草稿")
 
+    def test_preference_recovery_preview_is_read_only_and_aggregate_only(self):
+        with (
+            patch.object(gui_api, "_require_cached_directory", return_value={"students": []}),
+            patch.object(
+                gui_api,
+                "list_triage_segment_references",
+                return_value=[{"id": "segment-1"}, {"id": "segment-2"}],
+            ),
+            patch.object(
+                gui_api,
+                "_explicit_preference_recovery_candidates",
+                return_value=[{"segmentId": "segment-1"}],
+            ),
+        ):
+            response = self.client.get("/api/v1/triage/preference-recovery")
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({"archived": 2, "eligible": 1, "limit": 25}, response.json())
+
+    def test_preference_recovery_requires_exact_confirmation(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        response = self.client.post(
+            "/api/v1/triage/preference-recovery",
+            headers={"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token},
+            json={"confirmation": "yes", "limit": 25},
+        )
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("confirmation_required", response.json()["detail"])
+
+    def test_preference_recovery_reruns_model_and_publishes_review_candidate(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        package = {
+            "sourceId": "source-test",
+            "conversation": {"id": "conversation-1", "title": "合成会话"},
+            "messages": [
+                {
+                    "id": "message-1",
+                    "direction": "incoming",
+                    "sender": "合成家长",
+                    "content": "简短文字反馈即可。",
+                }
+            ],
+        }
+        target = {
+            "segmentId": "segment-1",
+            "package": package,
+            "students": [{"id": "student-1", "name": "测试学生"}],
+        }
+        model_result = {
+            "decision": "student_related",
+            "studentNames": ["测试学生"],
+            "unmatchedStudentNames": [],
+            "relevantMessageIds": ["message-1"],
+            "reasonCodes": ["feedback_category_feedback_preference"],
+        }
+        with (
+            patch.object(gui_api, "load_settings", return_value={
+                "modelProfiles": [{"id": "triage", "enabled": True}],
+                "modelAssignments": {"triageProfileId": "triage"},
+            }),
+            patch.object(gui_api, "_require_cached_directory", return_value={"students": []}),
+            patch.object(
+                gui_api,
+                "_explicit_preference_recovery_candidates",
+                side_effect=[[target], []],
+            ),
+            patch.object(gui_api, "run_semantic_triage", return_value=model_result) as triage,
+            patch.object(
+                gui_api,
+                "save_triage_segment",
+                return_value={"id": "segment-1", "status": "ready_delivery"},
+            ),
+            patch.object(
+                gui_api,
+                "publish_segment",
+                return_value={"status": "published"},
+            ) as publish,
+        ):
+            response = self.client.post(
+                "/api/v1/triage/preference-recovery",
+                headers=headers,
+                json={
+                    "confirmation": "REPROCESS_EXPLICIT_PREFERENCES",
+                    "limit": 25,
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, response.json()["attempted"])
+        self.assertEqual(1, response.json()["published"])
+        self.assertEqual(0, response.json()["unchanged"])
+        self.assertEqual(0, response.json()["remaining"])
+        triage.assert_called_once()
+        publish.assert_called_once_with("segment-1")
+
     def test_draft_endpoint_returns_structured_operation_failure(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
@@ -226,6 +323,52 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual("completed", pipeline_log["runs"][0]["status"])
         self.assertEqual("semantic_triage", pipeline_log["events"][0]["operation"])
         self.assertEqual("noop", pipeline_log["events"][0]["outcome"])
+
+    def test_single_handoff_publish_uses_targeted_revision_guard(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        with patch.object(gui_api, "detect_revision_candidates", return_value=[]), \
+             patch.object(gui_api, "handoff_overview") as overview, \
+             patch.object(
+                 gui_api,
+                 "publish_segment",
+                 return_value={"status": "published", "packageId": "segment-1"},
+             ) as publish:
+            response = self.client.post(
+                "/api/v1/handoff/publish/segment-1",
+                headers=headers,
+                json={},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("published", response.json()["status"])
+        overview.assert_not_called()
+        publish.assert_called_once_with("segment-1")
+
+    def test_explicit_batch_publish_blocks_revision_candidates_per_item(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        with patch.object(
+            gui_api,
+            "detect_revision_candidates",
+            return_value=[{"segmentId": "blocked"}],
+        ), patch.object(
+            gui_api,
+            "publish_segment",
+            return_value={"status": "published", "packageId": "normal"},
+        ) as publish:
+            response = self.client.post(
+                "/api/v1/handoff/publish",
+                headers=headers,
+                json={"segmentIds": ["blocked", "normal"]},
+            )
+
+        self.assertEqual(200, response.status_code)
+        payload = response.json()
+        self.assertEqual(1, payload["published"])
+        self.assertEqual(1, payload["failed"])
+        self.assertEqual(1, payload["blockedRevisions"])
+        self.assertEqual("normal", publish.call_args.args[0])
 
     def test_directory_endpoint_returns_missing_cache_without_contacting_student_track(self):
         with patch.object(gui_api, "_directory_provider") as provider:

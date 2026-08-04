@@ -98,6 +98,98 @@ class SemanticTriageTest(unittest.TestCase):
             "priority": "high",
         }, result["feedbackUse"])
 
+    def test_explicit_incoming_preference_answer_cannot_be_archived_as_low_value(self):
+        package = {
+            "conversation": {"id": "chat-1", "title": "张三家长"},
+            "messages": [
+                {
+                    "id": "question",
+                    "direction": "outgoing",
+                    "sender": "老师",
+                    "content": "您倾向于语音反馈还是文字反馈？",
+                },
+                {
+                    "id": "answer",
+                    "direction": "incoming",
+                    "sender": "家长",
+                    "content": "可以微信电话，简短文字反馈即可。",
+                },
+            ],
+        }
+        roster = [{"id": "s1", "name": "张三", "studentId": "001"}]
+        result = validate_triage_result({
+            "decision": "low_value",
+            "studentNames": [],
+            "relevantMessageIds": ["answer"],
+            "reasonCodes": ["generic_acknowledgement"],
+        }, package, roster, {"id": "triage", "model": "small"})
+
+        self.assertEqual("student_related", result["decision"])
+        self.assertEqual(["张三"], result["studentNames"])
+        self.assertEqual(["answer"], result["relevantMessageIds"])
+        self.assertEqual({
+            "relevant": True,
+            "category": "feedback-preference",
+            "priority": "medium",
+        }, result["feedbackUse"])
+
+    def test_preference_question_and_learning_observation_do_not_trigger_guard(self):
+        roster = [{"id": "s1", "name": "张三", "studentId": "001"}]
+        for content, direction in [
+            ("您倾向于语音反馈还是文字反馈？", "outgoing"),
+            ("我观察到孩子今天上课很专注。", "incoming"),
+            ("简短文字反馈即可。", "unknown"),
+        ]:
+            package = {
+                "conversation": {"id": "chat-1", "title": "张三家长"},
+                "messages": [{
+                    "id": "message-1",
+                    "direction": direction,
+                    "sender": "合成发送者",
+                    "content": content,
+                }],
+            }
+            result = validate_triage_result({
+                "decision": "low_value",
+                "studentNames": [],
+                "relevantMessageIds": ["message-1"],
+                "reasonCodes": ["generic_acknowledgement"],
+            }, package, roster, {"id": "triage", "model": "small"})
+            self.assertEqual("low_value", result["decision"])
+
+    def test_terse_answer_only_uses_preceding_feedback_preference_question(self):
+        roster = [{"id": "s1", "name": "张三", "studentId": "001"}]
+        for question, expected in [
+            ("反馈希望详细一点还是简短一点？", "student_related"),
+            ("下周一还是周二上课？", "low_value"),
+        ]:
+            package = {
+                "conversation": {"id": "chat-1", "title": "张三家长"},
+                "messages": [
+                    {
+                        "id": "question",
+                        "direction": "outgoing",
+                        "sender": "老师",
+                        "content": question,
+                    },
+                    {
+                        "id": "answer",
+                        "direction": "incoming",
+                        "sender": "家长",
+                        "content": "都可以。",
+                    },
+                ],
+            }
+            result = validate_triage_result({
+                "decision": "low_value",
+                "studentNames": [],
+                "relevantMessageIds": ["answer"],
+                "reasonCodes": ["generic_acknowledgement"],
+            }, package, roster, {"id": "triage", "model": "small"})
+            self.assertEqual(expected, result["decision"])
+            if expected == "student_related":
+                self.assertEqual(["answer"], result["relevantMessageIds"])
+
     def test_network_timeout_does_not_repeat_every_format_fallback(self):
         profile = {
             "id": "triage", "enabled": True,

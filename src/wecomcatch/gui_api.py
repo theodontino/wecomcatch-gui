@@ -43,6 +43,7 @@ from .exceptions import (
     trash_segment,
     trash_segments,
 )
+from .feedback_triage import explicit_feedback_preference_message_ids
 from .gui_database import (
     align_triage_segment,
     archive_retired_student_identities,
@@ -61,6 +62,7 @@ from .gui_database import (
     list_mappings,
     list_retired_student_identities,
     list_summary_reports,
+    list_triage_segment_references,
     list_triage_segments,
     load_settings,
     purge_terminal_candidates,
@@ -79,6 +81,7 @@ from .gui_database import (
 from .gui_tasks import TASKS
 from .handoff import (
     HandoffError,
+    detect_revision_candidates,
     handoff_overview,
     publish_ready,
     publish_revision,
@@ -261,6 +264,11 @@ class TriageRequest(BaseModel):
     packageIds: list[str] = Field(default_factory=list, max_length=100)
     afterWatermark: Optional[int] = Field(default=None, ge=0)
     limit: int = Field(default=100, ge=1, le=100)
+
+
+class PreferenceRecoveryRequest(BaseModel):
+    confirmation: str
+    limit: int = Field(default=25, ge=1, le=25)
 
 
 class HandoffPublishRequest(BaseModel):
@@ -589,13 +597,33 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def publish_local_handoff(request: HandoffPublishRequest):
         try:
             if request.segmentIds:
-                results = [publish_segment(segment_id) for segment_id in request.segmentIds]
+                revision_segment_ids = {
+                    item["segmentId"]
+                    for item in detect_revision_candidates(segment_ids=set(request.segmentIds))
+                }
+                results, errors = [], []
+                for segment_id in request.segmentIds:
+                    if segment_id in revision_segment_ids:
+                        errors.append(
+                            {
+                                "packageId": segment_id,
+                                "code": "revision_requires_confirmation",
+                            }
+                        )
+                        continue
+                    try:
+                        results.append(publish_segment(segment_id))
+                    except HandoffError as error:
+                        errors.append({"packageId": segment_id, "code": error.code})
                 return {
                     "published": sum(item["status"] == "published" for item in results),
                     "duplicates": sum(item["status"] == "duplicate" for item in results),
-                    "failed": 0,
+                    "failed": len(errors),
+                    "attempted": len(results) + len(errors),
+                    "blockedRevisions": len(revision_segment_ids),
+                    "remainingReady": len(list_triage_segment_references({"ready_delivery"})),
                     "items": results,
-                    "errors": [],
+                    "errors": errors,
                 }
             return publish_ready(request.limit)
         except HandoffError as error:
@@ -612,10 +640,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/handoff/publish/{segment_id}")
     def publish_local_handoff_segment(segment_id: str):
         try:
-            if any(
-                item["segmentId"] == segment_id
-                for item in handoff_overview().get("revisionCandidates") or []
-            ):
+            if detect_revision_candidates(segment_ids={segment_id}):
                 raise HandoffError(
                     "revision_requires_confirmation",
                     "changed evidence must be published through its revision candidate",
@@ -1243,6 +1268,79 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 error_code=error_code,
                 **_pipeline_run_counts(source_id),
             )
+            raise HTTPException(409, str(error)) from error
+
+    @app.get("/api/v1/triage/preference-recovery")
+    def preview_explicit_preference_recovery():
+        try:
+            snapshot = _require_cached_directory()
+            archived_total = len(list_triage_segment_references({"archived_only"}))
+            eligible = _explicit_preference_recovery_candidates(snapshot)
+            return {
+                "archived": archived_total,
+                "eligible": len(eligible),
+                "limit": 25,
+            }
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/v1/triage/preference-recovery")
+    @_exclusive_pipeline_operation
+    def recover_explicit_preferences(request: PreferenceRecoveryRequest):
+        if request.confirmation != "REPROCESS_EXPLICIT_PREFERENCES":
+            raise HTTPException(400, "confirmation_required")
+        stored = load_settings()
+        profiles = _model_profiles(stored)
+        assignments = stored.get("modelAssignments") or {}
+        profile = next(
+            (item for item in profiles if item.get("id") == assignments.get("triageProfileId")),
+            None,
+        )
+        if profile is None:
+            raise HTTPException(409, "a semantic triage model profile must be selected")
+        try:
+            snapshot = _require_cached_directory()
+            targets = _explicit_preference_recovery_candidates(snapshot)[: request.limit]
+            recovered = published = unchanged = failed = 0
+            errors = []
+            for target in targets:
+                try:
+                    result = run_semantic_triage(
+                        profile,
+                        target["package"],
+                        target["students"],
+                        fallback_profiles=profiles,
+                    )
+                    result["ambiguousNames"] = []
+                    saved = save_triage_segment(target["package"], result, snapshot)
+                    if saved["status"] == "ready_delivery":
+                        recovered += 1
+                        delivery = publish_segment(saved["id"])
+                        if delivery["status"] in {"published", "duplicate"}:
+                            published += 1
+                    elif saved["status"] == "archived_only":
+                        unchanged += 1
+                    else:
+                        failed += 1
+                except (HandoffError, RuntimeError, ValueError, sqlite3.Error) as error:
+                    failed += 1
+                    errors.append(
+                        {
+                            "segmentId": target["segmentId"],
+                            "code": getattr(error, "code", type(error).__name__),
+                        }
+                    )
+            remaining = len(_explicit_preference_recovery_candidates(snapshot))
+            return {
+                "attempted": len(targets),
+                "recovered": recovered,
+                "published": published,
+                "unchanged": unchanged,
+                "failed": failed,
+                "remaining": remaining,
+                "errors": errors,
+            }
+        except (RuntimeError, ValueError, sqlite3.Error) as error:
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/batch-status")
@@ -1973,6 +2071,47 @@ def _require_cached_directory(for_new_queue: bool = False) -> dict:
     if for_new_queue and cache["state"] == "expired":
         raise RuntimeError("roster_snapshot_expired")
     return payload
+
+
+def _explicit_preference_recovery_candidates(
+    snapshot: dict, inspection_limit: int = 5000
+) -> list[dict]:
+    """Find archived explicit preference replies that map to one current student.
+
+    This is deliberately narrower than the normal semantic pipeline: it only
+    rebuilds already archived packages, requires a direct incoming answer, and
+    requires one unambiguous student in the current roster snapshot.  The
+    caller still reruns the semantic model before publishing a handoff package.
+    """
+    eligible = []
+    references = list_triage_segment_references({"archived_only"})[: max(0, inspection_limit)]
+    for reference in references:
+        try:
+            segment = get_triage_segment(reference["id"])
+            package = load_archived_message_package(
+                segment["messageIds"], segment["conversationId"]
+            )
+        except ValueError:
+            continue
+        if not explicit_feedback_preference_message_ids(package):
+            continue
+        remembered = remembered_student_ids(
+            package["sourceId"],
+            package["conversation"]["id"],
+            package["conversation"].get("title") or "",
+            [item.get("sender") or "" for item in package.get("messages") or []],
+        )
+        candidates = exact_name_candidates(package, snapshot, remembered)
+        if len(candidates["students"]) != 1 or candidates["ambiguousNames"]:
+            continue
+        eligible.append(
+            {
+                "segmentId": segment["id"],
+                "package": package,
+                "students": candidates["students"],
+            }
+        )
+    return eligible
 
 
 def _refresh_roster() -> dict:

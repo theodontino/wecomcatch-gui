@@ -1408,6 +1408,40 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
     return output
 
 
+def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[dict]:
+    """Return the small triage index needed by handoff/revision scans.
+
+    Handoff candidate detection must not hydrate every segment's delivery ledger,
+    student links, and unmatched names once per published lineage item.  Keep
+    this query deliberately limited to the stable identity/state columns used to
+    build the in-memory revision index.
+    """
+    initialize_gui_database()
+    parameters: tuple = ()
+    where = ""
+    if statuses:
+        ordered = sorted(statuses)
+        placeholders = ",".join("?" for _ in ordered)
+        where = f" WHERE status IN ({placeholders})"
+        parameters = tuple(ordered)
+    with connect_gui() as connection:
+        rows = connection.execute(
+            "SELECT id, source_id, conversation_id, status, updated_at "
+            f"FROM triage_segments{where} ORDER BY updated_at DESC",
+            parameters,
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "sourceId": row["source_id"],
+            "conversationId": row["conversation_id"],
+            "status": row["status"],
+            "updatedAt": row["updated_at"],
+        }
+        for row in rows
+    ]
+
+
 def set_segment_exception_state(
     segment_id: str, *, deferred: Optional[bool] = None, trashed: Optional[bool] = None
 ) -> dict:

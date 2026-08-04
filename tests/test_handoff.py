@@ -10,6 +10,7 @@ from wecomcatch.handoff import (
     _valid_receipt,
     detect_revision_candidates,
     handoff_evidence_fingerprint,
+    publish_ready,
     publish_revision,
     publish_segment,
     replay_publish_delivered,
@@ -87,14 +88,12 @@ class HandoffTests(unittest.TestCase):
 
     @patch("wecomcatch.handoff.upsert_handoff_revision_candidate")
     @patch("wecomcatch.handoff.build_handoff_package")
-    @patch("wecomcatch.handoff.list_triage_segments")
-    @patch("wecomcatch.handoff.get_triage_segment")
+    @patch("wecomcatch.handoff.list_triage_segment_references")
     @patch("wecomcatch.handoff.list_handoff_lineage")
     def test_revision_detection_never_reuses_published_lineage_as_next_candidate(
         self,
         list_lineage,
-        get_segment,
-        list_segments,
+        list_references,
         build_package,
         upsert_candidate,
     ):
@@ -116,23 +115,154 @@ class HandoffTests(unittest.TestCase):
                 "evidenceFingerprint": "revision-fingerprint",
             },
         ]
-        get_segment.return_value = {
-            **segment(),
-            "id": "segment-2",
-            "status": "handoff_published",
-        }
-        list_segments.return_value = [
-            segment(),
+        list_references.return_value = [
             {
-                **segment(),
-                "id": "segment-2",
+                "id": "segment-1",
+                "sourceId": "source-1",
+                "conversationId": "conversation-1",
                 "status": "handoff_published",
+                "updatedAt": "2026-07-26T10:00:00Z",
+            },
+            {
+                "id": "segment-2",
+                "sourceId": "source-1",
+                "conversationId": "conversation-1",
+                "status": "handoff_published",
+                "updatedAt": "2026-07-26T10:01:00Z",
+            },
+        ]
+
+        self.assertEqual([], detect_revision_candidates())
+        list_references.assert_called_once()
+        build_package.assert_not_called()
+        upsert_candidate.assert_not_called()
+
+    @patch("wecomcatch.handoff.upsert_handoff_revision_candidate")
+    @patch("wecomcatch.handoff.build_handoff_package")
+    @patch("wecomcatch.handoff.list_triage_segment_references")
+    @patch("wecomcatch.handoff.list_handoff_lineage")
+    def test_revision_detection_uses_one_lightweight_index_for_matching_segment(
+        self,
+        list_lineage,
+        list_references,
+        build_package,
+        upsert_candidate,
+    ):
+        list_lineage.return_value = [{
+            "packageId": "segment-1",
+            "rootPackageId": "segment-1",
+            "parentPackageId": None,
+            "revisionNumber": 1,
+            "segmentId": "segment-1",
+            "evidenceFingerprint": "old-fingerprint",
+        }]
+        list_references.return_value = [
+            {
+                "id": "segment-1",
+                "sourceId": "source-1",
+                "conversationId": "conversation-1",
+                "status": "ready_delivery",
+                "updatedAt": "2026-07-26T10:00:00Z",
+            },
+        ]
+        current = {
+            "contractVersion": "wcc.student-track-file.v1",
+            "packageId": "segment-1",
+            "producedAt": "2026-07-26T10:00:00Z",
+            "producer": {"name": "wecomcatch", "version": "0.5.0"},
+            "source": {"id": "source-1", "watermark": 11},
+            "classification": {"worthProcessing": True, "decision": "student_related"},
+            **archived_package("message-2"),
+        }
+        build_package.return_value = current
+        upsert_candidate.return_value = {"packageId": "segment-1.r2", "segmentId": "segment-1"}
+        with tempfile.TemporaryDirectory(prefix="wcc-revision-index-") as directory:
+            package_dir = Path(directory) / "v1/packages/source-1"
+            package_dir.mkdir(parents=True)
+            previous = {
+                **current,
+                "packageId": "segment-1",
+                "messages": archived_package("message-1")["messages"],
+            }
+            (package_dir / "segment-1.json").write_text(
+                json.dumps(previous, ensure_ascii=False), encoding="utf-8"
+            )
+
+            result = detect_revision_candidates(Path(directory))
+
+        self.assertEqual("segment-1.r2", result[0]["packageId"])
+        list_references.assert_called_once()
+        build_package.assert_called_once_with("segment-1")
+        upsert_candidate.assert_called_once()
+
+    @patch("wecomcatch.handoff.upsert_handoff_revision_candidate")
+    @patch("wecomcatch.handoff.build_handoff_package")
+    @patch("wecomcatch.handoff.list_triage_segment_references")
+    @patch("wecomcatch.handoff.list_handoff_lineage")
+    def test_new_segment_in_same_conversation_is_not_a_revision(
+        self,
+        list_lineage,
+        list_references,
+        build_package,
+        upsert_candidate,
+    ):
+        list_lineage.return_value = [
+            {
+                "packageId": "segment-1",
+                "rootPackageId": "segment-1",
+                "parentPackageId": None,
+                "revisionNumber": 1,
+                "segmentId": "segment-1",
+                "evidenceFingerprint": "old-fingerprint",
+            }
+        ]
+        list_references.return_value = [
+            {
+                "id": "segment-1",
+                "sourceId": "source-1",
+                "conversationId": "conversation-1",
+                "status": "handoff_published",
+                "updatedAt": "2026-07-26T10:00:00Z",
+            },
+            {
+                "id": "segment-2",
+                "sourceId": "source-1",
+                "conversationId": "conversation-1",
+                "status": "ready_delivery",
+                "updatedAt": "2026-07-27T10:00:00Z",
             },
         ]
 
         self.assertEqual([], detect_revision_candidates())
         build_package.assert_not_called()
         upsert_candidate.assert_not_called()
+
+    @patch("wecomcatch.handoff.handoff_overview")
+    @patch("wecomcatch.handoff.publish_segment")
+    @patch("wecomcatch.handoff.list_triage_segment_references")
+    @patch("wecomcatch.handoff.detect_revision_candidates")
+    def test_publish_ready_reports_blocked_revisions_without_overview_scan(
+        self,
+        detect_candidates,
+        list_references,
+        publish_segment_mock,
+        overview,
+    ):
+        detect_candidates.return_value = [{"segmentId": "blocked"}]
+        list_references.side_effect = [
+            [{"id": "blocked"}, {"id": "normal"}],
+            [{"id": "blocked"}],
+        ]
+        publish_segment_mock.return_value = {"status": "published", "packageId": "normal"}
+
+        result = publish_ready(25)
+
+        self.assertEqual(1, result["published"])
+        self.assertEqual(1, result["attempted"])
+        self.assertEqual(1, result["blockedRevisions"])
+        self.assertEqual(1, result["remainingReady"])
+        publish_segment_mock.assert_called_once_with("normal", None)
+        overview.assert_not_called()
 
     def test_receipt_requires_the_current_package_identity_and_safe_outcome(self):
         digest = "a" * 64
