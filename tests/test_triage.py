@@ -3,6 +3,10 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+from wecomcatch.feedback_triage import (
+    feedback_preference_question_answer_pairs,
+    is_grounded_feedback_preference_answer,
+)
 from wecomcatch.triage import (
     exact_name_candidates,
     roster_whitelist_gate,
@@ -38,6 +42,38 @@ class SemanticTriageTest(unittest.TestCase):
         result = exact_name_candidates(self.package, directory)
         self.assertEqual([], result["students"])
         self.assertEqual(["张三"], result["ambiguousNames"])
+
+    def test_preference_exchange_uses_explicit_question_and_next_incoming_reply(self):
+        package = {
+            "messages": [
+                {"id": "q1", "direction": "outgoing", "content": "反馈希望详细还是简短？"},
+                {"id": "note", "direction": "outgoing", "content": "您有空再回复。"},
+                {"id": "a1", "direction": "incoming", "content": "按照孩子情况说明就好。"},
+                {"id": "later", "direction": "incoming", "content": "收到。"},
+            ]
+        }
+        self.assertEqual([("q1", "a1")], feedback_preference_question_answer_pairs(package))
+
+    def test_preference_exchange_rejects_unanchored_reply(self):
+        package = {"messages": [
+            {"id": "q1", "direction": "outgoing", "content": "下周一还是周二上课？"},
+            {"id": "a1", "direction": "incoming", "content": "都可以。"},
+        ]}
+        self.assertEqual([], feedback_preference_question_answer_pairs(package))
+
+    def test_contextual_preference_answer_gate_rejects_ack_and_unrelated_reply(self):
+        question = {"content": "能接受电话吗？反馈要详细还是简短？语音还是文字？"}
+        for content in ["收到，老师辛苦了！", "这个作业孩子不是很明白", question["content"]]:
+            self.assertFalse(is_grounded_feedback_preference_answer(question, {"content": content}))
+
+    def test_contextual_preference_answer_gate_accepts_flexible_and_numbered_reply(self):
+        question = {"content": "能接受电话吗？反馈要详细还是简短？语音还是文字？"}
+        for content in [
+            "我都可以，看老师方便",
+            "1:可以 2:详细的反馈 3:文字",
+            "有情况随时通过微信或电话反馈",
+        ]:
+            self.assertTrue(is_grounded_feedback_preference_answer(question, {"content": content}))
 
     def test_non_roster_segment_is_archived_without_model(self):
         result = roster_whitelist_gate(

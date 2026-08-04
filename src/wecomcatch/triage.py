@@ -42,6 +42,10 @@ fact with direct impact; prefer medium for useful background. When facts conflic
 retain the newest supported state and cite only the messages needed to understand it.
 Acknowledgements, thanks, scheduling, registration/payment, pickup, ordinary leave, file sending,
 group notices and greetings without a new learning fact are low_value even if a student is named.
+When an outgoing teacher message explicitly asks how the family wants to receive feedback and the
+next incoming message answers that question, classify the exchange as student_related with
+feedback_category_feedback_preference even when the answer is brief or only makes sense together
+with the question. Cite both the question and the answer so downstream extraction retains context.
 Use other_important for useful operational or system information unrelated to one student.
 studentNames may contain only exact names from the supplied roster and must never guess aliases,
 misspellings or identities. If a student is clearly mentioned but no roster candidate is supplied,

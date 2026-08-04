@@ -636,7 +636,7 @@ function Pipeline({
       const result = await api("/api/v1/triage/preference-recovery");
       setPreferenceRecovery(result);
       notify(result.eligible
-        ? `发现 ${result.eligible} 个可能被旧规则归档的明确反馈偏好回复`
+        ? `发现 ${result.eligible} 个可由明确提问与家长回复重建的反馈偏好证据对`
         : "没有发现可安全自动重筛的历史反馈偏好回复");
     } catch (error: any) {
       notify(error.message);
@@ -1289,10 +1289,10 @@ function Pipeline({
         <span>↻</span>
         <div>
           <strong>历史反馈偏好恢复</strong>
-          <p>只读预检曾被旧规则归档、且能唯一匹配当前学生的家长明确回复。确认后会重新调用筛选模型并发布中转包；Student Track 仍只生成待教师复核候选，不会直接改写反馈偏好。</p>
+          <p>只读预检曾被旧规则归档或被分段遗漏、且能唯一匹配当前学生的“老师明确提问 → 家长直接回复”证据对。确认后会重新调用筛选模型并发布中转包；关键词证据门禁会排除收悉、复制模板和转谈其他事项，Student Track 仍只生成待教师复核候选，不会直接改写反馈偏好。</p>
           <div className="button-row">
             <button className="secondary" disabled={running || recoveringPreferences} onClick={previewPreferenceRecovery}>只读预检历史回复</button>
-            {preferenceRecovery && <span className="inline-note">已归档 {preferenceRecovery.archived || 0} 项 · 可安全重筛 {preferenceRecovery.eligible || 0} 项</span>}
+            {preferenceRecovery && <span className="inline-note">归档池 {preferenceRecovery.archived || 0} 项 · 直接回复 {preferenceRecovery.directEligible || 0} 项 · 问答证据对 {preferenceRecovery.questionAnswerEligible || 0} 项 · 可安全重筛 {preferenceRecovery.eligible || 0} 项</span>}
           </div>
           {Boolean(preferenceRecovery?.eligible) && <div className="button-row">
             <input
