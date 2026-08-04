@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 from .feedback_triage import (
     CATEGORY_REASON_CODES,
     PRIORITY_REASON_CODES,
+    explicit_feedback_preference_message_ids,
     feedback_use_from_reason_codes,
 )
 from .keychain import ModelKeychain
@@ -22,6 +23,7 @@ from .openai_compat import (
 )
 
 TRIAGE_VERSION = "semantic-feedback-triage-v3"
+EXPLICIT_PREFERENCE_GUARD_VERSION = "explicit-feedback-preference-guard-v1"
 ROSTER_GATE_VERSION = "roster-whitelist-v1"
 DECISIONS = {"student_related", "other_important", "low_value", "uncertain"}
 
@@ -302,7 +304,7 @@ def validate_triage_result(
         priority_codes = [code for code in PRIORITY_REASON_CODES.values() if code in reason_codes]
         if len(category_codes) != 1 or len(priority_codes) != 1 or feedback_use is None:
             raise ValueError("student-related triage requires one feedback category and priority")
-    return {
+    validated = {
         "decision": decision,
         "studentNames": names,
         "unmatchedStudentNames": unmatched_names,
@@ -313,6 +315,27 @@ def validate_triage_result(
         "modelName": profile.get("model"),
         "feedbackUse": feedback_use,
     }
+    explicit_preference_ids = explicit_feedback_preference_message_ids(package)
+    if decision == "low_value" and len(roster_candidates) == 1 and explicit_preference_ids:
+        validated.update(
+            {
+                "decision": "student_related",
+                "studentNames": [str(roster_candidates[0].get("name") or "")],
+                "unmatchedStudentNames": [],
+                "relevantMessageIds": explicit_preference_ids,
+                "reasonCodes": [
+                    CATEGORY_REASON_CODES["feedback-preference"],
+                    PRIORITY_REASON_CODES["medium"],
+                ],
+                "classifier": f"{TRIAGE_VERSION}+{EXPLICIT_PREFERENCE_GUARD_VERSION}",
+                "feedbackUse": {
+                    "relevant": True,
+                    "category": "feedback-preference",
+                    "priority": "medium",
+                },
+            }
+        )
+    return validated
 
 
 def _uncertain(reason: str) -> dict:

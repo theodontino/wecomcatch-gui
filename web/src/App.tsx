@@ -500,6 +500,7 @@ function deliveryFailureHint(message: string, code = "") {
     invalid_batch: "这一项候选数据未通过校验，已单独隔离",
     evidence_mismatch: "这一项的模型证据与原始消息不一致，已单独隔离",
     package_conflict: "同一交接编号已存在不同证据包。为保护已交付内容，系统没有覆盖旧包；请先在 Student Track 检查原草案，如需使用当前证据请走更正包流程",
+    revision_requires_confirmation: "这一项代表已发布证据的更正，需要先在中转仓库确认更正包",
     model_not_found: "Student Track 配置的模型不存在或不可用",
     model_output_invalid: "这一项的模型结果未通过校验，已单独隔离",
     service_unavailable: "Student Track 或模型服务暂时不可用",
@@ -549,6 +550,9 @@ function Pipeline({
   const [rosterStatus, setRosterStatus] = useState<Json | null>(null);
   const [modelRouting, setModelRouting] = useState<Json | null>(null);
   const [scanningRoster, setScanningRoster] = useState(false);
+  const [preferenceRecovery, setPreferenceRecovery] = useState<Json | null>(null);
+  const [preferenceRecoveryConfirmation, setPreferenceRecoveryConfirmation] = useState("");
+  const [recoveringPreferences, setRecoveringPreferences] = useState(false);
   const stopRequested = useRef(false);
   const screenStopRequested = useRef(false);
 
@@ -613,7 +617,7 @@ function Pipeline({
       profile.id !== primary?.id && profile.enabled !== false && profile.location === "cloud"
     );
     setModelRouting({ primary, cloudFallback });
-    setHasMore((progress.pendingTriage || 0) > 0 || (progress.gatePending || 0) > 0);
+    setHasMore((progress.pendingTriage || 0) > 0 || (progress.readyDelivery || 0) > 0 || (progress.gatePending || 0) > 0);
     return segments;
   }).catch((error) => {
     notify(error.message);
@@ -626,6 +630,42 @@ function Pipeline({
       .then(setRetiredData)
       .catch((error) => notify(error.message));
   }, [archiveMonths]);
+
+  const previewPreferenceRecovery = async () => {
+    try {
+      const result = await api("/api/v1/triage/preference-recovery");
+      setPreferenceRecovery(result);
+      notify(result.eligible
+        ? `发现 ${result.eligible} 个可能被旧规则归档的明确反馈偏好回复`
+        : "没有发现可安全自动重筛的历史反馈偏好回复");
+    } catch (error: any) {
+      notify(error.message);
+    }
+  };
+
+  const recoverPreferenceReplies = async () => {
+    setRecoveringPreferences(true);
+    try {
+      const result = await api("/api/v1/triage/preference-recovery", {
+        method: "POST",
+        body: JSON.stringify({
+          confirmation: preferenceRecoveryConfirmation,
+          limit: 25,
+        }),
+      });
+      setPreferenceRecovery((current: Json | null) => ({
+        ...(current || {}),
+        eligible: result.remaining,
+      }));
+      setPreferenceRecoveryConfirmation("");
+      await refresh();
+      notify(`已重筛 ${result.attempted} 项；${result.published} 项已发布到 ST 待教师复核，${result.unchanged || 0} 项仍保持归档，${result.failed} 项需人工处理`);
+    } catch (error: any) {
+      notify(error.message);
+    } finally {
+      setRecoveringPreferences(false);
+    }
+  };
 
   const counts = useMemo(() => items.reduce((result: Record<string, number>, item) => {
     result[item.status] = (result[item.status] || 0) + 1;
@@ -715,11 +755,14 @@ function Pipeline({
     }
     const runStartedAt = new Date().toISOString();
     const runContinuously = continuousRun;
-    const chunkSize = 5;
+    const llmChunkSize = 5;
+    const deliveryChunkSize = 25;
     const batchLimit = runContinuously ? Number.POSITIVE_INFINITY : 100;
     const startedAt = Date.now();
-    let completed = 0;
+    let operations = 0;
+    let llmProcessed = 0;
     let pendingTriage = 0;
+    let readyDelivery = 0;
     let enteredReview = 0;
     let noValue = 0;
     let deliveryFailed = 0;
@@ -727,7 +770,8 @@ function Pipeline({
     let archived = 0;
     let stoppedWithoutProgress = false;
     let deliveryFailureMessage = "";
-    const attemptedDeliveries = new Set<string>();
+    let publishProcessed = 0;
+    let publishTarget = 0;
 
     setRunning(true);
     setView("triage");
@@ -735,6 +779,8 @@ function Pipeline({
     setRunProgress({
       completed: 0,
       target: 0,
+      llmProcessed: 0,
+      publishProcessed: 0,
       continuous: runContinuously,
       phase: "正在检查待入库队列",
       percent: 0,
@@ -744,146 +790,145 @@ function Pipeline({
     try {
       let latestStats: Json = await api("/api/v1/triage/progress");
       pendingTriage = Number(latestStats.pendingTriage || 0);
-      let latestItems: Json[] = await api("/api/v1/triage");
-      let ready = latestItems.filter((item: Json) =>
-        item.status === "ready_delivery"
-      );
-      const initialTotal = pendingTriage + ready.length;
+      readyDelivery = Number(latestStats.readyDelivery || 0);
+      const initialPending = pendingTriage;
 
-      while (completed < batchLimit && !stopRequested.current) {
-        const deliverable = ready.find((item: Json) => !attemptedDeliveries.has(item.id));
-        if (deliverable) {
-          attemptedDeliveries.add(deliverable.id);
-          setRunProgress((old: Json) => ({
-            ...old,
-            phase: `正在将 ${deliverable.students?.[0]?.name || "一项证据"} 发布到中转仓库`,
-          }));
-          try {
-            const delivered = await api(`/api/v1/handoff/publish/${encodeURIComponent(deliverable.id)}`, {
-              method: "POST",
-              body: "{}",
-            });
-            enteredReview += delivered.status === "published" || delivered.status === "duplicate" ? 1 : 0;
-          } catch (error: any) {
-            deliveryFailed += 1;
-            const hint = deliveryFailureHint(error.message, error.code);
-            if (error instanceof ApiFailure && error.scope === "item") {
-              completed += 1;
-              ready = ready.filter((item: Json) => item.id !== deliverable.id);
-              needsAttention += 1;
-              setRunProgress((old: Json) => ({
-                ...old,
-                completed,
-                deliveryFailed,
-                needsAttention,
-                phase: `${hint}；继续处理后续项目`,
-              }));
-              continue;
-            }
-            deliveryFailureMessage = hint;
-            const elapsedSeconds = (Date.now() - startedAt) / 1000;
-            const secondsPerItem = completed ? elapsedSeconds / completed : 0;
-            const remaining = pendingTriage + ready.length;
-            setRunProgress({
-              completed,
-              target: initialTotal,
-              continuous: runContinuously,
-              phase: `已安全停止：${deliveryFailureMessage}`,
-              percent: initialTotal ? Math.min(100, Math.round((completed / initialTotal) * 100)) : 0,
-              remaining,
-              readyRemaining: ready.length,
-              enteredReview,
-              noValue,
-              deliveryFailed,
-              needsAttention,
-              archived,
-              etaSeconds: 0,
-              secondsPerItem,
-              startedAt: runStartedAt,
-              failed: true,
-            });
-            break;
-          }
-          completed += 1;
-          ready = ready.filter((item: Json) => item.id !== deliverable.id);
-          const elapsedSeconds = (Date.now() - startedAt) / 1000;
-          const secondsPerItem = completed ? elapsedSeconds / completed : 0;
-          const remaining = pendingTriage + ready.length;
-          setRunProgress({
-            completed,
-            target: initialTotal,
-            continuous: runContinuously,
-            phase: remaining ? "已保存入库结果，继续处理" : "当前入库队列已清空",
-            percent: initialTotal ? Math.min(100, Math.round((completed / initialTotal) * 100)) : 100,
-            remaining,
-            readyRemaining: ready.length,
-            enteredReview,
-            noValue,
-            deliveryFailed,
-            needsAttention,
-            archived,
-            etaSeconds: remaining * secondsPerItem,
-            secondsPerItem,
-            startedAt: runStartedAt,
-          });
-          continue;
-        }
-
-        if (!pendingTriage) break;
-        const remainingBatchCapacity = batchLimit - completed;
-        const requestLimit = Math.min(chunkSize, pendingTriage, remainingBatchCapacity);
+      while (pendingTriage > 0 && operations < batchLimit && !stopRequested.current) {
+        const remainingBatchCapacity = batchLimit - operations;
+        const requestLimit = Math.min(llmChunkSize, pendingTriage, remainingBatchCapacity);
         setRunProgress((old: Json) => ({
           ...old,
-          completed,
-          target: initialTotal,
+          stage: "llm",
+          completed: llmProcessed,
+          target: initialPending,
+          llmProcessed,
+          publishProcessed,
           continuous: runContinuously,
-          phase: completed ? "LLM 正在继续判断反馈价值" : "LLM 正在读取已建立的初筛队列",
-          percent: initialTotal ? Math.round((completed / initialTotal) * 100) : 0,
-          remaining: pendingTriage + ready.length,
+          phase: `阶段 1/2：LLM 正在判断反馈价值（${requestLimit} 条）`,
+          percent: initialPending ? Math.round((llmProcessed / initialPending) * 100) : 100,
+          remaining: pendingTriage + readyDelivery,
+          readyRemaining: readyDelivery,
         }));
         const result = await api("/api/v1/triage/run", {
           method: "POST",
           body: JSON.stringify({ limit: requestLimit }),
         });
         const processed = Number(result.processed || 0);
+        operations += processed;
+        llmProcessed += processed;
         pendingTriage = Number(result.remainingPending ?? Math.max(0, pendingTriage - processed));
         for (const segment of result.segments || []) {
           if (segment.status === "ready_delivery") {
-            ready.push(segment);
+            readyDelivery += 1;
           } else {
-            completed += 1;
             if (segment.status === "needs_triage" || segment.status === "pending_alignment") {
               needsAttention += 1;
+            } else if (segment.status === "archived_only" || segment.status === "retired_archived") {
+              noValue += 1;
+              archived += 1;
             } else {
               archived += 1;
             }
           }
         }
-        const secondsPerItem = completed
-          ? (Date.now() - startedAt) / 1000 / completed
+        const secondsPerItem = llmProcessed
+          ? (Date.now() - startedAt) / 1000 / llmProcessed
           : Number(latestStats.baselineSecondsPerItem || 3);
-        const remaining = pendingTriage + ready.length;
+        const remaining = pendingTriage + readyDelivery;
         setRunProgress({
-          completed,
-          target: initialTotal,
+          stage: "llm",
+          completed: llmProcessed,
+          target: initialPending,
+          llmProcessed,
+          publishProcessed,
           continuous: runContinuously,
-          phase: remaining ? "LLM 判断结果已保存，继续入库" : "当前入库队列已清空",
-          percent: initialTotal ? Math.min(100, Math.round((completed / initialTotal) * 100)) : 100,
+          phase: pendingTriage ? "阶段 1/2：LLM 判断结果已保存，继续消费队列" : "阶段 1/2：LLM 判断完成",
+          percent: initialPending ? Math.min(100, Math.round((llmProcessed / initialPending) * 100)) : 100,
           remaining,
-          readyRemaining: ready.length,
+          readyRemaining: readyDelivery,
           enteredReview,
           noValue,
           deliveryFailed,
           needsAttention,
           archived,
-          etaSeconds: remaining * secondsPerItem,
+          etaSeconds: pendingTriage * secondsPerItem,
           secondsPerItem,
           startedAt: runStartedAt,
         });
-        setHasMore(pendingTriage > 0 || ready.length > 0);
+        setHasMore(pendingTriage > 0 || readyDelivery > 0);
         if (!processed) {
           stoppedWithoutProgress = true;
           break;
+        }
+      }
+
+      if (!stopRequested.current && !stoppedWithoutProgress && pendingTriage === 0) {
+        latestStats = await api("/api/v1/triage/progress");
+        readyDelivery = Number(latestStats.readyDelivery || readyDelivery);
+        publishTarget = readyDelivery;
+        while (readyDelivery > 0 && operations < batchLimit && !stopRequested.current) {
+          const remainingBatchCapacity = batchLimit - operations;
+          const requestLimit = Math.min(deliveryChunkSize, readyDelivery, remainingBatchCapacity);
+          setRunProgress((old: Json) => ({
+            ...old,
+            stage: "publish",
+            completed: publishProcessed,
+            target: publishTarget,
+            llmProcessed,
+            publishProcessed,
+            continuous: runContinuously,
+            phase: `阶段 2/2：正在批量发布中转包（${requestLimit} 条）`,
+            percent: publishTarget ? Math.round((publishProcessed / publishTarget) * 100) : 0,
+            remaining: pendingTriage + readyDelivery,
+            readyRemaining: readyDelivery,
+          }));
+          const result = await api("/api/v1/handoff/publish", {
+            method: "POST",
+            body: JSON.stringify({ limit: requestLimit }),
+          });
+          const attempted = Number(
+            result.attempted ?? Number(result.published || 0) + Number(result.duplicates || 0) + Number(result.failed || 0),
+          );
+          operations += attempted;
+          publishProcessed += attempted;
+          enteredReview += Number(result.published || 0) + Number(result.duplicates || 0);
+          deliveryFailed += Number(result.failed || 0);
+          readyDelivery = Number(result.remainingReady ?? Math.max(0, readyDelivery - attempted));
+          if (result.blockedRevisions) {
+            needsAttention += Number(result.blockedRevisions);
+          }
+          const secondsPerItem = publishProcessed
+            ? (Date.now() - startedAt) / 1000 / publishProcessed
+            : Number(latestStats.baselineSecondsPerItem || 3);
+          setRunProgress({
+            stage: "publish",
+            completed: publishProcessed,
+            target: publishTarget,
+            llmProcessed,
+            publishProcessed,
+            continuous: runContinuously,
+            phase: result.blockedRevisions && !attempted
+              ? "阶段 2/2：存在需要人工确认的更正包，已安全停止"
+              : readyDelivery ? "阶段 2/2：已保存发布结果，继续处理中转队列" : "阶段 2/2：中转发布完成",
+            percent: publishTarget ? Math.min(100, Math.round((publishProcessed / publishTarget) * 100)) : 100,
+            remaining: pendingTriage + readyDelivery,
+            readyRemaining: readyDelivery,
+            enteredReview,
+            noValue,
+            deliveryFailed,
+            needsAttention,
+            archived,
+            etaSeconds: readyDelivery * secondsPerItem,
+            secondsPerItem,
+            startedAt: runStartedAt,
+          });
+          if (!attempted) {
+            stoppedWithoutProgress = true;
+            if (result.blockedRevisions) {
+              deliveryFailureMessage = "存在需要人工确认的更正包";
+            }
+            break;
+          }
         }
       }
       const latest = await refresh();
@@ -893,11 +938,11 @@ function Pipeline({
       if (deliveryFailureMessage) {
         notify(`中转仓库发布失败，已立即停止；剩余队列完整保留。${deliveryFailureMessage}`);
       } else if (stopRequested.current) {
-        notify(`已在安全检查点停止；本次处理 ${completed} 项，${enteredReview} 项已发布到中转仓库`);
+        notify(`已在安全检查点停止；本次判断 ${llmProcessed} 项，发布 ${enteredReview} 项`);
       } else if (stoppedWithoutProgress) {
-        notify(`LLM 入库在无法继续推进的位置停止；本次处理 ${completed} 项`);
+        notify(`流水线在无法继续推进的位置停止；本次判断 ${llmProcessed} 项，发布 ${enteredReview} 项`);
       } else {
-        notify(`LLM 筛选完成 ${completed} 项：${enteredReview} 项已发布到中转仓库，${noValue} 项无需长期保留${deliveryFailed ? `，${deliveryFailed} 项发布失败` : ""}`);
+        notify(`LLM 筛选完成：判断 ${llmProcessed} 项，${enteredReview} 项已发布到中转仓库，${noValue} 项无需长期保留${deliveryFailed ? `，${deliveryFailed} 项发布失败` : ""}`);
       }
       if (unresolved && !deliveryFailureMessage) setView("align");
     } catch (error: any) {
@@ -1236,7 +1281,34 @@ function Pipeline({
           </div>
           <div className="runner-progress-top"><strong>{runProgress?.phase || "等待启动"}</strong><span>{runProgress?.percent ?? 0}%</span></div>
           <div className="progress large"><i style={{ width: `${runProgress?.percent ?? 0}%` }} /></div>
-          <div className="runner-progress-meta"><span>{runProgress?.continuous ? "本次持续筛选" : "本批完成"} <b>{runProgress?.completed || 0}</b> / {runProgress?.target || ingestionCount || 0}</span><span>{runProgress?.deliveryFailed ? `发布失败 ${runProgress.deliveryFailed} 项` : runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
+          <div className="runner-progress-meta"><span>{runProgress?.stage === "publish" ? "本阶段中转发布" : "本阶段 LLM 判断"} <b>{runProgress?.completed || 0}</b> / {runProgress?.target || ingestionCount || 0} · 模型已判断 {runProgress?.llmProcessed || 0} · 已发布 {runProgress?.enteredReview || 0}</span><span>{runProgress?.deliveryFailed ? `发布失败 ${runProgress.deliveryFailed} 项` : runProgress?.needsAttention ? `待人工 ${runProgress.needsAttention} 项` : runProgress?.secondsPerItem ? `平均 ${runProgress.secondsPerItem.toFixed(1)} 秒/项` : "启动后按实测速率更新"}</span></div>
+        </div>
+      </div>}
+
+      {view === "triage" && <div className="amber-banner slim">
+        <span>↻</span>
+        <div>
+          <strong>历史反馈偏好恢复</strong>
+          <p>只读预检曾被旧规则归档、且能唯一匹配当前学生的家长明确回复。确认后会重新调用筛选模型并发布中转包；Student Track 仍只生成待教师复核候选，不会直接改写反馈偏好。</p>
+          <div className="button-row">
+            <button className="secondary" disabled={running || recoveringPreferences} onClick={previewPreferenceRecovery}>只读预检历史回复</button>
+            {preferenceRecovery && <span className="inline-note">已归档 {preferenceRecovery.archived || 0} 项 · 可安全重筛 {preferenceRecovery.eligible || 0} 项</span>}
+          </div>
+          {Boolean(preferenceRecovery?.eligible) && <div className="button-row">
+            <input
+              aria-label="历史反馈偏好恢复确认词"
+              value={preferenceRecoveryConfirmation}
+              onChange={(event) => setPreferenceRecoveryConfirmation(event.target.value)}
+              placeholder="输入 REPROCESS_EXPLICIT_PREFERENCES"
+            />
+            <button
+              className="warning"
+              disabled={running || recoveringPreferences || preferenceRecoveryConfirmation !== "REPROCESS_EXPLICIT_PREFERENCES"}
+              onClick={recoverPreferenceReplies}
+            >
+              {recoveringPreferences ? "正在重筛与发布…" : "确认重筛最多 25 项"}
+            </button>
+          </div>}
         </div>
       </div>}
 

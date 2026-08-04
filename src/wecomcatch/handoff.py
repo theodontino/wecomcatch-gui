@@ -20,6 +20,7 @@ from .gui_database import (
     get_triage_segment,
     latest_directory_supports,
     list_handoff_lineage,
+    list_triage_segment_references,
     list_triage_segments,
     mark_handoff_revision_published,
     record_delivery,
@@ -200,63 +201,78 @@ def publish_segment(segment_id: str, root: Path | None = None) -> dict:
 
 
 def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
-    revision_segment_ids = {item["segmentId"] for item in detect_revision_candidates(root)}
-    selected = [
-        item
-        for item in list_triage_segments(status="ready_delivery")
-        if item["id"] not in revision_segment_ids
-    ][: max(1, min(limit, 200))]
+    revision_candidates = detect_revision_candidates(root)
+    revision_segment_ids = {item["segmentId"] for item in revision_candidates}
+    ready_references = list_triage_segment_references({"ready_delivery"})
+    selected = [item for item in ready_references if item["id"] not in revision_segment_ids][
+        : max(1, min(limit, 200))
+    ]
     results, errors = [], []
     for segment in selected:
         try:
             results.append(publish_segment(segment["id"], root))
         except HandoffError as error:
             errors.append({"packageId": segment["id"], "code": error.code})
+    remaining_ready = len(list_triage_segment_references({"ready_delivery"}))
+    ready_ids = {item["id"] for item in ready_references}
+    blocked_revisions = len(revision_segment_ids & ready_ids)
     return {
         "published": sum(item["status"] == "published" for item in results),
         "duplicates": sum(item["status"] == "duplicate" for item in results),
         "failed": len(errors),
+        "attempted": len(results) + len(errors),
+        "blockedRevisions": blocked_revisions,
+        "remainingReady": remaining_ready,
         "items": results,
         "errors": errors,
     }
 
 
-def detect_revision_candidates(root: Path | None = None) -> list[dict]:
+def detect_revision_candidates(
+    root: Path | None = None,
+    segment_ids: set[str] | None = None,
+) -> list[dict]:
+    """Detect changed evidence without repeatedly hydrating the whole queue.
+
+    ``segment_ids`` narrows the scan for single-item publication.  The default
+    full scan is still used by the handoff overview and batch publisher, but it
+    now builds one lightweight triage index instead of calling the full
+    ``list_triage_segments`` query once for every published lineage root.
+    """
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
     published = list_handoff_lineage("published")
     by_root: dict[str, list[dict]] = {}
     for item in published:
         by_root.setdefault(item["rootPackageId"], []).append(item)
+    revision_statuses = {"ready_delivery", "delivery_failed"}
+    # A revision is a changed re-evaluation of the same deterministic source
+    # segment. A later segment from the same conversation is new evidence with
+    # its own package ID and must not become a correction of every older package.
+    segment_references = list_triage_segment_references()
+    references_by_id = {item["id"]: item for item in segment_references}
+    target_ids = set(segment_ids or ())
+    package_cache: dict[str, dict] = {}
+    fingerprint_cache: dict[str, str] = {}
     candidates = []
     for root_package_id, items in by_root.items():
         latest = max(items, key=lambda item: item["revisionNumber"])
-        published_segment_ids = {item["segmentId"] for item in items}
         try:
-            baseline_segment = get_triage_segment(latest["segmentId"])
-            related_segments = [
-                segment
-                for segment in list_triage_segments()
-                if segment["sourceId"] == baseline_segment["sourceId"]
-                and segment["conversationId"] == baseline_segment["conversationId"]
-                and segment["status"] in {"ready_delivery", "delivery_failed", "handoff_published"}
-            ]
-            current = None
-            current_segment = None
-            current_fingerprint = latest["evidenceFingerprint"]
-            for segment in related_segments:
-                # A published segment is immutable lineage evidence, not a new
-                # candidate. Without this guard an older root can look
-                # different from the latest revision and be misread as .r3.
-                if segment["id"] in published_segment_ids:
-                    continue
-                candidate_package = build_handoff_package(segment["id"])
-                candidate_fingerprint = handoff_evidence_fingerprint(candidate_package)
-                if candidate_fingerprint != latest["evidenceFingerprint"]:
-                    current = candidate_package
-                    current_segment = segment
-                    current_fingerprint = candidate_fingerprint
-                    break
-            if current is None or current_segment is None:
+            current_segment = references_by_id.get(latest["segmentId"])
+            if (
+                current_segment is None
+                or current_segment["status"] not in revision_statuses
+                or (target_ids and current_segment["id"] not in target_ids)
+            ):
+                continue
+            segment_id = current_segment["id"]
+            if segment_id not in package_cache:
+                package_cache[segment_id] = build_handoff_package(segment_id)
+                fingerprint_cache[segment_id] = handoff_evidence_fingerprint(
+                    package_cache[segment_id]
+                )
+            current = package_cache[segment_id]
+            current_fingerprint = fingerprint_cache[segment_id]
+            if current_fingerprint == latest["evidenceFingerprint"]:
                 continue
             previous_path = (
                 root / "v1" / "packages" / current["source"]["id"] / f"{latest['packageId']}.json"
