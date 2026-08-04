@@ -14,7 +14,7 @@ WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只�
 | 组件 | 版本 | 联合验证范围 |
 |---|---:|---|
 | WCG | 0.5.0-beta.4 | 修复同会话误判修订，保留明确家长反馈偏好，并提供历史归档的确认式重筛；handoff v1 保持不变。 |
-| Student Track | 1.1.0-beta.3 | 学期名单归属、偏好候选教师复核与 `no_value` 重新分拣。 |
+| Student Track | 1.1.0-beta.4 | 学期名单归属、偏好候选教师复核、LLM 空结果的证据化兜底与 `no_value` 重新分拣。 |
 
 发布顺序固定为先 Student Track beta、刷新新鲜目录快照，再发布 WCG beta。稳定版前
 需要三次真实课后反馈和一次隔离合成修订演练；回滚 Student Track 前必须停止 WCG
