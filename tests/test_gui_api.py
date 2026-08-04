@@ -155,7 +155,13 @@ class GuiApiSecurityTest(unittest.TestCase):
             response = self.client.get("/api/v1/triage/preference-recovery")
 
         self.assertEqual(200, response.status_code)
-        self.assertEqual({"archived": 2, "eligible": 1, "limit": 25}, response.json())
+        self.assertEqual({
+            "archived": 2,
+            "eligible": 1,
+            "directEligible": 1,
+            "questionAnswerEligible": 0,
+            "limit": 25,
+        }, response.json())
 
     def test_preference_recovery_requires_exact_confirmation(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
@@ -203,7 +209,7 @@ class GuiApiSecurityTest(unittest.TestCase):
             patch.object(gui_api, "_require_cached_directory", return_value={"students": []}),
             patch.object(
                 gui_api,
-                "_explicit_preference_recovery_candidates",
+                "_preference_recovery_candidates",
                 side_effect=[[target], []],
             ),
             patch.object(gui_api, "run_semantic_triage", return_value=model_result) as triage,

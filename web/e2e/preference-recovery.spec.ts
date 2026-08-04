@@ -24,7 +24,7 @@ test("历史反馈偏好只读预检后才允许显式确认重筛", async ({ pa
   }));
   await page.route("**/api/v1/triage/preference-recovery", async (route) => {
     if (route.request().method() === "GET") {
-      await route.fulfill({ json: { archived: 120, eligible: 4, limit: 25 } });
+      await route.fulfill({ json: { archived: 120, eligible: 4, directEligible: 1, questionAnswerEligible: 3, limit: 25 } });
       return;
     }
     await route.fulfill({
@@ -37,7 +37,7 @@ test("历史反馈偏好只读预检后才允许显式确认重筛", async ({ pa
   await page.getByRole("button", { name: /02.*LLM 筛选/ }).click();
   await page.getByRole("button", { name: "只读预检历史回复" }).click();
 
-  await expect(page.getByText("已归档 120 项 · 可安全重筛 4 项")).toBeVisible();
+  await expect(page.getByText("归档池 120 项 · 直接回复 1 项 · 问答证据对 3 项 · 可安全重筛 4 项")).toBeVisible();
   const confirmation = page.getByLabel("历史反馈偏好恢复确认词");
   const recover = page.getByRole("button", { name: "确认重筛最多 25 项" });
   await expect(recover).toBeDisabled();

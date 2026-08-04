@@ -43,7 +43,12 @@ from .exceptions import (
     trash_segment,
     trash_segments,
 )
-from .feedback_triage import explicit_feedback_preference_message_ids
+from .feedback_triage import (
+    explicit_feedback_preference_message_ids,
+    feedback_preference_question_answer_pairs,
+    feedback_use_from_reason_codes,
+    is_grounded_feedback_preference_answer,
+)
 from .gui_database import (
     align_triage_segment,
     archive_retired_student_identities,
@@ -1275,10 +1280,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             snapshot = _require_cached_directory()
             archived_total = len(list_triage_segment_references({"archived_only"}))
-            eligible = _explicit_preference_recovery_candidates(snapshot)
+            direct = _explicit_preference_recovery_candidates(snapshot)
+            exchanges = _question_answer_preference_recovery_candidates(snapshot)
+            eligible = _merge_preference_recovery_candidates(direct, exchanges)
             return {
                 "archived": archived_total,
                 "eligible": len(eligible),
+                "directEligible": len(direct),
+                "questionAnswerEligible": len(exchanges),
                 "limit": 25,
             }
         except (RuntimeError, ValueError, sqlite3.Error) as error:
@@ -1300,7 +1309,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(409, "a semantic triage model profile must be selected")
         try:
             snapshot = _require_cached_directory()
-            targets = _explicit_preference_recovery_candidates(snapshot)[: request.limit]
+            targets = _preference_recovery_candidates(snapshot)[: request.limit]
             recovered = published = unchanged = failed = 0
             errors = []
             for target in targets:
@@ -1312,6 +1321,23 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                         fallback_profiles=profiles,
                     )
                     result["ambiguousNames"] = []
+                    feedback_use = feedback_use_from_reason_codes(
+                        result.get("reasonCodes") or [], result.get("decision") or ""
+                    )
+                    if target.get("kind") == "question_answer":
+                        if (
+                            not feedback_use
+                            or feedback_use.get("category") != "feedback-preference"
+                        ):
+                            unchanged += 1
+                            continue
+                        # The exchange was reconstructed from one confirmed current-roster
+                        # identity. Preserve both sides so ST can interpret a terse answer.
+                        result["studentNames"] = [target["students"][0]["name"]]
+                        result["unmatchedStudentNames"] = []
+                        result["relevantMessageIds"] = [
+                            item["id"] for item in target["package"].get("messages") or []
+                        ]
                     saved = save_triage_segment(target["package"], result, snapshot)
                     if saved["status"] == "ready_delivery":
                         recovered += 1
@@ -1330,7 +1356,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                             "code": getattr(error, "code", type(error).__name__),
                         }
                     )
-            remaining = len(_explicit_preference_recovery_candidates(snapshot))
+            remaining = len(_preference_recovery_candidates(snapshot))
             return {
                 "attempted": len(targets),
                 "recovered": recovered,
@@ -2107,11 +2133,109 @@ def _explicit_preference_recovery_candidates(
         eligible.append(
             {
                 "segmentId": segment["id"],
+                "kind": "direct",
                 "package": package,
                 "students": candidates["students"],
             }
         )
     return eligible
+
+
+def _question_answer_preference_recovery_candidates(snapshot: dict) -> list[dict]:
+    """Rebuild question-answer evidence pairs missed by normal segmentation.
+
+    A candidate requires one valid current-roster identity for the conversation
+    and an explicit teacher preference question.  The next incoming message is
+    included as context for the semantic model; no answer meaning is inferred
+    by this scanner.
+    """
+    current_students = {
+        str(item.get("id") or ""): item
+        for item in snapshot.get("students") or []
+        if item.get("rosterStatus") == "ACTIVE" and item.get("id")
+    }
+    if not current_students:
+        return []
+    by_conversation: dict[str, set[str]] = {}
+    with sqlite3.connect(GUI_DATABASE_PATH) as connection:
+        for conversation_id, student_id in connection.execute(
+            """SELECT conversation_id, student_id
+               FROM source_identity_mappings WHERE status='valid'"""
+        ).fetchall():
+            if student_id in current_students:
+                by_conversation.setdefault(str(conversation_id), set()).add(str(student_id))
+
+    published_preference_message_ids = set()
+    completed_fingerprints = set()
+    for segment in list_triage_segments():
+        if segment.get("status") not in {"ready_delivery", "handoff_published"}:
+            continue
+        completed_fingerprints.add(str(segment.get("fingerprint") or ""))
+        if "feedback_category_feedback_preference" in (segment.get("reasonCodes") or []):
+            published_preference_message_ids.update(
+                str(item) for item in segment.get("messageIds") or []
+            )
+
+    eligible = []
+    for conversation_id, student_ids in by_conversation.items():
+        if len(student_ids) != 1:
+            continue
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """SELECT id, direction, content
+                   FROM messages WHERE conversation_id=?
+                   ORDER BY sequence_order, sent_at, rowid""",
+                (conversation_id,),
+            ).fetchall()
+        lightweight = {"messages": [dict(row) for row in rows]}
+        for question_id, answer_id in feedback_preference_question_answer_pairs(lightweight):
+            if answer_id in published_preference_message_ids:
+                continue
+            try:
+                package = load_archived_message_package([question_id, answer_id], conversation_id)
+            except ValueError:
+                continue
+            messages = package.get("messages") or []
+            if len(messages) != 2 or not is_grounded_feedback_preference_answer(
+                messages[0], messages[1]
+            ):
+                continue
+            if package.get("fingerprint") in completed_fingerprints:
+                continue
+            student = current_students[next(iter(student_ids))]
+            eligible.append(
+                {
+                    "segmentId": package["id"],
+                    "kind": "question_answer",
+                    "package": package,
+                    "students": [student],
+                }
+            )
+    eligible.sort(
+        key=lambda item: (
+            item["package"].get("timeRange", {}).get("end") or "",
+            item["segmentId"],
+        ),
+        reverse=True,
+    )
+    return eligible
+
+
+def _merge_preference_recovery_candidates(*groups: list[dict]) -> list[dict]:
+    merged = {}
+    for group in groups:
+        for item in group:
+            fingerprint = str(item.get("package", {}).get("fingerprint") or item["segmentId"])
+            merged.setdefault(fingerprint, item)
+    return list(merged.values())
+
+
+def _preference_recovery_candidates(snapshot: dict) -> list[dict]:
+    return _merge_preference_recovery_candidates(
+        _explicit_preference_recovery_candidates(snapshot),
+        _question_answer_preference_recovery_candidates(snapshot),
+    )
 
 
 def _refresh_roster() -> dict:

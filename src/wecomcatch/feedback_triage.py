@@ -115,6 +115,14 @@ _TERSE_PREFERENCE_ANSWER = re.compile(
     r"微信(?:即可|方便|为主|优先)?|电话(?:即可|方便|为主|优先)?)"
     r"[。.!！~～]*$"
 )
+_FLEXIBLE_PREFERENCE_ANSWER = re.compile(
+    r"(?:我)?都(?:可|可以|行|能接受)|均可|怎么方便怎么来|看老师方便|"
+    r"反馈方式.{0,8}都能接受|随时.{0,16}(?:微信|电话).{0,16}反馈|"
+    r"(?:微信|电话).{0,16}随时.{0,16}(?:反馈|沟通)"
+)
+_ACKNOWLEDGEMENT_ONLY = re.compile(
+    r"^(?:收到|好的|好哒|谢谢|感谢|辛苦了|老师辛苦了|收到老师辛苦了)[！!。.\s～~]*$"
+)
 
 
 def explicit_feedback_preference_message_ids(package: dict) -> list[str]:
@@ -147,6 +155,59 @@ def explicit_feedback_preference_message_ids(package: dict) -> list[str]:
             continue
         message_ids.append(message_id)
     return list(dict.fromkeys(message_ids))
+
+
+def feedback_preference_question_answer_pairs(package: dict) -> list[tuple[str, str]]:
+    """Find direct replies to an explicit teacher feedback-preference question.
+
+    The answer text is deliberately not classified here.  This helper only
+    reconstructs a narrow, auditable conversational unit for semantic triage:
+    one explicit outgoing question followed by the next non-empty incoming
+    message.  Ordinary conversations without that question anchor never enter
+    preference recovery.
+    """
+    pairs = []
+    pending_question_id = ""
+    for message in package.get("messages") or []:
+        direction = str(message.get("direction") or "").lower()
+        content = re.sub(r"\s+", "", str(message.get("content") or ""))
+        message_id = str(message.get("id") or "")
+        if direction == "outgoing":
+            if content and message_id and _FEEDBACK_PREFERENCE_QUESTION.search(content):
+                pending_question_id = message_id
+            continue
+        if direction != "incoming" or not content or not message_id:
+            continue
+        if pending_question_id:
+            pairs.append((pending_question_id, message_id))
+            pending_question_id = ""
+    return list(dict.fromkeys(pairs))
+
+
+def is_grounded_feedback_preference_answer(question: dict, answer: dict) -> bool:
+    """Conservative evidence gate before a contextual reply reaches the LLM."""
+    question_text = re.sub(r"\s+", "", str(question.get("content") or ""))
+    answer_text = re.sub(r"\s+", "", str(answer.get("content") or ""))
+    if (
+        not question_text
+        or not answer_text
+        or not _FEEDBACK_PREFERENCE_QUESTION.search(question_text)
+        or _ACKNOWLEDGEMENT_ONLY.fullmatch(answer_text)
+    ):
+        return False
+    # OCR can occasionally assign a repeated teacher template to the incoming
+    # side.  A copied questionnaire is not evidence of the family's answer.
+    if "下面的信息需要您与我同步" in answer_text or answer_text == question_text:
+        return False
+    return bool(
+        _EXPLICIT_PREFERENCE_ANSWER.search(answer_text)
+        or _FLEXIBLE_PREFERENCE_ANSWER.search(answer_text)
+        or re.search(r"^(?:可以|可以的)[。！!]?(?:辛苦老师)?[。！!]?$", answer_text)
+        or re.search(r"[：:]可以(?:的)?(?:[。！!]|$)", answer_text)
+        or re.search(
+            r"(?:详细|简短|更短|文字|语音|电话|微信).{0,24}(?:反馈|均可|可以|接受)", answer_text
+        )
+    )
 
 
 def feedback_use_from_reason_codes(
