@@ -111,8 +111,14 @@ Draft insertion is a separate control path and never runs from archive, triage,
 summary, report, dashboard or page-load code. The persisted `draft-fill-v1`
 authorization is acknowledged once and can be disabled later. Each request takes
 the cross-profile WeCom control lease, performs a fresh guarded sidebar scan,
-rejects duplicate visible titles, selects the expected existing conversation and
+rejects automatic selection of duplicate visible titles, selects the expected existing conversation and
 asks a dedicated native helper to set exactly one empty, writable composer.
+
+Automatic same-title selection remains forbidden. The only fallback is an
+explicit per-action request after the teacher manually selects the intended
+conversation in WeCom; WCG rescans the live sidebar and requires exactly one
+selected row with the expected normalized title. Composer discovery retries
+only transient missing/mismatch results for a bounded interval.
 
 The draft body is sent to the helper over stdin. It is never placed in process
 arguments, diagnostics or task logs. The helper exposes no press, Return-key or

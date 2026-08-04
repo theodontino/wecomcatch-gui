@@ -136,7 +136,33 @@ class GuiApiSecurityTest(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertFalse(response.json()["messageSent"])
-        fill.assert_called_once_with("chat-1", "测试草稿")
+        fill.assert_called_once_with(
+            "chat-1", "测试草稿", use_current_selection=False
+        )
+
+    def test_draft_endpoint_forwards_explicit_current_selection_fallback(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        result = {
+            "ok": True,
+            "conversationId": "chat-1",
+            "draftLength": 4,
+            "targetVerified": True,
+            "messageSent": False,
+        }
+        with patch.object(
+            gui_api, "fill_conversation_draft", return_value=result
+        ) as fill:
+            response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={"text": "测试草稿", "useCurrentSelection": True},
+            )
+
+        self.assertEqual(200, response.status_code)
+        fill.assert_called_once_with(
+            "chat-1", "测试草稿", use_current_selection=True
+        )
 
     def test_preference_recovery_preview_is_read_only_and_aggregate_only(self):
         with (

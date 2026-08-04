@@ -241,6 +241,7 @@ class DraftOperationSettingsRequest(BaseModel):
 
 class DraftFillRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
+    useCurrentSelection: bool = False
 
 
 class DeleteDataRequest(BaseModel):
@@ -489,7 +490,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/conversations/{conversation_id}/draft")
     def fill_draft(conversation_id: str, request: DraftFillRequest):
         try:
-            return fill_conversation_draft(conversation_id, request.text)
+            return fill_conversation_draft(
+                conversation_id,
+                request.text,
+                use_current_selection=request.useCurrentSelection,
+            )
         except DraftOperationError as error:
             status = (
                 400 if error.code in {"draft_empty", "draft_invalid", "draft_too_long"} else 409
@@ -504,6 +509,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "conversation_identity_ambiguous",
                     "conversation_not_available",
                     "conversation_changed",
+                    "current_conversation_not_target",
                     "existing_draft_present",
                 }
                 else "system"

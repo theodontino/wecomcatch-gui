@@ -79,6 +79,42 @@ class DraftNativeBridgeTest(unittest.TestCase):
 
         self.assertEqual("existing_draft_present", raised.exception.code)
 
+    def test_composer_readiness_retries_only_transient_errors(self):
+        transient = drafting.DraftOperationError(
+            "composer_not_found", "not ready", retryable=True
+        )
+        with (
+            patch.object(
+                drafting,
+                "fill_current_composer",
+                side_effect=[transient, transient, {"draft_length": 4}],
+            ) as fill,
+            patch.object(drafting.time, "sleep") as sleep,
+        ):
+            result = drafting._fill_current_composer_when_ready(
+                "测试草稿", "虚构家长", ["WeCom"]
+            )
+
+        self.assertEqual(4, result["draft_length"])
+        self.assertEqual(3, fill.call_count)
+        self.assertEqual(2, sleep.call_count)
+
+    def test_composer_readiness_does_not_retry_existing_draft(self):
+        occupied = drafting.DraftOperationError(
+            "existing_draft_present", "occupied"
+        )
+        with (
+            patch.object(drafting, "fill_current_composer", side_effect=occupied) as fill,
+            patch.object(drafting.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(drafting.DraftOperationError):
+                drafting._fill_current_composer_when_ready(
+                    "测试草稿", "虚构家长", ["WeCom"]
+                )
+
+        fill.assert_called_once()
+        sleep.assert_not_called()
+
 
 class DraftWorkflowTest(unittest.TestCase):
     def test_missing_archive_target_is_an_item_error(self):
@@ -173,6 +209,76 @@ class DraftWorkflowTest(unittest.TestCase):
                 drafting.fill_conversation_draft("ax-unsafe", "测试草稿", config=config)
 
         select.assert_not_called()
+
+    def test_ambiguous_title_can_use_explicit_current_selection(self):
+        target = {
+            "id": "archived-target",
+            "title": "同名家长",
+            "subtitle": "旧预览",
+            "is_filtered": False,
+        }
+        candidates = [
+            {
+                "id": "live-a",
+                "title": "同名家长",
+                "row_index": 2,
+                "selected": False,
+                "identity_ambiguous": True,
+            },
+            {
+                "id": "live-b",
+                "title": "同名家长",
+                "row_index": 8,
+                "selected": True,
+                "identity_ambiguous": True,
+            },
+        ]
+        config = {
+            "application_names": ["WeCom"],
+            "sidebar_scan": {},
+            "conversation_navigation": {},
+        }
+        with (
+            patch.object(
+                drafting,
+                "draft_operation_settings",
+                return_value={"draftInsertionEnabled": True},
+            ),
+            patch.object(drafting, "get_conversation_state", return_value=target),
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(drafting, "scan_conversation_rows", return_value={"rows": []}),
+            patch.object(
+                drafting, "conversation_candidates_from_rows", return_value=candidates
+            ),
+            patch.object(drafting, "select_existing_conversation") as select,
+            patch.object(
+                drafting,
+                "_fill_current_composer_when_ready",
+                return_value={"draft_length": 4},
+            ) as fill,
+            patch.object(drafting.time, "sleep"),
+        ):
+            result = drafting.fill_conversation_draft(
+                "archived-target",
+                "测试草稿",
+                config=config,
+                use_current_selection=True,
+            )
+
+        select.assert_not_called()
+        fill.assert_called_once_with("测试草稿", "同名家长", ["WeCom"])
+        self.assertTrue(result["targetVerified"])
+
+    def test_current_selection_fallback_rejects_wrong_or_unselected_title(self):
+        candidates = [
+            {"title": "同名家长", "selected": False},
+            {"title": "其他会话", "selected": True},
+        ]
+
+        with self.assertRaisesRegex(drafting.DraftOperationError, "手动打开") as raised:
+            drafting._resolve_current_selection(candidates, {"title": "同名家长"})
+
+        self.assertEqual("current_conversation_not_target", raised.exception.code)
 
 
 if __name__ == "__main__":

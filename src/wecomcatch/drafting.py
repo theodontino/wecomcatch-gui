@@ -16,6 +16,8 @@ from .paths import BUILD_DIR, PROJECT_ROOT, ensure_layout
 
 DRAFT_AUTHORIZATION_VERSION = "draft-fill-v1"
 MAX_DRAFT_CHARACTERS = 5000
+DRAFT_READY_ATTEMPTS = 6
+DRAFT_READY_RETRY_SECONDS = 0.4
 NATIVE_SOURCE = PROJECT_ROOT / "native" / "AXDraft.m"
 NATIVE_BINARY = BUILD_DIR / "axdraft"
 
@@ -60,7 +62,13 @@ def save_draft_operation_settings(enabled: bool, acknowledge: bool = False) -> d
     return draft_operation_settings({"operations": value})
 
 
-def fill_conversation_draft(conversation_id: str, text: str, config: dict = None) -> dict:
+def fill_conversation_draft(
+    conversation_id: str,
+    text: str,
+    config: dict = None,
+    *,
+    use_current_selection: bool = False,
+) -> dict:
     settings = draft_operation_settings()
     if not settings["draftInsertionEnabled"]:
         raise DraftOperationError("draft_mode_disabled", "草稿操作模式尚未启用")
@@ -98,36 +106,44 @@ def fill_conversation_draft(conversation_id: str, text: str, config: dict = None
                 retryable=True,
             ) from error
         candidates = conversation_candidates_from_rows(payload)
-        try:
-            resolved = resolve_conversation_candidate(candidates, target)
-        except RuntimeError as error:
-            raise DraftOperationError(
-                "conversation_not_available",
-                "当前企微侧栏中无法安全定位该会话",
-                retryable=True,
-            ) from error
-        if resolved.get("identity_ambiguous"):
-            raise DraftOperationError(
-                "conversation_identity_ambiguous",
-                "当前侧栏存在同名会话，草稿操作已停止",
-            )
-        try:
-            select_existing_conversation(
-                int(resolved["row_index"]),
-                applications,
-                expected_title=resolved["title"],
-            )
-        except RuntimeError as error:
-            raise DraftOperationError(
-                "conversation_changed",
-                "会话在操作前发生变化，请重试",
-                retryable=True,
-            ) from error
+        if use_current_selection:
+            resolved = _resolve_current_selection(candidates, target)
+        else:
+            try:
+                resolved = resolve_conversation_candidate(candidates, target)
+            except RuntimeError as error:
+                if _same_title_candidates(candidates, target):
+                    raise DraftOperationError(
+                        "conversation_identity_ambiguous",
+                        "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                    ) from error
+                raise DraftOperationError(
+                    "conversation_not_available",
+                    "当前企微侧栏中无法安全定位该会话",
+                    retryable=True,
+                ) from error
+            if resolved.get("identity_ambiguous"):
+                raise DraftOperationError(
+                    "conversation_identity_ambiguous",
+                    "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                )
+            try:
+                select_existing_conversation(
+                    int(resolved["row_index"]),
+                    applications,
+                    expected_title=resolved["title"],
+                )
+            except RuntimeError as error:
+                raise DraftOperationError(
+                    "conversation_changed",
+                    "会话在操作前发生变化，请重试",
+                    retryable=True,
+                ) from error
         settle_seconds = float(
             (config.get("conversation_navigation") or {}).get("sidebar_settle_seconds", 0.25)
         )
         time.sleep(settle_seconds)
-        result = fill_current_composer(draft, resolved["title"], applications)
+        result = _fill_current_composer_when_ready(draft, resolved["title"], applications)
     return {
         "ok": True,
         "conversationId": conversation_id,
@@ -161,8 +177,8 @@ def fill_current_composer(text: str, expected_title: str, application_names: lis
         code = payload.get("code") or "draft_fill_failed"
         messages = {
             "existing_draft_present": "企微输入框已有未发送内容，未覆盖原草稿",
-            "composer_not_found": "未找到唯一可写的企微输入框",
-            "conversation_mismatch": "当前企微会话与目标不一致，未填入草稿",
+            "composer_not_found": "未找到唯一可写的企微输入框；请保持目标会话打开，等待聊天面板加载后重试",
+            "conversation_mismatch": "当前企微会话与目标不一致；请保持目标会话选中后重试",
             "accessibility_unavailable": "macOS 辅助功能权限不可用",
             "wecom_not_found": "企业微信未运行",
         }
@@ -172,6 +188,46 @@ def fill_current_composer(text: str, expected_title: str, application_names: lis
             retryable=code in {"composer_not_found", "conversation_mismatch"},
         )
     return payload
+
+
+def _fill_current_composer_when_ready(
+    text: str,
+    expected_title: str,
+    application_names: list,
+) -> dict:
+    """Wait briefly for WeCom's CEF conversation pane after a guarded switch."""
+    for attempt in range(DRAFT_READY_ATTEMPTS):
+        try:
+            return fill_current_composer(text, expected_title, application_names)
+        except DraftOperationError as error:
+            if error.code not in {"composer_not_found", "conversation_mismatch"}:
+                raise
+            if attempt + 1 >= DRAFT_READY_ATTEMPTS:
+                raise
+            time.sleep(DRAFT_READY_RETRY_SECONDS)
+    raise AssertionError("unreachable")
+
+
+def _same_title_candidates(candidates: list, target: dict) -> list:
+    expected = " ".join(str(target.get("title") or "").split()).casefold()
+    return [
+        candidate
+        for candidate in candidates
+        if " ".join(str(candidate.get("title") or "").split()).casefold() == expected
+    ]
+
+
+def _resolve_current_selection(candidates: list, target: dict) -> dict:
+    """Use only the live row the teacher explicitly selected for a duplicate title."""
+    same_title = _same_title_candidates(candidates, target)
+    selected = [candidate for candidate in same_title if candidate.get("selected")]
+    if len(selected) != 1:
+        raise DraftOperationError(
+            "current_conversation_not_target",
+            "请先在企微手动打开目标同名会话，并保持该会话处于选中状态",
+            retryable=True,
+        )
+    return selected[0]
 
 
 def build_draft_tool() -> Path:

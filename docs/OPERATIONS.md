@@ -145,10 +145,14 @@ The archive native helpers expose no text entry, send action, call action,
 reaction, or contact mutation. After a one-time `draft-fill-v1` authorization,
 the separate draft helper may set one empty composer in a uniquely identified
 existing conversation. It never presses Send or Return and never overwrites an
-existing draft.
+existing draft. After a guarded conversation switch, WCG retries transient
+missing/mismatch results for a short bounded interval while WeCom finishes
+loading the conversation pane.
 
 Enable or disable the capability in **设置与隐私 → 草稿填入授权**. Once enabled,
 open **已归档会话**, select a conversation, write the draft and choose
-**填入企微（不发送）**. Keep WeCom open and unlocked. A busy control lease,
-same-title ambiguity, a stale target, a missing composer or existing composer
-content stops the operation without changing the input box.
+**填入企微（不发送）**. Keep WeCom open and unlocked. A busy control lease, a
+stale target, a missing composer or existing composer content stops the
+operation without changing the input box. Same-title conversations are never
+selected by guessing: manually open the intended conversation in WeCom, keep
+it selected, then use WCG's explicit current-conversation verification action.
