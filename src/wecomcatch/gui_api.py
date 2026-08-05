@@ -23,10 +23,16 @@ from . import __version__
 from .config import load_config, save_conversation_filter
 from .database import status as archive_status
 from .directory import StudentTrackApiDirectoryProvider, validate_student_track_base_url
+from .draft_packages import (
+    DraftPackageError,
+    assert_draft_student_mapping,
+    preview_draft_package,
+)
 from .drafting import (
     DraftOperationError,
     draft_operation_settings,
     fill_conversation_draft,
+    match_recent_conversations,
     save_draft_operation_settings,
 )
 from .exceptions import (
@@ -82,6 +88,8 @@ from .gui_database import (
     start_pipeline_run,
     triage_incomplete_summary,
     update_pipeline_run,
+    valid_source_identity_mapping_count,
+    valid_source_identity_student_ids,
 )
 from .gui_tasks import TASKS
 from .handoff import (
@@ -242,6 +250,16 @@ class DraftOperationSettingsRequest(BaseModel):
 class DraftFillRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
     useCurrentSelection: bool = False
+    liveRowIndex: Optional[int] = Field(default=None, ge=0, lt=150)
+    liveExpectedSubtitle: str = Field(default="", max_length=512)
+    studentId: str = Field(default="", max_length=128)
+    confirmStudentMapping: bool = False
+    mappingDecision: str = Field(default="none", pattern="^(none|once|remember)$")
+
+
+class DraftLiveMatchRequest(BaseModel):
+    conversationIds: list[str] = Field(min_length=1, max_length=100)
+    scope: str = Field(default="visible", pattern="^(visible|recent|extended)$")
 
 
 class DeleteDataRequest(BaseModel):
@@ -490,12 +508,59 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/conversations/{conversation_id}/draft")
     def fill_draft(conversation_id: str, request: DraftFillRequest):
         try:
-            return fill_conversation_draft(
+            pending_mapping = None
+            mapping_decision = (
+                "remember"
+                if request.confirmStudentMapping and request.mappingDecision == "none"
+                else request.mappingDecision
+            )
+            if request.studentId:
+                try:
+                    assert_draft_student_mapping(
+                        request.studentId,
+                        conversation_id,
+                        allow_explicit_ambiguous=(
+                            request.useCurrentSelection and mapping_decision != "none"
+                        ),
+                    )
+                except DraftPackageError as error:
+                    if (
+                        error.code
+                        not in {
+                            "student_mapping_missing",
+                            "student_mapping_ambiguous",
+                            "student_mapping_changed",
+                        }
+                        or not request.useCurrentSelection
+                        or mapping_decision == "none"
+                    ):
+                        raise
+                    pending_mapping = _prepare_explicit_draft_mapping(
+                        request.studentId, conversation_id
+                    )
+                if request.useCurrentSelection and mapping_decision != "none":
+                    pending_mapping = pending_mapping or _prepare_explicit_draft_mapping(
+                        request.studentId, conversation_id
+                    )
+            result = fill_conversation_draft(
                 conversation_id,
                 request.text,
                 use_current_selection=request.useCurrentSelection,
+                live_row_index=request.liveRowIndex,
+                live_expected_subtitle=request.liveExpectedSubtitle or None,
             )
-        except DraftOperationError as error:
+            if pending_mapping and mapping_decision == "remember":
+                try:
+                    save_source_identity_mapping(
+                        **pending_mapping,
+                        replace_student_conversations=True,
+                    )
+                    result["mappingSaved"] = True
+                except (sqlite3.Error, ValueError):
+                    result["mappingSaved"] = False
+                    result["mappingWarning"] = "草稿已填入，但会话映射保存失败"
+            return result
+        except (DraftOperationError, DraftPackageError) as error:
             status = (
                 400 if error.code in {"draft_empty", "draft_invalid", "draft_too_long"} else 409
             )
@@ -511,6 +576,13 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "conversation_changed",
                     "current_conversation_not_target",
                     "existing_draft_present",
+                    "composer_not_found",
+                    "conversation_mismatch",
+                    "draft_helper_timeout",
+                    "student_mapping_missing",
+                    "student_mapping_ambiguous",
+                    "student_mapping_changed",
+                    "student_mapping_conflict",
                 }
                 else "system"
             )
@@ -521,6 +593,42 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "message": str(error),
                     "scope": scope,
                     "retryable": error.retryable,
+                },
+            ) from error
+
+    @app.post("/api/v1/draft-packages/live-match")
+    def match_live_draft_conversations(request: DraftLiveMatchRequest):
+        try:
+            if request.scope == "visible":
+                return match_recent_conversations(request.conversationIds, visible_only=True)
+            return match_recent_conversations(
+                request.conversationIds,
+                visible_only=False,
+                row_limit=150 if request.scope == "extended" else 50,
+            )
+        except DraftOperationError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": "system",
+                    "retryable": error.retryable,
+                },
+            ) from error
+
+    @app.post("/api/v1/draft-packages/preview")
+    def preview_draft_package_route(request: dict):
+        try:
+            return preview_draft_package(request)
+        except DraftPackageError as error:
+            raise HTTPException(
+                400,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": "system",
+                    "retryable": False,
                 },
             ) from error
 
@@ -2037,6 +2145,42 @@ def _latest_directory_snapshot() -> tuple[dict, dict]:
     return get_directory_snapshot(metadata["version"]), metadata
 
 
+def _prepare_explicit_draft_mapping(student_id: str, conversation_id: str) -> dict:
+    snapshot, metadata = _latest_directory_snapshot()
+    students = [
+        item for item in snapshot.get("students") or [] if str(item.get("id") or "") == student_id
+    ]
+    if len(students) != 1:
+        raise DraftPackageError(
+            "student_mapping_missing",
+            "该学生不在当前 Student Track 花名册中，不能建立会话映射",
+        )
+    existing_student_ids = valid_source_identity_student_ids(conversation_id)
+    if any(item != student_id for item in existing_student_ids):
+        raise DraftPackageError(
+            "student_mapping_conflict",
+            "所选企微会话已经映射到其他学生",
+        )
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        row = connection.execute(
+            """SELECT title FROM conversation_current_state
+               WHERE id=? AND is_filtered=0""",
+            (conversation_id,),
+        ).fetchone()
+    if row is None or not str(row[0] or "").strip():
+        raise DraftPackageError(
+            "student_mapping_changed",
+            "所选企微会话不在当前可用归档中",
+        )
+    return {
+        "source_id": source_profile()["id"],
+        "conversation_id": conversation_id,
+        "conversation_title": str(row[0]),
+        "student": students[0],
+        "snapshot_version": str(metadata["version"]),
+    }
+
+
 def _directory_cache_status() -> dict:
     try:
         _payload, metadata = _latest_directory_snapshot()
@@ -2313,7 +2457,8 @@ def _reconcile_roster_bindings(
     archived = [
         item
         for item in list_triage_segments()
-        if item["status"] in {"archived_only", "retired_archived"}
+        if item["status"]
+        in {"archived_only", "retired_archived", "ready_delivery", "handoff_published"}
     ]
     stored = load_settings()
     existing = stored.get("rosterBindingSuggestions") or []
@@ -2325,11 +2470,31 @@ def _reconcile_roster_bindings(
         name = str(student.get("name") or "").strip()
         if not name or name_counts.get(name) != 1:
             continue
+        if valid_source_identity_mapping_count(str(student["id"])) > 0:
+            continue
+        candidates = {}
         for segment in archived:
             title_match = name in (segment.get("conversationTitle") or "")
             historical_match = name in (segment.get("unmatchedStudentNames") or [])
             if not title_match and not historical_match:
                 continue
+            candidate_key = (
+                segment.get("sourceId") or source_id,
+                segment["conversationId"],
+            )
+            candidate = candidates.setdefault(
+                candidate_key,
+                {
+                    "segment": segment,
+                    "titleMatch": False,
+                    "historicalMatch": False,
+                },
+            )
+            candidate["titleMatch"] = candidate["titleMatch"] or title_match
+            candidate["historicalMatch"] = candidate["historicalMatch"] or historical_match
+        for candidate in candidates.values():
+            segment = candidate["segment"]
+            title_match = candidate["titleMatch"]
             digest = hashlib.sha256(
                 f"{segment['sourceId']}:{segment['conversationId']}:{student['id']}".encode()
             ).hexdigest()[:20]
@@ -2353,7 +2518,7 @@ def _reconcile_roster_bindings(
                 ),
                 "createdAt": datetime.now(timezone.utc).isoformat(),
             }
-            if binding_mode == "auto_exact" and title_match:
+            if binding_mode == "auto_exact" and len(candidates) == 1 and title_match:
                 save_source_identity_mapping(
                     suggestion["sourceId"],
                     suggestion["conversationId"],

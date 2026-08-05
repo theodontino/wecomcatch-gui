@@ -20,7 +20,7 @@ class VersionConsistencyTest(unittest.TestCase):
         web = json.loads((root / "web" / "package.json").read_text(encoding="utf-8"))
         lock = json.loads((root / "web" / "package-lock.json").read_text(encoding="utf-8"))
 
-        self.assertEqual("0.5.0-beta.4", __version__)
+        self.assertEqual("0.5.0-beta.5", __version__)
         self.assertEqual(__version__, project_version)
         self.assertEqual(__version__, web["version"])
         self.assertEqual(__version__, lock["version"])

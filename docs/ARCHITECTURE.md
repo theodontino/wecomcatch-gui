@@ -109,16 +109,22 @@ conversation.
 
 Draft insertion is a separate control path and never runs from archive, triage,
 summary, report, dashboard or page-load code. The persisted `draft-fill-v1`
-authorization is acknowledged once and can be disabled later. Each request takes
-the cross-profile WeCom control lease, performs a fresh guarded sidebar scan,
-rejects automatic selection of duplicate visible titles, selects the expected existing conversation and
-asks a dedicated native helper to set exactly one empty, writable composer.
-
-Automatic same-title selection remains forbidden. The only fallback is an
-explicit per-action request after the teacher manually selects the intended
-conversation in WeCom; WCG rescans the live sidebar and requires exactly one
-selected row with the expected normalized title. Composer discovery retries
-only transient missing/mismatch results for a bounded interval.
+authorization is acknowledged once and can be disabled later. Before each draft
+write WCG reads a fresh bounded snapshot of the first 50 sidebar rows and locates
+that one target. Only when the target is absent (not ambiguous) does it take one
+fallback snapshot of the first 150 rows. The write then uses that live row
+immediately; a later draft never reuses the previous row index. Each
+automatic selection revalidates the expected left-sidebar title and any
+duplicate-title preview, then the native helper independently verifies the chat
+header title before setting exactly one empty, writable composer. Conversations
+outside both bounded snapshots or without a unique match fall back to
+teacher-selected current-conversation filling. That manual choice can be used once
+or explicitly remembered; remembering supersedes the student's other valid
+conversation mappings for the same source. The
+teacher verifies the recipient in WeCom before sending; WCG reports this as an
+explicit manual-verification boundary rather than claiming target verification.
+Composer discovery retries only transient missing/timeout results for a bounded
+interval. Existing composer content is checked once and never retried or overwritten.
 
 The draft body is sent to the helper over stdin. It is never placed in process
 arguments, diagnostics or task logs. The helper exposes no press, Return-key or
@@ -126,6 +132,14 @@ send action and refuses to overwrite any existing composer value. A future
 Student Track command channel must remain a separate control-plane protocol; it
 must not change or overload immutable `wcc.student-track-file.v1` packages and
 receipts.
+
+The first control-plane input is the manually imported
+`student-track.wecom-draft-package.v1` JSON. WCG validates its version, exact
+field set, deterministic package identity, manifest and per-text SHA-256 in
+memory, then resolves each Student Track student ID through confirmed
+`source_identity_mappings`. Only a unique mapping can call the existing draft
+path, and the request repeats that mapping check immediately before composer
+control. Package preview is not persisted and never represents a send receipt.
 
 Message capture serializes only the selected sidebar row plus the message
 table. Direction repair scans visible message pages and runs only while text

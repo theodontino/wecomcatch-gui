@@ -42,44 +42,85 @@ class NavigationGuardTest(unittest.TestCase):
             stdout='{"ok": true, "rows": [], "scroll_value": 0.5}',
             stderr="",
         )
-        with patch("wecomcatch.navigation.build_navigation_tool",
-                   return_value=Path("/tmp/axnavigate")), \
-             patch("wecomcatch.navigation.subprocess.run", return_value=completed) as run:
-            payload = read_conversation_rows(
-                ["WeCom"], scroll_value=0.5, visible_only=True
-            )
+        with (
+            patch(
+                "wecomcatch.navigation.build_navigation_tool", return_value=Path("/tmp/axnavigate")
+            ),
+            patch("wecomcatch.navigation.subprocess.run", return_value=completed) as run,
+        ):
+            payload = read_conversation_rows(["WeCom"], scroll_value=0.5, visible_only=True)
 
         self.assertEqual(0.5, payload["scroll_value"])
         self.assertEqual(
-            ["/tmp/axnavigate", "--list-visible-conversations",
-             "--scroll-conversations", "0.5", "WeCom"],
+            [
+                "/tmp/axnavigate",
+                "--list-visible-conversations",
+                "--scroll-conversations",
+                "0.5",
+                "WeCom",
+            ],
+            run.call_args.args[0],
+        )
+
+    def test_conversation_reader_applies_native_row_limit(self):
+        completed = CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout='{"ok": true, "rows": [], "row_limit": 150}',
+            stderr="",
+        )
+        with (
+            patch(
+                "wecomcatch.navigation.build_navigation_tool",
+                return_value=Path("/tmp/axnavigate"),
+            ),
+            patch("wecomcatch.navigation.subprocess.run", return_value=completed) as run,
+        ):
+            payload = read_conversation_rows(["WeCom"], max_rows=150)
+
+        self.assertEqual(150, payload["row_limit"])
+        self.assertEqual(
+            [
+                "/tmp/axnavigate",
+                "--list-conversations",
+                "--max-conversation-rows",
+                "150",
+                "WeCom",
+            ],
             run.call_args.args[0],
         )
 
     def test_full_scan_uses_one_guarded_native_process(self):
         completed = CompletedProcess(
-            args=[], returncode=0,
-            stdout='{"ok": true, "rows": [], "rounds": 10}', stderr="",
+            args=[],
+            returncode=0,
+            stdout='{"ok": true, "rows": [], "rounds": 10}',
+            stderr="",
         )
-        with patch(
-            "wecomcatch.navigation.build_navigation_tool",
-            return_value=Path("/tmp/axnavigate"),
-        ), patch(
-            "wecomcatch.navigation.subprocess.run", return_value=completed
-        ) as run:
-            payload = scan_conversation_rows(
-                ["WeCom"], settle_seconds=0.08, overlap_rows=2
-            )
+        with (
+            patch(
+                "wecomcatch.navigation.build_navigation_tool",
+                return_value=Path("/tmp/axnavigate"),
+            ),
+            patch("wecomcatch.navigation.subprocess.run", return_value=completed) as run,
+        ):
+            payload = scan_conversation_rows(["WeCom"], settle_seconds=0.08, overlap_rows=2)
 
         self.assertEqual(10, payload["rounds"])
         self.assertEqual(1, run.call_count)
         self.assertEqual(
             [
-                "/tmp/axnavigate", "--scan-conversations", "--scan-settle-ms", "80",
-                "--scan-overlap-rows", "2", "WeCom",
+                "/tmp/axnavigate",
+                "--scan-conversations",
+                "--scan-settle-ms",
+                "80",
+                "--scan-overlap-rows",
+                "2",
+                "WeCom",
             ],
             run.call_args.args[0],
         )
+        self.assertEqual(20, run.call_args.kwargs["timeout"])
 
 
 if __name__ == "__main__":

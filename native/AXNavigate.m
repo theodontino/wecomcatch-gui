@@ -318,6 +318,7 @@ int main(int argc, const char *argv[]) {
         double requestedWindowHeight = 0;
         double scanSettleSeconds = 0.08;
         NSInteger scanOverlapRows = 2;
+        NSInteger maxConversationRows = 0;
         NSString *expectedTitle = nil;
         NSString *expectedSubtitle = nil;
         NSMutableArray<NSString *> *names = [NSMutableArray array];
@@ -335,6 +336,8 @@ int main(int argc, const char *argv[]) {
                 scanSettleSeconds = [[NSString stringWithUTF8String:argv[++index]] doubleValue] / 1000.0;
             } else if ([argument isEqualToString:@"--scan-overlap-rows"] && index + 1 < argc) {
                 scanOverlapRows = [[NSString stringWithUTF8String:argv[++index]] integerValue];
+            } else if ([argument isEqualToString:@"--max-conversation-rows"] && index + 1 < argc) {
+                maxConversationRows = [[NSString stringWithUTF8String:argv[++index]] integerValue];
             } else if ([argument isEqualToString:@"--scroll-conversations"] && index + 1 < argc) {
                 scrollConversations = YES;
                 requestedConversationScroll = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
@@ -371,6 +374,9 @@ int main(int argc, const char *argv[]) {
             || scanOverlapRows < 1 || scanOverlapRows > 10
         )) {
             return Emit(@{ @"ok": @NO, @"error": @"Conversation scan tuning is outside safe bounds" }, 2);
+        }
+        if (maxConversationRows < 0 || maxConversationRows > 250) {
+            return Emit(@{ @"ok": @NO, @"error": @"Conversation row limit is outside safe bounds" }, 2);
         }
         if (!AXIsProcessTrusted()) {
             return Emit(@{ @"ok": @NO, @"error": @"Accessibility permission is not granted" }, 2);
@@ -474,7 +480,7 @@ int main(int argc, const char *argv[]) {
         for (id tableObject in tables) {
             AXUIElementRef table = (__bridge AXUIElementRef)tableObject;
             CGSize size = AXSize(table);
-            NSArray *rows = (listVisibleConversations || scanConversations)
+            NSArray *rows = (listVisibleConversations || scanConversations || maxConversationRows > 0)
                 ? StrictVisibleConversationRows(table)
                 : ConversationRows(table);
             if (size.width >= 180 && size.width <= 400 && rows.count > conversationRows.count) {
@@ -621,7 +627,9 @@ int main(int argc, const char *argv[]) {
                 ? [allRows count]
                 : [visibleRows count];
             NSArray *rowsToSummarize = listVisibleConversations ? visibleRows : allRows;
-            for (NSInteger index = 0; index < (NSInteger)rowsToSummarize.count; index++) {
+            NSInteger rowLimit = (NSInteger)rowsToSummarize.count;
+            if (maxConversationRows > 0) rowLimit = MIN(rowLimit, maxConversationRows);
+            for (NSInteger index = 0; index < rowLimit; index++) {
                 AXUIElementRef row = (__bridge AXUIElementRef)rowsToSummarize[index];
                 CGSize size = AXSize(row);
                 BOOL validRow = [AXRole(row) isEqualToString:(__bridge NSString *)kAXRowRole]
@@ -642,6 +650,7 @@ int main(int argc, const char *argv[]) {
                     : @"list_existing_conversations",
                 @"rows": summaries,
                 @"total_row_count": @(totalRowCount),
+                @"row_limit": @(maxConversationRows > 0 ? maxConversationRows : totalRowCount),
                 @"window_size": @{
                     @"width": @(AXSize(mainWindow ?: appElement).width),
                     @"height": @(AXSize(mainWindow ?: appElement).height)
