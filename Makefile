@@ -31,8 +31,8 @@ gui:
 gui-install:
 	python3 -m venv build/venv
 	build/venv/bin/python -m pip install --upgrade pip
-	build/venv/bin/python -m pip install -e '.[test]'
-	cd web && npm install && npm run build
+	build/venv/bin/python -m pip install -e '.[app,test]'
+	swift build --package-path macos
 
 test:
 	PYTHONPATH=src PYTHONPYCACHEPREFIX=build/pycache $(PYTHON_TEST_BIN) -m unittest discover -s tests -v
@@ -59,14 +59,13 @@ hooks:
 	./scripts/install_hooks.sh
 
 # --- 本地复现 CI ---------------------------------------------------------------
-# 等价于 .github/workflows/ci.yml 在 macos-latest 上做的事：
-#   ruff / tests / privacy 与前端 tsc + build + privacy。
-# 注意：不在这里跑前端 build，避免没人用 GUI 时也得装 node_modules。
+# 等价于 .github/workflows/ci.yml 的轻量核心闸门：
+#   ruff / Python tests / privacy 与 SwiftUI build。
 
 ci-local: lint test privacy
+	swift build --package-path macos
 	@echo
-	@echo "ci-local: Python 部分通过。"
-	@echo "如需验证前端，请额外执行：cd web && npm ci && npm run build"
+	@echo "ci-local: Python 与 SwiftUI 核心闸门通过。"
 
 clean-build:
 	rm -rf build

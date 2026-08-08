@@ -1,4 +1,3 @@
-import json
 import re
 import tempfile
 import unittest
@@ -17,14 +16,10 @@ class VersionConsistencyTest(unittest.TestCase):
         project_version = re.search(
             r'(?m)^version = "([^"]+)"$', project_text
         ).group(1)
-        web = json.loads((root / "web" / "package.json").read_text(encoding="utf-8"))
-        lock = json.loads((root / "web" / "package-lock.json").read_text(encoding="utf-8"))
-
-        self.assertEqual("0.5.0-beta.5", __version__)
+        self.assertEqual("0.6.0-beta.1", __version__)
         self.assertEqual(__version__, project_version)
-        self.assertEqual(__version__, web["version"])
-        self.assertEqual(__version__, lock["version"])
-        self.assertEqual(__version__, lock["packages"][""]["version"])
+        self.assertFalse((root / "web").exists(), "active WebUI tree must not return")
+        self.assertTrue((root / "legacy" / "webui" / "ARCHIVED.md").is_file())
         with tempfile.TemporaryDirectory() as directory, patch.object(
             gui_database,
             "GUI_DATABASE_PATH",

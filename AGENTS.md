@@ -29,7 +29,7 @@ WCG（WeComCatch GUI）是本地优先的 macOS 企业微信文本归档、筛�
 - WCG 是独立仓库，不属于 Student Track 仓库。
 - 不要把 WCG 源码复制进 Student Track。
 - 不要把 `runtime/`、`build/`、`local-backups/`、`config.local.json` 或聊天数据纳入 Git。
-- 版本号需要统一更新 Python 包、FastAPI/应用版本、前端 package 与版本一致性测试。
+- 版本号需要统一更新 Python 包、FastAPI/应用版本与版本一致性测试；`legacy/webui/` 是冻结历史，不再随版本更新。
 
 ### Student Track 集成
 
@@ -80,7 +80,7 @@ GUI 主链分三层：
 
 ## 开发方式
 
-- 优先沿用现有 CLI、FastAPI、SQLite、React/Vite 和状态机模式。
+- 优先沿用现有 CLI、FastAPI、SQLite、SwiftUI 和状态机模式。React/Vite 只保留在 `legacy/webui/`，不得重新接回运行链。
 - 修改前先用 `rg` 找到现有实现，不要凭记忆新增第二套流程。
 - 不为整理目录而大规模搬文件；只迁移当前任务实际接管的职责。
 - 涉及 WCG 与 ST 的契约时，先更新契约、示例和测试，再改调用方。
@@ -124,8 +124,8 @@ cd web && npm run build
 按风险选择测试：
 
 - 纯 Python 逻辑：跑对应 `pytest` 文件或 `make test`。
-- 前端类型或构建：跑 `cd web && npm run build`。
-- GUI 主流程：只跑相关 Playwright 用例，不重复跑全部视口。
+- SwiftUI 类型或构建：跑 `swift build --package-path macos`。
+- GUI 主流程：优先跑相关 XCTest 与一条全合成 API 主流程烟测，不重复跑全部 UI 状态。
 - 中转协议：跑 handoff/contract 相关测试，并用合成数据验证 schema。
 
 测试必须使用临时数据库、假 LLM、假 Student Track 和虚构学生。需要真实环境烟测时，必须先用 SQLite backup API 创建副本，并记录真实数据库 SHA-256、大小和修改时间；烟测不得连接真实模型或真实 ST 写入接口。
@@ -134,19 +134,20 @@ cd web && npm run build
 
 本节不是写给人看的备忘，是写给 agent 看的边界。修改本仓库前请通读。
 
-仓库长期是单人开发、闭源私有、macOS 单平台。CI（`.github/workflows/ci.yml`）用 `macos-latest`，push 到 `main` / 任意 PR / `workflow_dispatch` 触发，固定跑 ruff + tests + 隐私门控 + 前端 build。**不要建议新增任何 GitHub Action 第三方 step、dependabot、gitleaks、PR template、CODEOWNERS、coverage 报告、SBOM 之类的扩展**——这些都在前序讨论中按"可维护性 / 成本 / 边际效应"三原则明确否决过。
+仓库长期是单人开发、闭源私有、macOS 单平台。CI（`.github/workflows/ci.yml`）用 `macos-latest`，push 到 `main` / 任意 PR / `workflow_dispatch` 触发，固定跑 ruff + Python tests + 隐私门控 + SwiftUI tests。**不要建议新增任何 GitHub Action 第三方 step、dependabot、gitleaks、PR template、CODEOWNERS、coverage 报告、SBOM 之类的扩展**——这些都在前序讨论中按"可维护性 / 成本 / 边际效应"三原则明确否决过。
 
 pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 commit 跑：
 
 - `scripts/check_privacy.py --staged`：拦截敏感路径与敏感内容。
 - `ruff check --fix` + `ruff format`：Python lint 自动修复与格式化。
-- `prettier`：仅作用于 `web/` 与根目录的 markdown / yaml / toml / json。
+- `prettier`：仅作用于当前 markdown；冻结的 `legacy/webui/` 不再自动改写。
 - 标准小工具：`check-yaml` / `check-toml` / `check-json` / `end-of-file-fixer` / `trailing-whitespace` / `mixed-line-ending`。
 
 修改约定（无论由谁改，都按此执行）：
 
 - 放宽 `scripts/check_privacy.py` 中任何规则前，在脚本顶部注释里写明原因，不要默默通过。
 - 新增 `pyproject.toml` 中的 dev 依赖前，在本节追加该依赖的用途；不要悄悄 `pip install` 一个工具就进 commit。
+- `pyproject.toml` 的 `app` extra 只包含 PyInstaller，用于把 API-only FastAPI 后端放入 SwiftUI `.app`；普通运行和测试不依赖它。
 - 新检查先放进 `make ci-local` 验证收益、稳定后再考虑晋升到 CI 或 pre-commit；默认单检查 < 30s。
 - 修改本节列出的任何文件（CI / pre-commit / Makefile / privacy 脚本）时，同步检查本节是否需要更新；**不允许**文档与代码漂移。
 
@@ -156,7 +157,7 @@ pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 com
 
 - Git 工作区干净，分支和远端状态清楚。
 - 真实 `archive.sqlite3`、`gui.sqlite3` 和相关 ST 数据库没有被测试修改。
-- Python 测试、前端构建和本次改动相关 E2E 通过。
+- Python 测试、SwiftUI 构建和本次改动相关的合成主流程测试通过。
 - 版本号一致。
 - 文档、协议和默认环境变量说明同步。
 - 没有 high/critical 依赖告警或未处理隐私泄露。

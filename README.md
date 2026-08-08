@@ -8,8 +8,9 @@ WeComCatch 是一个本地优先的 macOS 企业微信文本归档与受控操�
 `wcc.student-track-file.v1` handoff 文件协议。兼容性与发布文档见
 [docs/RELEASES.md](docs/RELEASES.md)。
 
-当前开发版本为 **0.5.0-beta.5**，与 Student Track **1.1.0-beta.6** 联合验证。
-0.5 在 handoff v1 不变的前提下增加证据谱系和 `.r2` / `.r3` 不可变修订；只有
+当前开发版本为 **0.6.0-beta.1**，与 Student Track **1.1.0-beta.6** 联合验证。
+0.6 正式以原生 SwiftUI 取代 WebUI；旧 React/Vite 源码冻结在 `legacy/webui/`，不再构建、打包或维护。
+handoff v1 保持不变，并继续支持证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 
 WCL（WeComCatch Legacy）是独立保留的历史版本，只维护其既有 OpenClaw 相关能力；WCG 不再记录或扩展该能力。
@@ -87,7 +88,8 @@ make gui-install
 ./bin/wecomcatch gui
 ```
 
-GUI 只监听 `127.0.0.1:3210`，前端与 FastAPI 后端同源提供。所有写操作都要求
+SwiftUI App 会启动包内 API-only FastAPI 后端；开发态的 `gui` 命令也只启动原生界面，
+不会打开浏览器。后端只监听 `127.0.0.1:3210`。所有写操作都要求
 精确 Origin 和 CSRF cookie/header 配对；伪造转发来源和非回环客户端会被拒绝。
 GUI 任务进度由 `/api/v1/events` 的 Server-Sent Events 提供。
 
@@ -152,7 +154,7 @@ WCG 文档化的公开指令：
 - `repair-time`：维护命令，回修缺失的消息绝对时间。
 - `status`：查看会话和消息统计。
 - `pipeline-log`：输出不含聊天正文和学生/会话标识的流水线运行与事件日志。
-- `gui`：在回环地址启动独立本机 GUI；`--no-browser` 禁止自动打开浏览器。
+- `gui`：启动回环 API 与原生 SwiftUI 界面；兼容参数 `--no-browser` 现在表示仅启动 API。
 
 低层选行、滚动、局部扫描和批量归档函数仍保留为内部实现，不再暴露为公开
 CLI，避免人或 agent 绕过全表差异流程。

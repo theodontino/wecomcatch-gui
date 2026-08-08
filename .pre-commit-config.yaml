@@ -12,8 +12,10 @@
 #
 # 单人项目 + 闭源 + macOS 单平台：
 #   - 钩子都设计为秒级跑完，commit 不会明显变慢
-#   - ruff 与 prettier 会自动修复，再 `git add` 一次即可
+#   - ruff 与 markdown prettier 会自动修复，再 `git add` 一次即可
 #   - privacy 钩子只报告不修复
+
+exclude: ^legacy/webui/
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -40,8 +42,8 @@ repos:
     rev: v3.3.3
     hooks:
       - id: prettier
-        # 仅前端目录与仓库根的两份 markdown，避免扫到 runtime/build
-        files: ^(web/.*\.(ts|tsx|css|json)|AGENTS\.md|README\.md|docs/.*\.md)$
+        # WebUI 已冻结；只维护当前文档格式，避免改写历史快照。
+        files: ^(AGENTS\.md|README\.md|docs/.*\.md)$
         additional_dependencies: []
 
   - repo: local

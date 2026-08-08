@@ -4,8 +4,15 @@
 import SwiftUI
 import AppKit
 
+final class WCGApplicationDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        BackendProcessController.shared.stop()
+    }
+}
+
 @main
 struct WCGApp: App {
+    @NSApplicationDelegateAdaptor(WCGApplicationDelegate.self) private var appDelegate
     @State private var appModel = AppModel()
     @AppStorage("wcc-theme") private var theme: String = "system"
 
@@ -13,7 +20,7 @@ struct WCGApp: App {
         WindowGroup {
             MainView()
                 .environment(appModel)
-                .frame(minWidth: 960, minHeight: 600)
+                .frame(minWidth: 1120, minHeight: 680)
                 .preferredColorScheme(colorScheme)
                 .task {
                     await appModel.probeBackend()

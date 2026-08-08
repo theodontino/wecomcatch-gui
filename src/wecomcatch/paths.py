@@ -1,7 +1,18 @@
 import os
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+def _project_root() -> Path:
+    """Resolve read-only application resources without changing source-checkout defaults."""
+    source_root = Path(__file__).resolve().parents[2]
+    configured = os.environ.get("WECOMCATCH_PROJECT_ROOT", "").strip()
+    if not configured:
+        return source_root
+    candidate = Path(configured).expanduser()
+    return candidate if candidate.is_absolute() else source_root / candidate
+
+
+PROJECT_ROOT = _project_root()
 
 
 def _path_from_env(name: str, default: Path) -> Path:

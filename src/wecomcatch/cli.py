@@ -57,7 +57,11 @@ def main(argv=None) -> int:
     pipeline_log_parser.add_argument("--runs", type=int, default=20)
     pipeline_log_parser.add_argument("--events", type=int, default=100)
     gui_parser = subparsers.add_parser("gui", help="start the local WeComCatch GUI")
-    gui_parser.add_argument("--no-browser", action="store_true")
+    gui_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="start the API-only backend without launching the native app",
+    )
     replay_parser = subparsers.add_parser(
         "handoff-replay-delivered",
         help="one-shot backfill: re-publish delivered segments to the file handoff",

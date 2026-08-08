@@ -1,4 +1,4 @@
-"""FastAPI application for the loopback-only WeComCatch GUI."""
+"""FastAPI application for the loopback-only SwiftUI control plane."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -113,7 +112,6 @@ from .paths import (
     DATABASE_PATH,
     EXPORTS_DIR,
     GUI_DATABASE_PATH,
-    PROJECT_ROOT,
 )
 from .summary_service import (
     VALID_SUMMARY_SCOPES,
@@ -370,6 +368,9 @@ class ExceptionSegmentIdsRequest(BaseModel):
 
 
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
+    # `static_directory` remains accepted for source compatibility with older
+    # test harnesses. The SwiftUI-era backend is API-only and never mounts it.
+    del static_directory
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     csrf_token = secrets.token_urlsafe(32)
@@ -1978,11 +1979,6 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "archivePreserved": True,
             "studentTrackPreserved": True,
         }
-
-    if static_directory is None:
-        static_directory = PROJECT_ROOT / "web" / "dist"
-    if static_directory.exists():
-        app.mount("/", StaticFiles(directory=static_directory, html=True), name="web")
 
     return app
 

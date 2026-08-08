@@ -1,5 +1,5 @@
 // SettingsView.swift - 设置与隐私页
-// 6 张卡片：附加工具模型 / 主链模型 / 会话黑白名单 / ST 花名册 / ST 白名单 / 隐私
+// 7 张卡片：附加工具模型 / 主链模型 / 会话黑白名单 / ST 花名册 / ST 白名单 / 草稿授权 / 隐私
 
 import SwiftUI
 
@@ -47,7 +47,13 @@ struct SettingsView: View {
     @State private var rosterEnabled: Bool = false
     @State private var bindingMode: String = "suggest"
 
-    // 卡片 6：隐私
+    // 卡片 6：受控草稿操作
+    @State private var draftInsertionEnabled: Bool = false
+    @State private var draftAuthorizationVersion: String = ""
+    @State private var draftAuthorizedAt: String = ""
+    @State private var acknowledgeNoSendBoundary: Bool = false
+
+    // 卡片 7：隐私
     @State private var retentionDays: String = ""
     @State private var noticeRead: Bool = false
     @State private var deleteConfirmation: String = ""
@@ -101,7 +107,9 @@ struct SettingsView: View {
                     studentTrackCard
                     // 卡片 5：ST 花名册白名单
                     rosterPolicyCard
-                    // 卡片 6：隐私
+                    // 卡片 6：受控草稿操作
+                    draftOperationsCard
+                    // 卡片 7：隐私
                     privacyCard
                 }
             }
@@ -394,7 +402,67 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 卡片 6：隐私
+    // MARK: - 卡片 6：受控草稿操作
+
+    private var draftOperationsCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(
+                    icon: "text.cursor",
+                    title: "企微草稿填入",
+                    subtitle: "draft-fill-v1 只填入空白输入框，最终发送始终由你在企微完成"
+                )
+
+                AmberBanner(
+                    text: "WCG 永不发送消息",
+                    description: "每次操作都会重新校验目标会话；同名会话不猜测，已有草稿不覆盖，也不会点击发送或模拟回车。",
+                    slim: true
+                )
+
+                Toggle("启用受控草稿填入", isOn: $draftInsertionEnabled)
+
+                if draftAuthorizationVersion.isEmpty && draftInsertionEnabled {
+                    Toggle(
+                        "我理解此授权仅允许填入空白输入框，不包含发送能力",
+                        isOn: $acknowledgeNoSendBoundary
+                    )
+                    .toggleStyle(.checkbox)
+                }
+
+                HStack(spacing: 10) {
+                    Pill(
+                        text: draftInsertionEnabled ? "草稿填入已启用" : "草稿填入已关闭",
+                        tone: draftInsertionEnabled ? .green : .neutral
+                    )
+                    if !draftAuthorizationVersion.isEmpty {
+                        Text("授权版本 \(draftAuthorizationVersion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await saveDraftOperations() }
+                    } label: {
+                        Text("保存草稿授权")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        saving || (draftInsertionEnabled
+                            && draftAuthorizationVersion.isEmpty
+                            && !acknowledgeNoSendBoundary)
+                    )
+                }
+
+                if !draftAuthorizedAt.isEmpty {
+                    Text("首次授权时间：\(draftAuthorizedAt)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    // MARK: - 卡片 7：隐私
 
     private var privacyCard: some View {
         WCGCard {
@@ -539,6 +607,11 @@ struct SettingsView: View {
         rosterEnabled = response.rosterPolicy?.enabled ?? false
         bindingMode = response.rosterPolicy?.bindingMode ?? "suggest"
         // 卡片 6
+        draftInsertionEnabled = response.operations?.draftInsertionEnabled ?? false
+        draftAuthorizationVersion = response.operations?.draftAuthorizationVersion ?? ""
+        draftAuthorizedAt = response.operations?.draftAuthorizedAt ?? ""
+        acknowledgeNoSendBoundary = false
+        // 卡片 7
         retentionDays = String(response.privacy?.retentionDays ?? 90)
         noticeRead = response.privacy?.noticeRead ?? false
     }
@@ -681,6 +754,28 @@ struct SettingsView: View {
             await MainActor.run {
                 saving = false
                 appModel.notify("花名册策略已保存")
+            }
+            await loadSettings()
+        } catch {
+            await MainActor.run {
+                saving = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 保存 draft-fill-v1 一次授权；服务端负责阻止未确认的首次启用。
+    private func saveDraftOperations() async {
+        await MainActor.run { saving = true }
+        do {
+            _ = try await appModel.apiClient.saveDraftOperations(
+                enabled: draftInsertionEnabled,
+                acknowledgeNoSendBoundary: acknowledgeNoSendBoundary
+            )
+            await MainActor.run {
+                saving = false
+                acknowledgeNoSendBoundary = false
+                appModel.notify(draftInsertionEnabled ? "草稿填入已启用；不包含发送能力" : "草稿填入已关闭")
             }
             await loadSettings()
         } catch {

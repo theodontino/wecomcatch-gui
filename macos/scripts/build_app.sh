@@ -14,6 +14,7 @@ if [[ "$APP_VERSION" =~ \.([0-9]+)$ ]]; then
     DEFAULT_BUILD_VERSION="${BASH_REMATCH[1]}"
 fi
 APP_BUILD_VERSION="${WCG_BUILD_VERSION:-$DEFAULT_BUILD_VERSION}"
+PYINSTALLER="${WCG_PYINSTALLER:-$REPO_ROOT/build/venv/bin/pyinstaller}"
 
 if [[ -z "$APP_VERSION" || -z "$MARKETING_VERSION" ]]; then
     echo "could not determine WCG version from pyproject.toml" >&2
@@ -26,6 +27,24 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 mkdir -p "$BUILD_ROOT"
+
+if [[ ! -x "$PYINSTALLER" ]]; then
+    echo "PyInstaller is required at $PYINSTALLER; run make gui-install first" >&2
+    exit 1
+fi
+
+"$PYINSTALLER" \
+    --noconfirm \
+    --clean \
+    --onedir \
+    --name WCGBackend \
+    --paths "$REPO_ROOT/src" \
+    --collect-submodules uvicorn \
+    --distpath "$BUILD_ROOT/backend-dist" \
+    --workpath "$BUILD_ROOT/pyinstaller-work" \
+    --specpath "$BUILD_ROOT/pyinstaller-spec" \
+    "$REPO_ROOT/src/wecomcatch/backend_main.py"
+
 swift build \
     --package-path "$MACOS_ROOT" \
     --scratch-path "$BUILD_ROOT/swift-build" \
@@ -48,6 +67,9 @@ fi
 mkdir -p "$OUTPUT_APP/Contents/MacOS" "$OUTPUT_APP/Contents/Resources"
 cp "$EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/WCGApp"
 chmod +x "$OUTPUT_APP/Contents/MacOS/WCGApp"
+cp -R "$BUILD_ROOT/backend-dist/WCGBackend" "$OUTPUT_APP/Contents/Resources/Backend"
+cp "$REPO_ROOT/config.example.json" "$OUTPUT_APP/Contents/Resources/config.example.json"
+cp -R "$REPO_ROOT/native" "$OUTPUT_APP/Contents/Resources/native"
 
 cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

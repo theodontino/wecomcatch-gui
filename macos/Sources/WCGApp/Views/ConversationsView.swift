@@ -2,6 +2,7 @@
 // 左右分栏：左侧搜索 + 会话列表，右侧消息流证据
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConversationsView: View {
     @Environment(AppModel.self) private var appModel
@@ -11,6 +12,15 @@ struct ConversationsView: View {
     @State private var messages: [Message] = []
     @State private var query: String = ""
     @State private var loadingMessages: Bool = false
+    @State private var operations = DraftOperationSettings(
+        draftInsertionEnabled: false,
+        draftAuthorizationVersion: nil,
+        draftAuthorizedAt: nil,
+        messageSendingEnabled: false
+    )
+    @State private var draft: String = ""
+    @State private var draftBusy: Bool = false
+    @State private var requiresCurrentSelection: Bool = false
 
     private var filtered: [Conversation] {
         guard !query.isEmpty else { return conversations }
@@ -33,6 +43,13 @@ struct ConversationsView: View {
                 )
             }
             .padding(24)
+
+            DraftPackageSection(
+                conversations: conversations,
+                operations: operations
+            )
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
 
             // 主从分栏
             HSplitView {
@@ -76,7 +93,18 @@ struct ConversationsView: View {
                 // 右侧：消息流
                 VStack(alignment: .leading, spacing: 0) {
                     if let selected {
-                        MessagePane(conversation: selected, messages: messages, loading: loadingMessages)
+                        MessagePane(
+                            conversation: selected,
+                            messages: messages,
+                            loading: loadingMessages,
+                            draft: $draft,
+                            draftEnabled: operations.draftInsertionEnabled == true,
+                            draftBusy: draftBusy,
+                            requiresCurrentSelection: requiresCurrentSelection,
+                            onFill: { useCurrentSelection in
+                                Task { await fillDraft(useCurrentSelection: useCurrentSelection) }
+                            }
+                        )
                     } else {
                         EmptyState(
                             title: "选择一个会话",
@@ -89,7 +117,9 @@ struct ConversationsView: View {
             }
         }
         .task {
-            await loadConversations()
+            async let conversationsTask: Void = loadConversations()
+            async let settingsTask: Void = loadOperations()
+            _ = await (conversationsTask, settingsTask)
         }
     }
 
@@ -107,6 +137,8 @@ struct ConversationsView: View {
         await MainActor.run {
             loadingMessages = true
             messages = []
+            draft = ""
+            requiresCurrentSelection = false
         }
         do {
             let result = try await appModel.apiClient.fetchMessages(conversationId: conversation.id, limit: 300)
@@ -118,6 +150,506 @@ struct ConversationsView: View {
             await MainActor.run {
                 loadingMessages = false
             }
+        }
+    }
+
+    private func loadOperations() async {
+        guard let settings = try? await appModel.apiClient.fetchSettings() else { return }
+        await MainActor.run {
+            operations = settings.operations ?? operations
+        }
+    }
+
+    /// 单条草稿同样走后端安全状态机；同名会话只允许教师在企微手动选中后重试。
+    private func fillDraft(useCurrentSelection: Bool) async {
+        guard let selected, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        await MainActor.run { draftBusy = true }
+        do {
+            let result = try await appModel.apiClient.fillDraft(
+                conversationId: selected.id,
+                text: draft,
+                useCurrentSelection: useCurrentSelection
+            )
+            guard result.messageSent == false else {
+                throw DraftSafetyViolation.unknownSendState
+            }
+            await MainActor.run {
+                draft = ""
+                draftBusy = false
+                requiresCurrentSelection = false
+                appModel.notify("草稿已填入「\(selected.title ?? "目标会话")」，共 \(result.draftLength) 个字符；没有发送")
+            }
+        } catch let error as APIError {
+            let selectionCodes = Set([
+                "conversation_identity_ambiguous",
+                "conversation_not_available",
+                "conversation_changed",
+                "current_conversation_not_target",
+            ])
+            await MainActor.run {
+                draftBusy = false
+                requiresCurrentSelection = error.code.map(selectionCodes.contains) ?? false
+                appModel.notify(error.localizedDescription)
+            }
+        } catch {
+            await MainActor.run {
+                draftBusy = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+}
+
+private enum DraftSafetyViolation: LocalizedError {
+    case unknownSendState
+
+    var errorDescription: String? {
+        "草稿接口返回了未知发送状态，已停止后续操作"
+    }
+}
+
+private struct DraftFillAttempt {
+    let ok: Bool
+    let systemFailure: Bool
+    let needsManualSelection: Bool
+    let message: String
+}
+
+/// Student Track 已批准草稿包的内存态工作台。
+/// 包正文不会被保存到 SwiftUI 偏好、日志或命令行参数。
+private struct DraftPackageSection: View {
+    @Environment(AppModel.self) private var appModel
+
+    let conversations: [Conversation]
+    let operations: DraftOperationSettings
+
+    @State private var package: StudentTrackDraftPackage?
+    @State private var preview: DraftPackagePreview?
+    @State private var showingImporter = false
+    @State private var busyItemID: String?
+    @State private var batchBusy = false
+    @State private var progressText: String?
+
+    private var enabled: Bool { operations.draftInsertionEnabled == true }
+    private var readyItems: [DraftPackagePreviewItem] {
+        preview?.items.filter { $0.status == "ready" } ?? []
+    }
+
+    var body: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Student Track · no-send")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+                        Text("导入已批准反馈草稿").font(.headline)
+                        Text("服务端校验版本与哈希；每条填入前重新定位企微会话，已有草稿绝不覆盖。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("选择 JSON") { showingImporter = true }
+                        .buttonStyle(.bordered)
+                        .disabled(batchBusy)
+                    if preview != nil {
+                        Button(batchBusy ? "批量填入中…" : "批量填入 \(readyItems.count) 条（不发送）") {
+                            Task { await fillReadyItems() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!enabled || batchBusy || readyItems.isEmpty)
+                    }
+                }
+
+                if !enabled {
+                    Text("草稿操作尚未授权；可先导入并校验，填入按钮保持禁用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let progressText {
+                    Text(progressText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let preview {
+                    Divider()
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(preview.items) { item in
+                                draftPackageRow(item)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 280)
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $showingImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            Task { await importPackage(result) }
+        }
+    }
+
+    @ViewBuilder
+    private func draftPackageRow(_ item: DraftPackagePreviewItem) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.displayName).font(.body.bold())
+                    Text("\(item.businessId) · \(statusText(item))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Pill(text: statusPill(item), tone: statusTone(item))
+            }
+
+            if ["mapping_missing", "mapping_ambiguous"].contains(item.status) {
+                HStack(spacing: 8) {
+                    Picker("目标会话", selection: conversationBinding(for: item.itemId)) {
+                        Text("选择归档会话…").tag("")
+                        ForEach(candidateChoices(for: item), id: \.conversationId) { candidate in
+                            Text(candidate.conversationTitle ?? "未命名会话")
+                                .tag(candidate.conversationId)
+                        }
+                    }
+                    .frame(minWidth: 220)
+
+                    manualButtons(for: item)
+                }
+            } else if item.status == "needs_current_selection" {
+                HStack {
+                    Text("请先在企微手动打开正确的目标会话并保持选中。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    manualButtons(for: item)
+                }
+            } else if item.status == "ready" {
+                HStack {
+                    Spacer()
+                    Button(busyItemID == item.itemId ? "正在定位…" : "填入企微（不发送）") {
+                        Task { await fillSingle(item) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!enabled || batchBusy || busyItemID != nil)
+                }
+            } else if item.status == "failed", item.retryable == true {
+                HStack {
+                    Text("重试前会重新读取并校验企微会话位置。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(busyItemID == item.itemId ? "正在重新校验…" : "重试填入（不发送）") {
+                        Task {
+                            await fillSingle(
+                                item,
+                                useCurrentSelection: item.useCurrentSelection == true,
+                                mappingDecision: item.mappingDecision ?? "none"
+                            )
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .disabled(!enabled || batchBusy || busyItemID != nil)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(0.25),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+    }
+
+    @ViewBuilder
+    private func manualButtons(for item: DraftPackagePreviewItem) -> some View {
+        Button("仅本次使用") {
+            Task { await fillSingle(item, useCurrentSelection: true, mappingDecision: "once") }
+        }
+        .buttonStyle(.bordered)
+        .disabled(!enabled || item.conversationId == nil || batchBusy || busyItemID != nil)
+
+        Button("确认并记住") {
+            Task { await fillSingle(item, useCurrentSelection: true, mappingDecision: "remember") }
+        }
+        .buttonStyle(.bordered)
+        .tint(.orange)
+        .disabled(!enabled || item.conversationId == nil || batchBusy || busyItemID != nil)
+    }
+
+    private func importPackage(_ result: Result<[URL], Error>) async {
+        do {
+            let urls = try result.get()
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let values = try url.resourceValues(forKeys: [.fileSizeKey])
+            guard (values.fileSize ?? 0) <= 1_048_576 else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+            let decoded = try JSONDecoder().decode(StudentTrackDraftPackage.self, from: data)
+            let validated = try await appModel.apiClient.previewDraftPackage(rawJSON: data)
+            guard validated.messageSent == false else {
+                throw DraftSafetyViolation.unknownSendState
+            }
+            await MainActor.run {
+                package = decoded
+                preview = validated
+                progressText = "已校验 \(validated.items.count) 条；草稿正文仅保留在当前窗口内存中。"
+                appModel.notify("草稿包校验通过；没有发送任何消息")
+            }
+        } catch {
+            await MainActor.run {
+                package = nil
+                preview = nil
+                progressText = nil
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    private func fillSingle(
+        _ item: DraftPackagePreviewItem,
+        useCurrentSelection: Bool = false,
+        mappingDecision: String = "none"
+    ) async {
+        await MainActor.run { busyItemID = item.itemId }
+        let result = await performFill(
+            item,
+            useCurrentSelection: useCurrentSelection,
+            mappingDecision: mappingDecision
+        )
+        await MainActor.run {
+            busyItemID = nil
+            appModel.notify(result.ok
+                ? "\(item.displayName)的草稿已填入；没有发送\(result.message.isEmpty ? "" : "；\(result.message)")"
+                : result.message)
+        }
+    }
+
+    /// 批量操作严格串行，系统级错误立即停批；单条定位失败转人工，不阻塞后续条目。
+    private func fillReadyItems() async {
+        let targets = readyItems
+        guard !targets.isEmpty else { return }
+        await MainActor.run { batchBusy = true }
+        var filled = 0
+        var failed = 0
+        var manual = 0
+        var stopped = false
+
+        for (index, item) in targets.enumerated() {
+            await MainActor.run {
+                busyItemID = item.itemId
+                progressText = "正在处理 \(index + 1) / \(targets.count)：\(item.displayName)"
+            }
+            let result = await performFill(item)
+            if result.ok { filled += 1 }
+            else if result.needsManualSelection { manual += 1 }
+            else { failed += 1 }
+            if result.systemFailure {
+                stopped = true
+                break
+            }
+        }
+
+        await MainActor.run {
+            busyItemID = nil
+            batchBusy = false
+            progressText = "已填入 \(filled) · 失败 \(failed) · 转人工 \(manual)；没有发送"
+            appModel.notify(stopped
+                ? "批量因系统异常停止：已填入 \(filled)，失败 \(failed)，转人工 \(manual)；没有发送"
+                : "批量完成：已填入 \(filled)，失败 \(failed)，转人工 \(manual)；没有发送")
+        }
+    }
+
+    private func performFill(
+        _ original: DraftPackagePreviewItem,
+        useCurrentSelection: Bool = false,
+        mappingDecision: String = "none"
+    ) async -> DraftFillAttempt {
+        var item = currentItem(original.itemId) ?? original
+        do {
+            if !useCurrentSelection && item.liveRowIndex == nil {
+                item = try await locate(item)
+                update(item)
+                if item.status != "ready" {
+                    return DraftFillAttempt(
+                        ok: false,
+                        systemFailure: false,
+                        needsManualSelection: true,
+                        message: item.error ?? "请先在企微手动确认目标会话"
+                    )
+                }
+            }
+            guard let conversationId = item.conversationId,
+                  let text = package?.items.first(where: { $0.itemId == item.itemId })?.text
+            else {
+                return DraftFillAttempt(ok: false, systemFailure: false, needsManualSelection: true, message: "请先选择企微会话")
+            }
+
+            let response = try await appModel.apiClient.fillDraft(
+                conversationId: conversationId,
+                text: text,
+                useCurrentSelection: useCurrentSelection,
+                liveRowIndex: item.liveRowIndex,
+                liveExpectedSubtitle: item.liveExpectedSubtitle ?? "",
+                studentId: item.studentId,
+                mappingDecision: mappingDecision
+            )
+            guard response.messageSent == false else {
+                throw DraftSafetyViolation.unknownSendState
+            }
+            item.status = "filled"
+            item.error = response.mappingWarning
+            item.mappingSaved = response.mappingSaved
+            item.retryable = false
+            update(item)
+            return DraftFillAttempt(
+                ok: true,
+                systemFailure: false,
+                needsManualSelection: false,
+                message: response.mappingSaved == true ? "会话映射已记住" : (response.mappingWarning ?? "")
+            )
+        } catch let error as APIError {
+            let selectionCodes = Set([
+                "conversation_identity_ambiguous",
+                "conversation_not_available",
+                "conversation_changed",
+                "current_conversation_not_target",
+            ])
+            let needsSelection = error.code.map(selectionCodes.contains) ?? false
+            item.status = needsSelection ? "needs_current_selection" : "failed"
+            item.error = error.localizedDescription
+            item.errorCode = error.code
+            item.retryable = error.retryable && error.code != "existing_draft_present"
+            item.mappingDecision = mappingDecision
+            item.useCurrentSelection = useCurrentSelection
+            if !useCurrentSelection {
+                // 失败后的下一次操作必须重新读取会话列表，不能复用旧行号。
+                item.liveRowIndex = nil
+                item.liveExpectedSubtitle = ""
+            }
+            update(item)
+            return DraftFillAttempt(
+                ok: false,
+                systemFailure: error.scope != "item",
+                needsManualSelection: needsSelection,
+                message: error.localizedDescription
+            )
+        } catch {
+            item.status = "failed"
+            item.error = error.localizedDescription
+            item.errorCode = "internal_error"
+            item.retryable = false
+            update(item)
+            return DraftFillAttempt(
+                ok: false,
+                systemFailure: true,
+                needsManualSelection: false,
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private func locate(_ original: DraftPackagePreviewItem) async throws -> DraftPackagePreviewItem {
+        var item = original
+        guard let conversationId = item.conversationId else {
+            item.status = "mapping_missing"
+            item.error = "请先选择企微会话"
+            return item
+        }
+
+        let recent = try await appModel.apiClient.matchLiveDraftConversations(
+            conversationIds: [conversationId], scope: "recent"
+        )
+        var match = recent.matches.first
+        if match?.status == "not_found" {
+            match = try await appModel.apiClient.matchLiveDraftConversations(
+                conversationIds: [conversationId], scope: "extended"
+            ).matches.first
+        }
+
+        if match?.status == "ready" {
+            item.status = "ready"
+            item.liveRowIndex = match?.rowIndex
+            item.liveExpectedSubtitle = match?.expectedSubtitle ?? ""
+            item.error = nil
+        } else {
+            item.status = "needs_current_selection"
+            item.liveRowIndex = nil
+            item.liveExpectedSubtitle = ""
+            item.error = match?.status == "ambiguous"
+                ? "会话匹配存在歧义，请人工确认"
+                : "企微前 150 个会话均未找到，请人工确认"
+        }
+        return item
+    }
+
+    private func currentItem(_ itemID: String) -> DraftPackagePreviewItem? {
+        preview?.items.first { $0.itemId == itemID }
+    }
+
+    private func update(_ item: DraftPackagePreviewItem) {
+        guard var value = preview,
+              let index = value.items.firstIndex(where: { $0.itemId == item.itemId })
+        else { return }
+        value.items[index] = item
+        preview = value
+    }
+
+    private func conversationBinding(for itemID: String) -> Binding<String> {
+        Binding(
+            get: { currentItem(itemID)?.conversationId ?? "" },
+            set: { newValue in
+                guard var item = currentItem(itemID) else { return }
+                item.conversationId = newValue.isEmpty ? nil : newValue
+                update(item)
+            }
+        )
+    }
+
+    private func candidateChoices(for item: DraftPackagePreviewItem) -> [DraftConversationCandidate] {
+        if !item.conversationCandidates.isEmpty { return item.conversationCandidates }
+        return conversations.map {
+            DraftConversationCandidate(conversationId: $0.id, conversationTitle: $0.title)
+        }
+    }
+
+    private func statusText(_ item: DraftPackagePreviewItem) -> String {
+        switch item.status {
+        case "ready": "映射已确认，等待实时定位"
+        case "mapping_missing": "没有已确认会话映射"
+        case "mapping_ambiguous": "存在多个会话映射"
+        case "needs_current_selection": item.error ?? "需要人工确认当前企微会话"
+        case "filled": item.mappingSaved == true ? "草稿已填入，会话映射已记住" : "草稿已填入，尚未发送"
+        case "failed": item.error ?? "填入失败"
+        default: item.status
+        }
+    }
+
+    private func statusPill(_ item: DraftPackagePreviewItem) -> String {
+        switch item.status {
+        case "ready": "待填入"
+        case "filled": "未发送"
+        case "failed": "失败"
+        default: "需确认"
+        }
+    }
+
+    private func statusTone(_ item: DraftPackagePreviewItem) -> PillTone {
+        switch item.status {
+        case "ready": .blue
+        case "filled": .green
+        case "failed": .amber
+        default: .neutral
         }
     }
 }
@@ -172,6 +704,11 @@ private struct MessagePane: View {
     let conversation: Conversation
     let messages: [Message]
     let loading: Bool
+    @Binding var draft: String
+    let draftEnabled: Bool
+    let draftBusy: Bool
+    let requiresCurrentSelection: Bool
+    let onFill: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -210,6 +747,59 @@ private struct MessagePane: View {
                     .padding(16)
                 }
             }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("企微草稿").font(.caption.bold())
+                    Spacer()
+                    Text("\(draft.count) / 5000 · 已有企微草稿不会被覆盖")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                TextEditor(text: $draft)
+                    .frame(minHeight: 64, maxHeight: 96)
+                    .padding(4)
+                    .background(
+                        Color(nsColor: .controlBackgroundColor).opacity(0.4),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .disabled(!draftEnabled || draftBusy)
+                    .onChange(of: draft) { _, value in
+                        if value.count > 5000 { draft = String(value.prefix(5000)) }
+                    }
+
+                if !draftEnabled {
+                    Text("请先在“设置与隐私”完成一次 draft-fill-v1 授权。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if requiresCurrentSelection {
+                    AmberBanner(
+                        text: "需要你确认同名会话",
+                        description: "先在企业微信手动打开正确会话并保持选中；WCG 不按姓名猜测。",
+                        slim: true
+                    )
+                }
+
+                HStack {
+                    Text("只填入空白输入框，最终发送仍由你在企微完成。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button {
+                        onFill(requiresCurrentSelection)
+                    } label: {
+                        Text(draftBusy
+                            ? "正在校验…"
+                            : (requiresCurrentSelection ? "校验当前会话并填入" : "填入企微（不发送）"))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(requiresCurrentSelection ? .orange : .accentColor)
+                    .disabled(!draftEnabled || draftBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(12)
         }
     }
 }

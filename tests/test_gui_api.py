@@ -44,6 +44,11 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
         self.assertEqual(409, response.status_code)
 
+    def test_api_only_backend_never_mounts_legacy_webui(self):
+        response = self.client.get("/")
+        self.assertEqual(404, response.status_code)
+        self.assertEqual({"detail": "Not Found"}, response.json())
+
     def test_rejects_forwarded_requests_and_unexpected_host(self):
         for header, value in (
             ("Forwarded", "for=127.0.0.1"),

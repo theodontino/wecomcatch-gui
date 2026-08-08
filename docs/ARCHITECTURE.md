@@ -34,13 +34,21 @@ Accessibility discovery
   -> local Markdown export
 ```
 
-## Independent local GUI
+## Native local application
 
-WCG is a React/Vite single-page application served by FastAPI on
-`127.0.0.1:3210`. API routes use the `/api/v1` prefix and task progress uses
-Server-Sent Events. Existing CLI commands remain the orchestration primitives;
-the GUI task manager starts only public CLI commands and records no message body
-in its task log.
+WCG is a macOS SwiftUI application backed by an API-only FastAPI process on
+`127.0.0.1:3210`. The release `.app` owns and terminates its bundled backend;
+source checkouts can use `./bin/wecomcatch gui`, which launches SwiftUI instead
+of a browser. API routes use the `/api/v1` prefix and task progress uses
+Server-Sent Events. The backend never mounts static web assets. The frozen
+React/Vite beta.5 source remains under `legacy/webui/` for archaeology only and
+is outside CI build/test execution and packaging (the repository-wide privacy gate may still scan it).
+
+The SwiftUI client never opens SQLite or project configuration directly. It
+uses versioned loopback APIs, exact Origin/CSRF checks and the existing backend
+state machines. Existing CLI commands remain the orchestration primitives; the
+GUI task manager starts only public CLI commands and records no message body in
+its task log.
 
 The primary integration boundary is deliberately generic:
 
