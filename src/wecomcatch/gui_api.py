@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -418,6 +419,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "wcc_csrf", csrf_token, httponly=True, samesite="strict", secure=False, path="/"
         )
         return response
+
+    @app.get("/api/v1/runtime/identity")
+    def runtime_identity():
+        return {
+            "service": "wecomcatch-gui",
+            "apiVersion": "v1",
+            "appVersion": __version__,
+            "pid": os.getpid(),
+        }
 
     @app.get("/api/v1/overview")
     def overview():

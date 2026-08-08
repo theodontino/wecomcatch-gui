@@ -218,6 +218,11 @@ final class APIClient {
 
     // MARK: - 2. 概览（1 个路由）
 
+    /// GET /api/v1/runtime/identity — 验证 3210 上确实是兼容的 WCG 后端
+    func fetchBackendIdentity() async throws -> BackendIdentity {
+        try await get("api/v1/runtime/identity")
+    }
+
     /// GET /api/v1/overview
     func fetchOverview() async throws -> OverviewData {
         try await get("api/v1/overview")

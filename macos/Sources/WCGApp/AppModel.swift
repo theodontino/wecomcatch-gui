@@ -10,6 +10,8 @@ final class AppModel {
     // 后端连接
     var apiBaseURL: URL
     var backendStatus: BackendStatus = .unknown
+    var backendIssue: BackendIssue?
+    var backendConflict: BackendConflict?
     var lastOverview: OverviewData?
 
     // 导航
@@ -25,7 +27,8 @@ final class AppModel {
     var activePipelineOperation: String?
 
     let apiClient: APIClient
-    private let backendController: BackendProcessController
+    private let backendController: any BackendProcessControlling
+    private var automaticRestartUsed = false
 
     // SSE 监听任务句柄，避免重复启动
     private var listenerTask: Task<Void, Never>?
@@ -34,12 +37,17 @@ final class AppModel {
     init(
         baseURL: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        backendController: BackendProcessController = .shared
+        backendController: any BackendProcessControlling = BackendProcessController.shared
     ) {
         let resolvedBaseURL = baseURL ?? Self.resolveAPIBaseURL(environment: environment)
         self.apiBaseURL = resolvedBaseURL
         self.apiClient = APIClient(baseURL: resolvedBaseURL)
         self.backendController = backendController
+        backendController.unexpectedExitHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.recoverAfterUnexpectedExit()
+            }
+        }
     }
 
     /// 开发/测试可用不同 loopback 端口，生产默认仍固定为 3210。
@@ -59,36 +67,124 @@ final class AppModel {
 
     /// 探测后端是否在线，在线则拉取概览数据
     func probeBackend() async {
+        backendStatus = .unknown
+        backendIssue = nil
+        backendConflict = nil
+        automaticRestartUsed = false
         do {
-            try await refreshDashboard()
-            backendStatus = .running
-            startEventListener()
-        } catch let error as URLError where [.cannotConnectToHost, .timedOut].contains(error.code) {
-            guard backendController.startBundledBackend() else {
-                backendStatus = .stopped
-                return
-            }
-            await connectToStartingBackend()
+            try await connectToBackend()
+            markBackendRunning()
         } catch {
-            backendStatus = .error
+            await recoverBackend()
         }
     }
 
+    /// 用户确认后才会结束未知冲突进程；控制器会再次核对 PID，避免复用误杀。
+    func resolveBackendConflict() async {
+        guard let conflict = backendConflict else { return }
+        backendStatus = .recovering
+        backendIssue = nil
+        let controller = backendController
+        let result = await Task.detached(priority: .userInitiated) {
+            controller.terminateConflictAndRestart(conflict)
+        }.value
+        await handleLaunchResult(result)
+    }
+
+    private func connectToBackend() async throws {
+        let identity = try await apiClient.fetchBackendIdentity()
+        guard identity.service == "wecomcatch-gui", identity.apiVersion == "v1" else {
+            throw BackendValidationError.incompatibleService
+        }
+        if let expectedVersion = Bundle.main.object(
+            forInfoDictionaryKey: "WCGFullVersion"
+        ) as? String,
+        !expectedVersion.isEmpty,
+        identity.appVersion != expectedVersion {
+            throw BackendValidationError.incompatibleService
+        }
+        try await refreshDashboard()
+        _ = backendController.adoptExistingBackend(pid: identity.pid)
+    }
+
     /// 内置进程刚启动时做一次有界就绪等待；不会形成后台轮询。
-    private func connectToStartingBackend() async {
+    private func connectToStartingBackend() async -> Bool {
         let delays: [UInt64] = [80, 160, 320, 640, 1_000, 1_000]
         for delay in delays {
             try? await Task.sleep(nanoseconds: delay * 1_000_000)
             do {
-                try await refreshDashboard()
-                backendStatus = .running
-                startEventListener()
-                return
+                try await connectToBackend()
+                markBackendRunning()
+                return true
             } catch {
                 continue
             }
         }
-        backendStatus = .stopped
+        return false
+    }
+
+    private func recoverBackend() async {
+        backendStatus = .recovering
+        backendIssue = nil
+        backendConflict = nil
+        let controller = backendController
+        let result = await Task.detached(priority: .userInitiated) {
+            controller.startBundledBackend()
+        }.value
+        await handleLaunchResult(result)
+    }
+
+    private func handleLaunchResult(_ result: BackendLaunchResult) async {
+        switch result {
+        case .started:
+            backendConflict = nil
+            if await connectToStartingBackend() { return }
+            if !automaticRestartUsed {
+                automaticRestartUsed = true
+                let controller = backendController
+                let retryResult = await Task.detached(priority: .userInitiated) {
+                    controller.stop()
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    return controller.startBundledBackend()
+                }.value
+                await handleLaunchResult(retryResult)
+                return
+            }
+            backendIssue = BackendIssue(
+                code: .backendExited,
+                message: "本机服务未能完成启动，自动恢复已停止"
+            )
+            backendStatus = .error
+        case .conflict(let conflict):
+            backendIssue = nil
+            backendConflict = conflict
+            backendStatus = .error
+        case .failed(let issue):
+            backendConflict = nil
+            backendIssue = issue
+            backendStatus = issue.code == .bundledBackendMissing ? .stopped : .error
+        }
+    }
+
+    private func recoverAfterUnexpectedExit() async {
+        guard backendStatus == .running else { return }
+        if automaticRestartUsed {
+            backendIssue = BackendIssue(
+                code: .backendExited,
+                message: "本机服务再次意外退出，自动恢复已停止"
+            )
+            backendStatus = .error
+            return
+        }
+        automaticRestartUsed = true
+        await recoverBackend()
+    }
+
+    private func markBackendRunning() {
+        backendIssue = nil
+        backendConflict = nil
+        backendStatus = .running
+        startEventListener()
     }
 
     /// 显示一条 toast 通知，约 3.6 秒后自动清除
@@ -187,6 +283,7 @@ final class AppModel {
 
 enum BackendStatus: Equatable {
     case unknown
+    case recovering
     case running
     case stopped  // 后端未启动，提示用户运行 make gui
     case error
@@ -194,6 +291,7 @@ enum BackendStatus: Equatable {
     var label: String {
         switch self {
         case .unknown: "正在连接…"
+        case .recovering: "正在恢复…"
         case .running: "已连接"
         case .stopped: "未启动"
         case .error: "连接异常"
@@ -201,6 +299,10 @@ enum BackendStatus: Equatable {
     }
 
     var isOnline: Bool { self == .running }
+}
+
+private enum BackendValidationError: Error {
+    case incompatibleService
 }
 
 /// 11 个页面，处理流水线为一级导航（主工作流）

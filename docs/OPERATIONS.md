@@ -29,6 +29,13 @@ bundled backend and stores runtime/configuration under
 `~/Library/Application Support/WCG`, with build cache under `~/Library/Caches/WCG`.
 The frozen WebUI under `legacy/webui/` is not a recovery path and is not rebuilt.
 
+The packaged app manages that backend automatically. It reuses a healthy
+compatible instance, gently replaces an orphaned backend only after verifying
+its executable path, and attempts one bounded restart after an unexpected exit.
+If another process owns port 3210, WCG shows its sanitized name and PID and asks
+before sending `SIGTERM`; it never escalates to `SIGKILL` or silently switches
+ports.
+
 The primary processing workspace has three explicit checkpoints:
 
 1. Explicitly refresh the StudentTrack roster when needed, then run **确定性初筛**. It scans

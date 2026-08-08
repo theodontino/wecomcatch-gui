@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from wecomcatch import database, drafting, gui_api, gui_database, message_packages
+from wecomcatch import __version__, database, drafting, gui_api, gui_database, message_packages
 from wecomcatch.gui_api import ALLOWED_ORIGIN, create_app
 
 
@@ -48,6 +48,17 @@ class GuiApiSecurityTest(unittest.TestCase):
         response = self.client.get("/")
         self.assertEqual(404, response.status_code)
         self.assertEqual({"detail": "Not Found"}, response.json())
+
+    def test_runtime_identity_is_minimal_and_versioned(self):
+        response = self.client.get("/api/v1/runtime/identity")
+
+        self.assertEqual(200, response.status_code)
+        payload = response.json()
+        self.assertEqual({"service", "apiVersion", "appVersion", "pid"}, set(payload))
+        self.assertEqual("wecomcatch-gui", payload["service"])
+        self.assertEqual("v1", payload["apiVersion"])
+        self.assertEqual(__version__, payload["appVersion"])
+        self.assertGreater(payload["pid"], 0)
 
     def test_rejects_forwarded_requests_and_unexpected_host(self):
         for header, value in (

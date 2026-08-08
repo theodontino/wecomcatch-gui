@@ -90,6 +90,8 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <string>$MARKETING_VERSION</string>
     <key>CFBundleVersion</key>
     <string>$APP_BUILD_VERSION</string>
+    <key>WCGFullVersion</key>
+    <string>$APP_VERSION</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

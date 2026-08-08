@@ -4,6 +4,36 @@
 import XCTest
 @testable import WCGApp
 
+private final class MockBackendController: BackendProcessControlling, @unchecked Sendable {
+    var unexpectedExitHandler: (@Sendable () -> Void)?
+    var startResult: BackendLaunchResult
+    var conflictResult: BackendLaunchResult
+    private(set) var stopCount = 0
+    private(set) var startCount = 0
+    private(set) var adoptedPIDs: [Int32] = []
+
+    init(
+        startResult: BackendLaunchResult,
+        conflictResult: BackendLaunchResult? = nil
+    ) {
+        self.startResult = startResult
+        self.conflictResult = conflictResult ?? startResult
+    }
+
+    func startBundledBackend() -> BackendLaunchResult {
+        startCount += 1
+        return startResult
+    }
+    func adoptExistingBackend(pid: Int32) -> Bool {
+        adoptedPIDs.append(pid)
+        return true
+    }
+    func terminateConflictAndRestart(_ conflict: BackendConflict) -> BackendLaunchResult {
+        conflictResult
+    }
+    func stop() { stopCount += 1 }
+}
+
 final class AppModelTests: XCTestCase {
 
     func testAPIBaseURLCanUseAlternateLoopbackPortForIsolatedSmokeTests() {
@@ -38,6 +68,10 @@ final class AppModelTests: XCTestCase {
         // 后端在线时 backendStatus = .running，lastOverview 非空
         MockURLProtocol.handler = { request in
             let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/runtime/identity") {
+                let body = sampleBackendIdentityJSON.data(using: .utf8)!
+                return (makeResponse(url: request.url!), body)
+            }
             if path.hasSuffix("/api/v1/overview") {
                 let body = sampleOverviewJSON.data(using: .utf8)!
                 return (makeResponse(url: request.url!), body)
@@ -47,13 +81,19 @@ final class AppModelTests: XCTestCase {
             return (makeResponse(url: request.url!, statusCode: 404), body)
         }
 
-        let appModel = AppModel()
+        let controller = MockBackendController(
+            startResult: .failed(
+                BackendIssue(code: .backendLaunchFailed, message: "不应启动")
+            )
+        )
+        let appModel = AppModel(backendController: controller)
         await appModel.probeBackend()
 
         XCTAssertEqual(appModel.backendStatus, .running, "后端在线时应为 .running")
         XCTAssertNotNil(appModel.lastOverview, "在线时应填充 lastOverview")
         XCTAssertEqual(appModel.lastOverview?.conversations, 17)
         XCTAssertEqual(appModel.lastOverview?.pendingTriage, 3)
+        XCTAssertEqual(controller.adoptedPIDs, [4242])
     }
 
     @MainActor
@@ -91,10 +131,74 @@ final class AppModelTests: XCTestCase {
             return (makeResponse(url: request.url!, statusCode: 500), body)
         }
 
-        let appModel = AppModel()
+        let controller = MockBackendController(
+            startResult: .failed(
+                BackendIssue(code: .backendLaunchFailed, message: "无法启动 WCG 本机服务")
+            )
+        )
+        let appModel = AppModel(backendController: controller)
         await appModel.probeBackend()
 
         XCTAssertEqual(appModel.backendStatus, .error, "500 错误应为 .error")
+    }
+
+    @MainActor
+    func testProbeBackendSurfacesUnknownPortConflict() async {
+        MockURLProtocol.handler = { _ in throw URLError(.cannotConnectToHost) }
+        let conflict = BackendConflict(pid: 4321, processName: "LocalServer", verifiedWCG: false)
+        let controller = MockBackendController(startResult: .conflict(conflict))
+        let appModel = AppModel(backendController: controller)
+
+        await appModel.probeBackend()
+
+        XCTAssertEqual(appModel.backendStatus, .error)
+        XCTAssertEqual(appModel.backendConflict, conflict)
+        XCTAssertNil(appModel.backendIssue)
+    }
+
+    @MainActor
+    func testConflictResolutionClearsStaleConflictWhenRestartFails() async {
+        MockURLProtocol.handler = { _ in throw URLError(.cannotConnectToHost) }
+        let conflict = BackendConflict(pid: 4321, processName: "LocalServer", verifiedWCG: false)
+        let issue = BackendIssue(code: .backendLaunchFailed, message: "无法启动 WCG 本机服务")
+        let controller = MockBackendController(
+            startResult: .conflict(conflict),
+            conflictResult: .failed(issue)
+        )
+        let appModel = AppModel(backendController: controller)
+        await appModel.probeBackend()
+
+        await appModel.resolveBackendConflict()
+
+        XCTAssertNil(appModel.backendConflict)
+        XCTAssertEqual(appModel.backendIssue, issue)
+        XCTAssertEqual(appModel.backendStatus, .error)
+    }
+
+    @MainActor
+    func testUnexpectedExitAttemptsOneAutomaticRecovery() async {
+        let issue = BackendIssue(code: .backendLaunchFailed, message: "无法启动 WCG 本机服务")
+        let controller = MockBackendController(startResult: .failed(issue))
+        let appModel = AppModel(backendController: controller)
+        appModel.backendStatus = .running
+
+        controller.unexpectedExitHandler?()
+        for _ in 0..<20 where appModel.backendStatus != .error {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(controller.startCount, 1)
+        XCTAssertEqual(appModel.backendStatus, .error)
+        XCTAssertEqual(appModel.backendIssue, issue)
+
+        appModel.backendStatus = .running
+        controller.unexpectedExitHandler?()
+        for _ in 0..<20 where appModel.backendStatus != .error {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(controller.startCount, 1, "第二次异常退出不应形成重启循环")
+        XCTAssertEqual(appModel.backendIssue?.code, .backendExited)
     }
 
     // MARK: - notify
@@ -475,6 +579,7 @@ final class AppModelTests: XCTestCase {
 
     func testBackendStatusLabels() {
         XCTAssertEqual(BackendStatus.unknown.label, "正在连接…")
+        XCTAssertEqual(BackendStatus.recovering.label, "正在恢复…")
         XCTAssertEqual(BackendStatus.running.label, "已连接")
         XCTAssertEqual(BackendStatus.stopped.label, "未启动")
         XCTAssertEqual(BackendStatus.error.label, "连接异常")
@@ -483,6 +588,7 @@ final class AppModelTests: XCTestCase {
     func testBackendStatusIsOnline() {
         XCTAssertTrue(BackendStatus.running.isOnline)
         XCTAssertFalse(BackendStatus.unknown.isOnline)
+        XCTAssertFalse(BackendStatus.recovering.isOnline)
         XCTAssertFalse(BackendStatus.stopped.isOnline)
         XCTAssertFalse(BackendStatus.error.isOnline)
     }

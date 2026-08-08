@@ -3,6 +3,13 @@
 
 import Foundation
 
+struct BackendIdentity: Codable, Equatable {
+    let service: String
+    let apiVersion: String
+    let appVersion: String
+    let pid: Int32
+}
+
 // MARK: - 概览
 
 /// /api/v1/overview 响应

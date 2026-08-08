@@ -5,6 +5,15 @@
 import Foundation
 import XCTest
 
+let sampleBackendIdentityJSON = """
+{
+  "service": "wecomcatch-gui",
+  "apiVersion": "v1",
+  "appVersion": "0.6.0-beta.1",
+  "pid": 4242
+}
+"""
+
 // MARK: - 合成 JSON Fixture
 
 /// /api/v1/overview 响应：含 archive.conversations 字典、candidates 字典、sync.started_at、safetyMode、cloudModelEnabled、tasks

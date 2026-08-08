@@ -17,6 +17,20 @@ final class APIClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFetchBackendIdentity() async throws {
+        MockURLProtocol.handler = { request in
+            let body = sampleBackendIdentityJSON.data(using: .utf8)!
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let identity = try await APIClient(baseURL: testBaseURL).fetchBackendIdentity()
+
+        XCTAssertEqual(identity.service, "wecomcatch-gui")
+        XCTAssertEqual(identity.apiVersion, "v1")
+        XCTAssertEqual(identity.appVersion, "0.6.0-beta.1")
+        XCTAssertEqual(identity.pid, 4242)
+    }
+
     // MARK: - CSRF 机制
 
     func testCSRFTokenFetchedBeforeWrite() async throws {
