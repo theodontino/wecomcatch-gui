@@ -119,8 +119,14 @@ final class AppModel {
     }
 
     /// 重新拉取 overview，并从同一响应更新后台任务，避免第二套原始 JSON 请求。
-    func refreshBackgroundTasks() async {
-        try? await refreshDashboard()
+    @discardableResult
+    func refreshBackgroundTasks() async -> Bool {
+        do {
+            try await refreshDashboard()
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// 更新概览本体后，独立补充流水线、中转和异常指标。

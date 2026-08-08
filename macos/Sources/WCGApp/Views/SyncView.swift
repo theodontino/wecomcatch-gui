@@ -9,6 +9,7 @@ struct SyncView: View {
 
     @State private var busy: Bool = false
     @State private var startingCommand: String? = nil
+    @State private var refreshingStatus = false
 
     var body: some View {
         ScrollView {
@@ -46,13 +47,26 @@ struct SyncView: View {
                                 Text("任务与检查点").font(.headline)
                             }
                             Spacer()
-                            Button {
-                                Task { await start(command: "export") }
-                            } label: {
-                                Text("刷新归档导出")
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await refreshStatus(showToast: true) }
+                                } label: {
+                                    if refreshingStatus {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                    Text("刷新状态")
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(refreshingStatus)
+
+                                Button {
+                                    Task { await start(command: "export") }
+                                } label: {
+                                    Text("导出归档")
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(busy)
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(busy)
                         }
 
                         if appModel.backgroundTasks.isEmpty {
@@ -72,11 +86,23 @@ struct SyncView: View {
             }
             .padding(24)
         }
-        .onAppear {
-            busy = appModel.backgroundTasks.contains { $0.status == "running" }
+        .task {
+            await refreshStatus(showToast: false)
         }
         .onChange(of: appModel.backgroundTasks) { _, newTasks in
             busy = newTasks.contains { $0.status == "running" }
+        }
+    }
+
+    /// 页面出现时和用户主动点击时各拉一次权威快照；不做固定轮询。
+    private func refreshStatus(showToast: Bool) async {
+        guard !refreshingStatus else { return }
+        refreshingStatus = true
+        let succeeded = await appModel.refreshBackgroundTasks()
+        busy = appModel.backgroundTasks.contains { $0.status == "running" }
+        refreshingStatus = false
+        if showToast {
+            notify(succeeded ? "任务状态已刷新" : "无法刷新任务状态")
         }
     }
 
@@ -162,6 +188,13 @@ private struct TaskRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if task.status == "failed", let error = task.error, !error.isEmpty {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let startedAt = task.startedAt {

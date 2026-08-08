@@ -101,6 +101,26 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertNil(task.error)
     }
 
+    func testFailedTaskErrorCodeDecoding() throws {
+        let task = try decode(
+            """
+            {
+              "id": "task-test-failed",
+              "command": "sync-start",
+              "status": "failed",
+              "phase": "failed",
+              "progress": 100,
+              "error": "需要授予辅助功能权限",
+              "errorCode": "accessibility_permission_required"
+            }
+            """,
+            as: TaskInfo.self
+        )
+
+        XCTAssertEqual(task.error, "需要授予辅助功能权限")
+        XCTAssertEqual(task.errorCode, "accessibility_permission_required")
+    }
+
     func testSummarizeBatchTaskInfoDecoding() throws {
         // 验证 summarize-batch 专属字段
         let task = try decode(sampleSummarizeBatchTaskJSON, as: TaskInfo.self)

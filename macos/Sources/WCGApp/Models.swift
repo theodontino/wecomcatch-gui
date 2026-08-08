@@ -98,6 +98,7 @@ struct TaskInfo: Codable {
     let startedAt: String?
     let finishedAt: String?
     let error: String?
+    let errorCode: String?
     let targetCount: Int?
     let completedCount: Int?
     let failedCount: Int?
@@ -115,6 +116,8 @@ extension TaskInfo: Equatable {
             && lhs.status == rhs.status
             && lhs.phase == rhs.phase
             && lhs.progress == rhs.progress
+            && lhs.error == rhs.error
+            && lhs.errorCode == rhs.errorCode
     }
 }
 
