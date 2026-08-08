@@ -15,6 +15,29 @@ static NSString *Role(AXUIElementRef element) {
     return [value isKindOfClass:[NSString class]] ? value : nil;
 }
 
+static NSString *ElementText(AXUIElementRef element) {
+    for (id attributeName in @[
+        (__bridge NSString *)kAXValueAttribute,
+        (__bridge NSString *)kAXTitleAttribute,
+        (__bridge NSString *)kAXDescriptionAttribute
+    ]) {
+        id value = Attr(element, (__bridge CFStringRef)attributeName);
+        if ([value isKindOfClass:[NSString class]] && [value length] > 0) return value;
+    }
+    return nil;
+}
+
+static NSString *NormalizedText(NSString *value) {
+    if (![value isKindOfClass:[NSString class]]) return @"";
+    NSArray *parts = [value componentsSeparatedByCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSPredicate *nonEmpty = [NSPredicate predicateWithBlock:^BOOL(NSString *part, NSDictionary *_) {
+        return part.length > 0;
+    }];
+    return [[[parts filteredArrayUsingPredicate:nonEmpty] componentsJoinedByString:@" "]
+        lowercaseString];
+}
+
 static CGSize AXElementSize(AXUIElementRef element) {
     id raw = Attr(element, kAXSizeAttribute);
     CGSize size = CGSizeZero;
@@ -31,14 +54,6 @@ static CGPoint AXElementPosition(AXUIElementRef element) {
         AXValueGetValue((__bridge AXValueRef)raw, kAXValueCGPointType, &point);
     }
     return point;
-}
-
-static NSString *NormalizedText(NSString *value) {
-    if (![value isKindOfClass:[NSString class]]) return @"";
-    NSArray *parts = [value componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return [[parts filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *part, NSDictionary *_) {
-        return part.length > 0;
-    }]] componentsJoinedByString:@" "];
 }
 
 static NSRunningApplication *FindApplication(NSArray<NSString *> *names) {
@@ -68,107 +83,170 @@ static AXUIElementRef LargestWindow(AXUIElementRef appElement) {
     return largest;
 }
 
-static void FindTables(AXUIElementRef element, NSInteger depth, NSMutableArray *tables) {
-    if (depth > 14) return;
-    if ([Role(element) isEqualToString:(__bridge NSString *)kAXTableRole]) {
-        [tables addObject:(__bridge id)element];
-        return;
-    }
+static BOOL IsExpectedHeaderTitle(
+    AXUIElementRef element,
+    NSString *expectedTitle,
+    CGRect headerRegion
+) {
+    NSString *text = ElementText(element);
+    if (![NormalizedText(text) isEqualToString:NormalizedText(expectedTitle)]) return NO;
+    CGRect frame = (CGRect){AXElementPosition(element), AXElementSize(element)};
+    return CGRectIntersectsRect(frame, headerRegion);
+}
+
+static BOOL NearbyContainsExpectedHeaderTitle(
+    AXUIElementRef element,
+    NSInteger depth,
+    NSString *expectedTitle,
+    CGRect headerRegion
+) {
+    if (depth > 4) return NO;
+    if (IsExpectedHeaderTitle(element, expectedTitle, headerRegion)) return YES;
     id children = Attr(element, kAXChildrenAttribute);
-    if (![children isKindOfClass:[NSArray class]]) return;
-    for (id childObject in children) {
-        FindTables((__bridge AXUIElementRef)childObject, depth + 1, tables);
-    }
-}
-
-static NSArray *ConversationRows(AXUIElementRef table) {
-    id children = Attr(table, kAXChildrenAttribute);
-    if (![children isKindOfClass:[NSArray class]]) return @[];
-    NSMutableArray *rows = [NSMutableArray array];
-    for (id childObject in children) {
-        AXUIElementRef child = (__bridge AXUIElementRef)childObject;
-        CGSize size = AXElementSize(child);
-        if ([Role(child) isEqualToString:(__bridge NSString *)kAXRowRole]
-            && size.width >= 180 && size.width <= 400
-            && size.height >= 50 && size.height <= 90) {
-            [rows addObject:childObject];
-        }
-    }
-    return rows;
-}
-
-static void CollectStaticText(AXUIElementRef element, NSInteger depth, NSMutableArray *texts) {
-    if (depth > 8) return;
-    if ([Role(element) isEqualToString:(__bridge NSString *)kAXStaticTextRole]) {
-        id value = Attr(element, kAXValueAttribute) ?: Attr(element, kAXTitleAttribute);
-        NSString *text = NormalizedText([value isKindOfClass:[NSString class]] ? value : nil);
-        if (text.length > 0 && text.length <= 300) [texts addObject:text];
-    }
-    id children = Attr(element, kAXChildrenAttribute);
-    if (![children isKindOfClass:[NSArray class]]) return;
-    for (id childObject in children) {
-        CollectStaticText((__bridge AXUIElementRef)childObject, depth + 1, texts);
-    }
-}
-
-static BOOL SelectedConversationMatches(AXUIElementRef root, NSString *expectedTitle) {
-    NSMutableArray *tables = [NSMutableArray array];
-    FindTables(root, 0, tables);
-    for (id tableObject in tables) {
-        AXUIElementRef table = (__bridge AXUIElementRef)tableObject;
-        CGSize tableSize = AXElementSize(table);
-        if (tableSize.width < 180 || tableSize.width > 400) continue;
-        for (id rowObject in ConversationRows(table)) {
-            AXUIElementRef row = (__bridge AXUIElementRef)rowObject;
-            id selected = Attr(row, kAXSelectedAttribute);
-            if (![selected isKindOfClass:[NSNumber class]] || ![selected boolValue]) continue;
-            NSMutableArray *texts = [NSMutableArray array];
-            CollectStaticText(row, 0, texts);
-            NSString *expected = [NormalizedText(expectedTitle) lowercaseString];
-            for (NSString *text in texts) {
-                if ([[NormalizedText(text) lowercaseString] isEqualToString:expected]) return YES;
-            }
-            return NO;
-        }
+    if (![children isKindOfClass:[NSArray class]]) return NO;
+    NSUInteger childLimit = MIN([(NSArray *)children count], 32);
+    for (NSUInteger index = 0; index < childLimit; index++) {
+        if (NearbyContainsExpectedHeaderTitle(
+            (__bridge AXUIElementRef)children[index],
+            depth + 1,
+            expectedTitle,
+            headerRegion
+        )) return YES;
     }
     return NO;
 }
 
-static void CollectComposers(
+static BOOL HeaderContainsExpectedTitle(CGRect windowFrame, NSString *expectedTitle) {
+    static const CGFloat xRatios[] = {0.28, 0.36, 0.48, 0.62, 0.78, 0.90};
+    static const CGFloat yRatios[] = {0.06, 0.10, 0.14, 0.18};
+    CGRect headerRegion = CGRectMake(
+        CGRectGetMinX(windowFrame) + windowFrame.size.width * 0.22,
+        CGRectGetMinY(windowFrame),
+        windowFrame.size.width * 0.78,
+        windowFrame.size.height * 0.22
+    );
+    AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+    for (NSUInteger xIndex = 0; xIndex < sizeof(xRatios) / sizeof(CGFloat); xIndex++) {
+        for (NSUInteger yIndex = 0; yIndex < sizeof(yRatios) / sizeof(CGFloat); yIndex++) {
+            CGPoint point = CGPointMake(
+                CGRectGetMinX(windowFrame) + windowFrame.size.width * xRatios[xIndex],
+                CGRectGetMinY(windowFrame) + windowFrame.size.height * yRatios[yIndex]
+            );
+            AXUIElementRef hit = NULL;
+            if (AXUIElementCopyElementAtPosition(systemWide, point.x, point.y, &hit)
+                != kAXErrorSuccess || hit == NULL) continue;
+            BOOL matched = NO;
+            id currentObject = (__bridge id)hit;
+            for (NSInteger depth = 0; currentObject && depth <= 6 && !matched; depth++) {
+                AXUIElementRef current = (__bridge AXUIElementRef)currentObject;
+                matched = NearbyContainsExpectedHeaderTitle(
+                    current, 0, expectedTitle, headerRegion
+                );
+                currentObject = Attr(current, kAXParentAttribute);
+            }
+            CFRelease(hit);
+            if (matched) {
+                CFRelease(systemWide);
+                return YES;
+            }
+        }
+    }
+    CFRelease(systemWide);
+    return NO;
+}
+
+static BOOL IsComposerCandidate(AXUIElementRef element, CGRect windowFrame) {
+    if (![Role(element) isEqualToString:(__bridge NSString *)kAXTextAreaRole]) return NO;
+    id enabled = Attr(element, kAXEnabledAttribute);
+    if ([enabled isKindOfClass:[NSNumber class]] && ![enabled boolValue]) return NO;
+
+    Boolean valueSettable = false;
+    if (AXUIElementIsAttributeSettable(element, kAXValueAttribute, &valueSettable) != kAXErrorSuccess
+        || !valueSettable) return NO;
+
+    CGPoint point = AXElementPosition(element);
+    CGSize size = AXElementSize(element);
+    CGRect frame = (CGRect){point, size};
+    CGRect composerRegion = CGRectMake(
+        CGRectGetMinX(windowFrame) + windowFrame.size.width * 0.22,
+        CGRectGetMinY(windowFrame) + windowFrame.size.height * 0.55,
+        windowFrame.size.width * 0.78,
+        windowFrame.size.height * 0.45
+    );
+    return size.width >= 200 && size.height >= 24
+        && CGRectIntersectsRect(frame, composerRegion)
+        && CGRectContainsRect(CGRectInset(windowFrame, -2, -2), frame);
+}
+
+static void AddUniqueComposer(AXUIElementRef element, NSMutableArray *composers) {
+    for (id existingObject in composers) {
+        if (CFEqual((__bridge CFTypeRef)existingObject, element)) return;
+    }
+    [composers addObject:(__bridge id)element];
+}
+
+static void CollectComposerFromParentChain(
+    AXUIElementRef element,
+    CGRect windowFrame,
+    NSMutableArray *composers
+) {
+    id currentObject = (__bridge id)element;
+    for (NSInteger depth = 0; currentObject && depth <= 8; depth++) {
+        AXUIElementRef current = (__bridge AXUIElementRef)currentObject;
+        if (IsComposerCandidate(current, windowFrame)) {
+            AddUniqueComposer(current, composers);
+        }
+        currentObject = Attr(current, kAXParentAttribute);
+    }
+}
+
+static void CollectNearbyComposers(
     AXUIElementRef element,
     NSInteger depth,
     CGRect windowFrame,
     NSMutableArray *composers
 ) {
-    if (depth > 16) return;
-    if ([Role(element) isEqualToString:(__bridge NSString *)kAXTextAreaRole]) {
-        Boolean valueSettable = false;
-        id enabled = Attr(element, kAXEnabledAttribute);
-        CGPoint point = AXElementPosition(element);
-        CGSize size = AXElementSize(element);
-        BOOL inComposerRegion = point.x >= CGRectGetMinX(windowFrame) + 300
-            && point.y >= CGRectGetMinY(windowFrame) + windowFrame.size.height * 0.5
-            && size.width >= 250 && size.height >= 30
-            && CGRectGetMaxX((CGRect){point, size}) <= CGRectGetMaxX(windowFrame) + 2
-            && CGRectGetMaxY((CGRect){point, size}) <= CGRectGetMaxY(windowFrame) + 2;
-        AXError settableResult = AXUIElementIsAttributeSettable(
-            element, kAXValueAttribute, &valueSettable
-        );
-        if (inComposerRegion && [enabled boolValue]
-            && settableResult == kAXErrorSuccess && valueSettable) {
-            [composers addObject:(__bridge id)element];
-        }
+    if (depth > 3) return;
+    if (IsComposerCandidate(element, windowFrame)) {
+        AddUniqueComposer(element, composers);
+        return;
     }
     id children = Attr(element, kAXChildrenAttribute);
     if (![children isKindOfClass:[NSArray class]]) return;
-    for (id childObject in children) {
-        CollectComposers(
-            (__bridge AXUIElementRef)childObject,
+    NSUInteger childLimit = MIN([(NSArray *)children count], 32);
+    for (NSUInteger index = 0; index < childLimit; index++) {
+        CollectNearbyComposers(
+            (__bridge AXUIElementRef)children[index],
             depth + 1,
             windowFrame,
             composers
         );
     }
+}
+
+static NSArray *ComposerCandidatesAtKnownRegion(CGRect windowFrame) {
+    static const CGFloat xRatios[] = {0.46, 0.62, 0.78, 0.90};
+    static const CGFloat yRatios[] = {0.72, 0.80, 0.87, 0.93};
+    NSMutableArray *composers = [NSMutableArray array];
+    AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+    for (NSUInteger xIndex = 0; xIndex < sizeof(xRatios) / sizeof(CGFloat); xIndex++) {
+        for (NSUInteger yIndex = 0; yIndex < sizeof(yRatios) / sizeof(CGFloat); yIndex++) {
+            AXUIElementRef hit = NULL;
+            CGPoint point = CGPointMake(
+                CGRectGetMinX(windowFrame) + windowFrame.size.width * xRatios[xIndex],
+                CGRectGetMinY(windowFrame) + windowFrame.size.height * yRatios[yIndex]
+            );
+            if (AXUIElementCopyElementAtPosition(systemWide, point.x, point.y, &hit)
+                != kAXErrorSuccess || hit == NULL) continue;
+            CollectComposerFromParentChain(hit, windowFrame, composers);
+            if (composers.count == 0) {
+                CollectNearbyComposers(hit, 0, windowFrame, composers);
+            }
+            CFRelease(hit);
+        }
+    }
+    CFRelease(systemWide);
+    return composers;
 }
 
 static int Emit(NSDictionary *payload, int exitCode) {
@@ -210,14 +288,12 @@ int main(int argc, const char *argv[]) {
             CFRelease(appElement);
             return Emit(@{ @"ok": @NO, @"code": @"composer_not_found" }, 2);
         }
-        if (!SelectedConversationMatches(appElement, expectedTitle)) {
+        CGRect windowFrame = (CGRect){AXElementPosition(window), AXElementSize(window)};
+        if (!HeaderContainsExpectedTitle(windowFrame, expectedTitle)) {
             CFRelease(appElement);
             return Emit(@{ @"ok": @NO, @"code": @"conversation_mismatch" }, 3);
         }
-
-        CGRect windowFrame = {AXElementPosition(window), AXElementSize(window)};
-        NSMutableArray *composers = [NSMutableArray array];
-        CollectComposers(window, 0, windowFrame, composers);
+        NSArray *composers = ComposerCandidatesAtKnownRegion(windowFrame);
         if (composers.count != 1) {
             CFRelease(appElement);
             return Emit(@{

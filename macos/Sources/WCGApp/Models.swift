@@ -1,5 +1,5 @@
 // Models.swift - API 响应数据模型
-// 覆盖后端全部 54 个路由的 Codable 结构体
+// SwiftUI 所使用的 API Codable 结构体
 
 import Foundation
 
@@ -153,6 +153,101 @@ struct Conversation: Codable, Hashable {
         case lastArchivedAt = "last_archived_at"
         case lastSeenAt = "last_seen_at"
     }
+}
+
+// MARK: - 受控草稿操作
+
+/// Student Track 已批准草稿包。SwiftUI 只在内存中解码并回传给本机 API，
+/// 不把草稿正文写入日志、参数或本地缓存。
+struct StudentTrackDraftPackage: Codable {
+    let contractVersion: String
+    let packageId: String
+    let createdAt: String
+    let manifestSha256: String
+    let plan: DraftPackagePlan
+    let items: [DraftPackageItem]
+}
+
+struct DraftPackagePlan: Codable {
+    let id: String
+    let revision: Int
+    let type: String
+}
+
+struct DraftPackageItem: Codable {
+    let itemId: String
+    let studentRef: DraftStudentReference
+    let text: String
+    let textSha256: String
+    let approvedAt: String
+}
+
+struct DraftStudentReference: Codable {
+    let id: String
+    let businessId: String
+    let displayName: String
+}
+
+struct DraftConversationCandidate: Codable, Hashable {
+    let conversationId: String
+    let conversationTitle: String?
+}
+
+struct DraftPackagePreview: Codable {
+    let contractVersion: String
+    let packageId: String
+    let messageSent: Bool
+    var items: [DraftPackagePreviewItem]
+    let counts: [String: Int]
+}
+
+struct DraftPackagePreviewItem: Codable, Identifiable {
+    var id: String { itemId }
+    let itemId: String
+    let studentId: String
+    let businessId: String
+    let displayName: String
+    let textSha256: String
+    var conversationId: String?
+    let conversationCandidates: [DraftConversationCandidate]
+    var status: String
+
+    // 下列字段只存在于 SwiftUI 当前会话状态，不进入原始草稿包。
+    var liveRowIndex: Int?
+    var liveExpectedSubtitle: String?
+    var error: String?
+    var errorCode: String?
+    var retryable: Bool?
+    var mappingDecision: String?
+    var useCurrentSelection: Bool?
+    var mappingSaved: Bool?
+}
+
+struct DraftLiveMatchResponse: Codable {
+    let scope: String
+    let limit: Int
+    let scannedCount: Int
+    let totalRowCount: Int
+    let matches: [DraftLiveMatch]
+}
+
+struct DraftLiveMatch: Codable {
+    let conversationId: String
+    let status: String
+    let rowIndex: Int?
+    let expectedSubtitle: String?
+}
+
+struct DraftFillResponse: Codable {
+    let ok: Bool?
+    let conversationId: String?
+    let draftLength: Int
+    let targetVerified: Bool?
+    let teacherVerificationRequired: Bool?
+    let messageSent: Bool
+    let authorizationVersion: String?
+    let mappingSaved: Bool?
+    let mappingWarning: String?
 }
 
 /// GET /api/v1/conversations/{id}/messages 响应数组元素
@@ -524,6 +619,31 @@ struct ArchiveRetiredResult: Codable {
     let thresholdMonths: Int?
 }
 
+/// GET /api/v1/triage/preference-recovery 响应。
+struct PreferenceRecoveryPreview: Codable {
+    let archived: Int
+    let eligible: Int
+    let directEligible: Int
+    let questionAnswerEligible: Int
+    let limit: Int
+}
+
+/// POST /api/v1/triage/preference-recovery 响应。
+struct PreferenceRecoveryResult: Codable {
+    let attempted: Int
+    let recovered: Int
+    let published: Int
+    let unchanged: Int
+    let failed: Int
+    let remaining: Int
+    let errors: [PreferenceRecoveryFailure]
+}
+
+struct PreferenceRecoveryFailure: Codable {
+    let segmentId: String
+    let code: String
+}
+
 // MARK: - 中转包
 
 /// GET /api/v1/handoff 响应
@@ -849,6 +969,31 @@ struct DraftOperationSettings: Codable, Equatable {
     let draftAuthorizationVersion: String?
     let draftAuthorizedAt: String?
     let messageSendingEnabled: Bool?
+}
+
+struct DraftOperationSettingsRequest: Encodable {
+    let enabled: Bool
+    let acknowledgeNoSendBoundary: Bool
+}
+
+struct DraftFillRequest: Encodable {
+    let text: String
+    let useCurrentSelection: Bool
+    let liveRowIndex: Int?
+    let liveExpectedSubtitle: String
+    let studentId: String
+    let confirmStudentMapping: Bool
+    let mappingDecision: String
+}
+
+struct DraftLiveMatchRequest: Encodable {
+    let conversationIds: [String]
+    let scope: String
+}
+
+struct PreferenceRecoveryRequest: Encodable {
+    let confirmation: String
+    let limit: Int
 }
 
 struct ModelSettings: Codable {

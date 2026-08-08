@@ -87,17 +87,22 @@ struct DetailContainer: View {
 
 /// 后端未启动时的提示
 struct BackendOfflineView: View {
+    @Environment(AppModel.self) private var appModel
+
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "bolt.slash")
                 .font(.system(size: 48))
                 .foregroundStyle(.secondary)
-            Text("后端未启动")
+            Text("本机服务未启动")
                 .font(.title2.bold())
-            Text("在终端运行以下命令启动 FastAPI 后端：")
+            Text("WCG 无法连接内置的本机 API 服务。可重试一次；不会打开浏览器。")
                 .foregroundStyle(.secondary)
-            CodeBlock(text: "make gui")
-                .padding(.top, 4)
+                .multilineTextAlignment(.center)
+            Button("重试启动") {
+                Task { await appModel.probeBackend() }
+            }
+            .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -133,7 +138,7 @@ struct CodeBlock: View {
     }
 }
 
-/// 未实现页面的占位
+/// 后续新增页面的安全占位；当前导航不使用它。
 struct PlaceholderPage: View {
     let page: Page
 
@@ -144,7 +149,7 @@ struct PlaceholderPage: View {
                 .foregroundStyle(.secondary)
             Text("\(page.label)（待实现）")
                 .font(.title3.bold())
-            Text("此页面将在 P1 阶段实现，参照 React 版翻译。")
+            Text("此页面尚未接入当前 SwiftUI 导航。")
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

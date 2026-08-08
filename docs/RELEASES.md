@@ -13,8 +13,8 @@ WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只�
 
 | 组件 | 版本 | 联合验证范围 |
 |---|---:|---|
-| WCG | 0.5.0-beta.4 | 修复同会话误判修订，保留明确家长反馈偏好，并提供历史归档/分段遗漏的问答证据重建与确认式重筛；收悉、模板复制和转谈其他事项不会进入偏好 handoff，协议 v1 保持不变。 |
-| Student Track | 1.1.0-beta.4 | 学期名单归属、偏好候选教师复核、LLM 空结果的证据化兜底与 `no_value` 重新分拣。 |
+| WCG | 0.6.0-beta.1 | 原生 SwiftUI 正式取代 WebUI，发布包内置 API-only 后端；保留已批准草稿包、不发送填入与前 50→前 150 安全定位，handoff v1 不变。 |
+| Student Track | 1.1.0-beta.6 | 覆盖课堂与测评证据的反馈计划草稿、家长偏好复核与更自然的教师提示准则；保留教师删改和 handoff v1 兼容边界。 |
 
 发布顺序固定为先 Student Track beta、刷新新鲜目录快照，再发布 WCG beta。稳定版前
 需要三次真实课后反馈和一次隔离合成修订演练；回滚 Student Track 前必须停止 WCG
@@ -27,6 +27,6 @@ WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只�
 - 根 `README.md` 的版本、主工作流与安全边界；
 - `docs/ARCHITECTURE.md`、`docs/DATA_MODEL.md` 和 `docs/OPERATIONS.md` 的 handoff 链路；
 - `docs/TESTING.md` 的隔离测试与跨应用合成契约；
-- Python 包、FastAPI、前端包与版本一致性测试。
+- Python 包、FastAPI、SwiftUI 打包版本与版本一致性测试。
 
 接口、协议或数据迁移发生不兼容变化时，先更新契约和测试，再发布实现；小版本发布不改变 handoff v1 的字段、目录结构、原子写顺序或 receipt v1。

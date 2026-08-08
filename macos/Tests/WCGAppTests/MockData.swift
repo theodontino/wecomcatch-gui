@@ -468,8 +468,7 @@ final class MockURLProtocol: URLProtocol {
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    private var stopped = false
-    override func stopLoading() { stopped = true }
+    override func stopLoading() {}
 
     override func startLoading() {
         Self.lock.lock()
@@ -484,22 +483,11 @@ final class MockURLProtocol: URLProtocol {
         }
         do {
             let (response, data) = try handler(request)
-            let client = self.client
-            // 分步异步投递：先发响应头，延迟后发 body，再延迟后发完成。
-            // URLSession.bytes(for:) 需要在收到响应头后返回 (AsyncBytes, URLResponse)，
-            // 调用方才能开始迭代 bytes.lines；同步或紧邻投递会导致迭代器尚未启动时数据已结束。
-            DispatchQueue.global().async { [self] in
-                guard !self.stopped else { return }
-                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.005) { [self] in
-                guard !self.stopped else { return }
-                client?.urlProtocol(self, didLoad: data)
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.01) { [self] in
-                guard !self.stopped else { return }
-                client?.urlProtocolDidFinishLoading(self)
-            }
+            // URLProtocolClient 要求事件按顺序交付。拆成多个全局异步任务会让
+            // stopLoading 与 body/finish 竞态，CI 上偶发只收到响应头和空 body。
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
         }

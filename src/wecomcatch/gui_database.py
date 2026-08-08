@@ -1731,17 +1731,52 @@ def remembered_student_ids(
     ]
 
 
+def valid_source_identity_mapping_count(student_id: str) -> int:
+    """Count distinct confirmed conversations for one Student Track identity."""
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            """SELECT COUNT(DISTINCT conversation_id) AS count
+               FROM source_identity_mappings
+               WHERE student_id=? AND status='valid'""",
+            (student_id,),
+        ).fetchone()
+    return int(row["count"] if row is not None else 0)
+
+
+def valid_source_identity_student_ids(conversation_id: str) -> list[str]:
+    """Return confirmed Student Track identities already bound to a conversation."""
+    initialize_gui_database()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            """SELECT DISTINCT student_id
+               FROM source_identity_mappings
+               WHERE conversation_id=? AND status='valid'
+               ORDER BY student_id""",
+            (conversation_id,),
+        ).fetchall()
+    return [str(row["student_id"]) for row in rows]
+
+
 def save_source_identity_mapping(
     source_id: str,
     conversation_id: str,
     conversation_title: str,
     student: dict,
     snapshot_version: str,
+    replace_student_conversations: bool = False,
 ) -> dict:
     """Remember one exact roster identity without changing archived segment state."""
     get_directory_snapshot(snapshot_version)
     now = utc_now()
     with connect_gui() as connection:
+        if replace_student_conversations:
+            connection.execute(
+                """UPDATE source_identity_mappings SET status='superseded'
+                   WHERE source_id=? AND student_id=? AND identity_kind='conversation'
+                     AND conversation_id<>? AND status='valid'""",
+                (source_id, student["id"], conversation_id),
+            )
         connection.execute(
             """INSERT INTO source_identity_mappings
                (source_id, conversation_id, identity_kind, identity_key,

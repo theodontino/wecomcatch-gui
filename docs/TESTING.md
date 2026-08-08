@@ -1,251 +1,96 @@
-# WCG 全量测试方案
+# WCG 测试策略
 
-## 1. 目标
+## 原则
 
-WCG 的测试必须同时回答四个问题：
+测试预算优先保护会造成真实数据损坏、错误投递或无法发布的路径。普通开发不追求视口、页面和错误组合的穷举；每新增一项测试，都必须能拦住一个明确的高风险回归。
 
-1. 原始消息是否完整、可追溯且没有被测试修改。
-2. 花名册门控、语义初筛、人工对齐和投递状态是否正确。
-3. GUI 是否真的能够完成主工作流，而不只是接口单独可用。
-4. 模型、StudentTrack 花名册 API、Keychain 和企业微信不可用时，系统是否安全停止并给出可理解的提示。
+所有自动测试必须使用临时 archive/gui SQLite、假 LLM、假 Student Track、临时中转目录和虚构姓名。不得连接真实企业微信、真实 Keychain、真实模型、真实 ST 写接口或仓库 `runtime/`。
 
-“全量测试”不应是一条连接真实企业微信、真实模型和真实 StudentTrack 的巨大脚本。推荐分层运行；越靠下越接近真实环境，执行频率越低。
+## 五个核心闸门
 
-## 2. 测试分层
+### 1. Python 状态机
 
-### L0：静态与环境预检
-
-每次提交执行：
-
-- Python 源码编译。
-- TypeScript 类型检查和 Vite 生产构建。
-- 检查 `web/dist` 已由当前源码生成。
-- 检查 GUI 只监听 `127.0.0.1`。
-- 检查测试目录、数据库和配置均位于带 `wcc-e2e-` 前缀的系统临时目录。
-- 拒绝把仓库 `runtime/`、真实 `config.local.json` 或真实 StudentTrack 数据库作为测试写入目标。
-
-### L1：Python 单元测试
-
-继续以 `make test` 为快速主闸门，覆盖：
-
-- 扫描、去重、方向识别和增量水位。
-- 消息切段、确定性噪音过滤和消息 ID 追溯。
-- 花名册唯一姓名、重名和历史身份规则。
-- 语义初筛结构校验、反馈分类和优先级。
-- GUI 数据库状态机、删除保护和并发初始化。
-- handoff v1 字段、文件名、SHA-256 marker 最后写入和不可变发布。
-- `handoff-evidence-v1` 稳定指纹、既有包基线、单候选更新、发布前重检以及 `.rN` 原包/回执不变。
-- 花名册缓存的 24 小时提示、7 天建队阻断与离线回退。
-- Host、Origin、CSRF、回环地址和 Keychain 边界。
-
-目标：不联网、不打开企业微信、不读真实业务库；在数秒内完成。
-
-### L2：API 集成测试
-
-使用 FastAPI `TestClient`、临时 archive/gui SQLite、假 Keychain、假 LLM、假只读花名册 API 和临时交换目录，验证完整状态转换：
-
-```text
-原始消息
-  → 花名册门控
-  → pending_triage
-  → ready_delivery / pending_alignment / needs_triage / archived_only
-  → 人工对齐或单项重试
-  → handoff_published / delivery_failed
+```bash
+make test
 ```
 
-固定用例：
+重点覆盖：扫描水位、结构化模型输出、handoff v1 原子写入与不可变性、回执/修订谱系、草稿一次授权、同名会话拒绝猜测、已有草稿拒绝覆盖和 `messageSent=false`。
 
-1. 唯一姓名＋进步事实：进入 `ready_delivery`。
-2. 同名学生：停在 `pending_alignment`。
-3. 客套确认：进入 `archived_only`，不交付。
-4. 模型首次 HTTP 500：进入 `needs_triage`；重试成功。
-5. handoff 文件写入失败：进入 `delivery_failed`；再次发布可恢复。
-6. 一个片段含多条消息：投递只保留模型选出的最小证据消息 ID。
-7. ST 离线或刷新失败：保留最后有效快照且已有队列可继续发布。
-8. 重复运行：不得覆盖已发布包、重复创建投递账本或倒退水位。
-9. 原包确认后证据变化：形成 `.r2` 候选；无新鲜 `handoff-revisions-v1` 能力时拒绝发布，能力有效时显式发布且原文件、原 marker、旧 receipt 不变。
+### 2. SwiftUI 类型与关键 API 契约
 
-每个用例同时断言：
+开发中优先只跑增量编译：
 
-- 状态；
-- 原因码；
-- 学生对齐方式；
-- 学期建议；
-- 交付消息正文和 ID；
-- 假服务调用次数；
-- 数据库往返和最终行数。
+```bash
+swift build --package-path macos
+```
 
-### L3：真实浏览器 E2E
+改动 APIClient、草稿安全逻辑、后端生命周期或导航时，再运行：
 
-使用 Playwright 驱动仓库实际构建后的 React GUI 和 FastAPI 服务。服务仍固定在 `127.0.0.1:3210`，因此 E2E 串行运行并先检查端口占用。
+```bash
+swift test --package-path macos
+```
 
-隔离环境包含：
+XCTest 使用 `URLProtocol` 合成响应，不连接本机真实后端。草稿测试至少断言请求正文不含发送字段、响应必须明确 `messageSent=false`、结构化安全错误保留 `code/scope/retryable`。
 
-- 临时原始归档数据库；
-- 临时 GUI 数据库；
-- 固定的虚构学生、班级、学期和课次；
-- 仅监听回环地址的假 OpenAI-compatible 服务；
-- 仅监听回环地址的假 StudentTrack 只读目录接口；
-- 临时 `v1/packages` / `v1/receipts` 交换目录；
-- 假 Keychain；测试密钥不得写入 macOS Keychain。
+### 3. API-only 边界
 
-主场景按用户操作顺序执行：
+FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得重新出现活动 `web/`，`legacy/webui/` 不进入 CI 构建/测试、格式化、运行或打包链；仓库级隐私扫描仍可只读检查它。
 
-1. 打开概览，确认归档和消息计数。
-2. 进入处理流水线，确认初始状态。
-3. 点击“开始处理新增消息”，验证门控和初筛自动衔接。
-4. 验证唯一姓名、重名、客套话和模型失败四种卡片被正确分栏。
-5. 点击“重新初筛这一项”，验证失败项单独恢复。
-6. 为重名学生选择唯一学号，勾选“记住这个私聊会话”并确认。
-7. 全选可交付项，发布到“中转仓库”。
-8. 验证 JSON 先原子落盘、SHA-256 marker 最后出现，包内只有最小消息证据且没有 ST 学生 ID 或课次。
-9. 打开全部记录，按状态筛选，验证已交付和仅归档记录。
-10. 再次启动初筛，验证幂等提示为“当前花名册范围内没有待初筛消息”。
-11. 在会话页搜索学生，打开原文并核对稳定消息 ID。
-12. 检查设置页不显示密钥值，且本地模型、ST 接口和隐私边界表述正确。
-13. 切换浅色/深色主题并刷新，验证主题恢复。
-14. 检查浏览器控制台没有 error 或 warning。
+### 4. 打包主流程烟测
 
-视口：
+发布前只构建一次：
 
-- 1440×900：主要桌面基线。
-- 1280×800：常见笔记本窗口。
-- 820×900：窄窗口回归；允许信息密度降低，但不允许关键按钮或步骤卡被裁掉。
+```bash
+./macos/scripts/build_app.sh
+```
 
-视觉快照只覆盖稳定区域：
+对包内 `Contents/Resources/Backend/WCGBackend` 使用 `/private/tmp` 下的空运行目录启动一次，并验证：
 
-- 主流水线三步卡片；
-- 待对齐/模型失败卡片；
-- 批量交付工具栏；
-- 深色主题；
-- 窄窗口布局。
+- 只监听 `127.0.0.1:3210`；
+- `/api/v1/overview` 返回 200 与 `no_outbound_communication`；
+- `/` 返回 404；
+- config.example、SQLite 初始化和 FastAPI 路由在 PyInstaller 环境可用；
+- `.app` 通过 `codesign --verify --deep --strict`。
 
-动态时间、随机 ID、进度动画和数据库绝对路径需在快照中遮罩或使用固定 fixture，避免无意义波动。
+烟测结束后停止自己启动的进程并删除临时目录。不要启动真实同步、模型、ST 刷新或草稿填入。
 
-### L4：本机归档烟测
+### 5. 假企微安全烟测
 
-发布前手工执行。不得直接把真实 `runtime/` 交给 E2E：
-
-1. 停止真实 GUI。
-2. 用 SQLite backup API 创建 archive/gui 一致性副本。
-3. 记录真实 archive 数据库 SHA-256、大小、修改时间和核心行数。
-4. 用路径环境变量让 GUI 读取副本。
-5. 模型和 StudentTrack 仍指向假回环服务。
-6. 只验证页面能加载、会话可搜索、候选包能生成；不连接真实模型、不投递真实 ST。
-7. 停止副本 GUI并恢复真实服务。
-8. 再次核对真实 archive 字节级不变。
-
-GUI 运行库可能因 SQLite WAL/启动检查而发生文件头变化，因此验收分开定义：
-
-- `archive.sqlite3`：必须 SHA-256、大小、修改时间完全不变。
-- `gui.sqlite3`：核心业务表行数和设置值不变；若要求字节级不变，必须在测试前复制并在服务停止状态下比较。
-
-### L5：企业微信原生采集烟测
-
-只在 WCG 的 macOS 原生采集逻辑变化时手工运行，不进入普通 CI：
-
-在接触真实企业微信前，先使用 `tests/fixtures/fake_wecom`。它提供唯一应用名
-`WCGFakeWeCom`、虚构会话、宽消息表格和空白草稿输入框，但没有发送按钮、回车发送逻辑、
-网络访问或持久化。测试配置中的 `application_names` 必须只包含 `WCGFakeWeCom`。
+仅在草稿/Accessibility 桥接发生变化时运行：
 
 ```bash
 tests/fixtures/fake_wecom/run_smoke.sh
 ```
 
-这个一键烟测会在临时目录构建并启动 `WCGFakeWeCom`，读取会话和可见消息，然后验证
-`draft-fill-v1` 的首次填入、已有草稿拒绝和错误会话拒绝。它只会终止自己启动的假企微进程，
-不会触碰真实企业微信、真实数据库或真实配置。若需要手工观察窗口，也可以单独运行：
+`WCGFakeWeCom` 只有虚构会话和空白输入框，没有发送按钮、回车发送、网络或持久化。必须验证首次填入、已有草稿拒绝、错误会话拒绝和 `message_sent=false`。修改 `native/*.m` 前仍须显式确认，并额外运行 `make doctor` 与全表扫描。
 
-```bash
-swift run --package-path tests/fixtures/fake_wecom WCGFakeWeCom
-```
+## 合成主流程
 
-假企微烟测至少验证：会话与可见消息可被现有 AX helper 读取；错误会话被拒绝；空输入框可在
-`draft-fill-v1` 下填入；再次填入返回 `existing_draft_present`；结果始终为
-`message_sent=false`。假企微通过后，才考虑以下专门测试会话步骤：
-
-- 使用专门测试会话，不使用真实家长会话。
-- 验证窗口规范化后恢复原尺寸。
-- 验证扫描无变化时不进入归档任务。
-- 验证中途失败不会删除已有历史。
-- 未授权时验证输入、发送、粘贴和附件操作均被禁止。
-- 使用专门测试会话启用 `draft-fill-v1`，验证首次确认后不再逐次询问。
-- 验证草稿只填入唯一目标的空白输入框，不点击发送、不模拟回车。
-- 验证同名会话和已有未发送草稿都会安全停止且不覆盖内容。
-- 停用 `draft-fill-v1` 后再次验证草稿填入被后端拒绝。
-
-## 3. 建议目录
-
-正式实施时新增：
+一条高价值 API 集成场景应覆盖：
 
 ```text
-tests/e2e/
-  fixtures.py
-  fake_integrations.py
-  harness.py
-web/
-  playwright.config.ts
-  e2e/
-    main-workflow.spec.ts
-    recovery.spec.ts
-    navigation.spec.ts
-    responsive.spec.ts
-scripts/
-  run-gui-e2e.sh
+虚构消息
+  → 花名册门控
+  → LLM 筛选
+  → ready_delivery / pending_alignment / needs_triage / archived_only
+  → 人工恢复
+  → 不可变 handoff 包与 receipt
 ```
 
-不要把真实数据库、真实消息、真实姓名、Keychain 内容、模型输出正文或 StudentTrack Token提交到仓库。
+固定断言唯一姓名、同名学生、低价值回复、模型一次失败和 handoff 写入失败。一个失败片段必须与整批隔离；认证、服务不可用或未知协议错误必须停止整批并保留队列。
 
-## 4. 运行档位
+## 运行档位
 
-### 提交前快测
+提交前按改动选择，不机械全跑：
 
-```bash
-make test
-cd web && npm run build
-```
+- 纯 Python：定向 unittest 或 `make test`。
+- 纯 SwiftUI 页面：`swift build --package-path macos`。
+- API/状态机跨层：相关 Python 测试 + 相关 XCTest。
+- 启动、路径、打包：一次 `.app` 打包主流程烟测。
+- 原生 AX：假企微烟测；真实企微只做显式批准的专门测试会话。
 
-### Pull Request
+CI 固定运行 Python lint/tests/privacy 与 `swift test --package-path macos`。发布前再运行打包烟测；不要恢复历史 Playwright 多视口矩阵，也不要连续重复相同重型测试。
 
-- L0；
-- L1；
-- L2；
-- L3 主工作流（1440×900，浅色）。
+## 真实数据核对
 
-### 每晚或本机完整测试
-
-- L0～L3 全部；
-- 两种主题；
-- 三种视口；
-- E2E 连续运行两次；
-- 保存失败时的截图、DOM 快照、浏览器日志和假服务调用账本。
-
-### 发布前
-
-- L0～L4；
-- 主 E2E 连续两轮；
-- 真实 archive 数据库前后字节级不变；
-- 无非回环网络请求；
-- 无真实 Keychain 写入；
-- 无真实 StudentTrack 投递；
-- 失败用例能够留下可定位的 trace，而不是只有“按钮没点到”。
-
-## 5. 首批实施范围
-
-第一批只实现主流程，不把摘要、日报和企业微信原生采集一起塞入：
-
-1. 可复用隔离 harness。
-2. 假 LLM 和假 StudentTrack。
-3. 主工作流、失败重试、人工对齐、批量投递、历史筛选五条 E2E。
-4. 桌面与窄窗口截图。
-5. 一条命令完成启动、测试、关闭、端口恢复和报告输出。
-
-第二批再补：
-
-- 设置保存和安全边界；
-- 摘要/日报附加工具；
-- 投递失败恢复；
-- 主题持久化；
-- macOS 原生采集手工烟测清单。
-
-这样既能尽快保护当前最重要的“消息进入 ST”链路，也不会为了追求一次性全覆盖，把测试系统本身做成新的高维护成本项目。
+必须进行真实环境只读烟测时，先用 SQLite backup API 创建副本，并记录真实数据库的 SHA-256、大小、修改时间和核心行数。测试只指向副本，模型和 ST 仍使用假服务。结束后重新核对真实 archive 字节级不变；真实 `gui.sqlite3`、Keychain、企业微信草稿和中转目录不得被自动测试写入。

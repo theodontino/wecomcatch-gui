@@ -11,11 +11,17 @@ from .config import load_config
 from .control import WeComControlLease
 from .database import get_conversation_state
 from .gui_database import load_settings, save_setting
-from .navigation import scan_conversation_rows, select_existing_conversation
+from .navigation import read_conversation_rows, select_existing_conversation
 from .paths import BUILD_DIR, PROJECT_ROOT, ensure_layout
+from .windowing import normalize_wecom_window
 
 DRAFT_AUTHORIZATION_VERSION = "draft-fill-v1"
 MAX_DRAFT_CHARACTERS = 5000
+DRAFT_READY_ATTEMPTS = 6
+DRAFT_READY_RETRY_SECONDS = 0.4
+DRAFT_HELPER_TIMEOUT_SECONDS = 5
+DRAFT_RECENT_CONVERSATION_LIMIT = 50
+DRAFT_EXTENDED_CONVERSATION_LIMIT = 150
 NATIVE_SOURCE = PROJECT_ROOT / "native" / "AXDraft.m"
 NATIVE_BINARY = BUILD_DIR / "axdraft"
 
@@ -60,7 +66,15 @@ def save_draft_operation_settings(enabled: bool, acknowledge: bool = False) -> d
     return draft_operation_settings({"operations": value})
 
 
-def fill_conversation_draft(conversation_id: str, text: str, config: dict = None) -> dict:
+def fill_conversation_draft(
+    conversation_id: str,
+    text: str,
+    config: dict = None,
+    *,
+    use_current_selection: bool = False,
+    live_row_index: int = None,
+    live_expected_subtitle: str = None,
+) -> dict:
     settings = draft_operation_settings()
     if not settings["draftInsertionEnabled"]:
         raise DraftOperationError("draft_mode_disabled", "草稿操作模式尚未启用")
@@ -76,7 +90,6 @@ def fill_conversation_draft(conversation_id: str, text: str, config: dict = None
 
     config = config or load_config()
     applications = config["application_names"]
-    scan = config.get("sidebar_scan") or {}
     profile = (config.get("source_profile") or {}).get("id") or PROJECT_ROOT.name
     try:
         lease = WeComControlLease.acquire(f"{profile}:draft-fill")
@@ -86,55 +99,218 @@ def fill_conversation_draft(conversation_id: str, text: str, config: dict = None
         ) from error
     with lease:
         try:
-            payload = scan_conversation_rows(
-                applications,
-                settle_seconds=float(scan.get("settle_seconds", 0.08)),
-                overlap_rows=int(scan.get("overlap_rows", 2)),
-            )
+            window_state = normalize_wecom_window(config)
         except RuntimeError as error:
             raise DraftOperationError(
-                "wecom_scan_unavailable",
-                "当前无法读取企业微信会话列表",
+                "wecom_window_resize_failed",
+                "无法把企微窗口调整到草稿写入所需尺寸",
                 retryable=True,
             ) from error
-        candidates = conversation_candidates_from_rows(payload)
-        try:
-            resolved = resolve_conversation_candidate(candidates, target)
-        except RuntimeError as error:
-            raise DraftOperationError(
-                "conversation_not_available",
-                "当前企微侧栏中无法安全定位该会话",
-                retryable=True,
-            ) from error
-        if resolved.get("identity_ambiguous"):
-            raise DraftOperationError(
-                "conversation_identity_ambiguous",
-                "当前侧栏存在同名会话，草稿操作已停止",
-            )
-        try:
-            select_existing_conversation(
-                int(resolved["row_index"]),
-                applications,
-                expected_title=resolved["title"],
-            )
-        except RuntimeError as error:
-            raise DraftOperationError(
-                "conversation_changed",
-                "会话在操作前发生变化，请重试",
-                retryable=True,
-            ) from error
+        if window_state and window_state["changed"]:
+            time.sleep(0.4)
+        if live_row_index is None or use_current_selection:
+            try:
+                payload = read_conversation_rows(
+                    applications,
+                    visible_only=use_current_selection,
+                    max_rows=None if use_current_selection else DRAFT_RECENT_CONVERSATION_LIMIT,
+                )
+            except RuntimeError as error:
+                raise DraftOperationError(
+                    "conversation_snapshot_failed",
+                    "无法读取企微当前可见会话"
+                    if use_current_selection
+                    else "无法读取企微前 50 个会话",
+                    retryable=True,
+                ) from error
+            candidates = conversation_candidates_from_rows(payload)
+            if use_current_selection:
+                try:
+                    _resolve_current_selection(candidates, target)
+                except DraftOperationError:
+                    raise
+                except RuntimeError as error:
+                    raise DraftOperationError(
+                        "current_conversation_not_target",
+                        "请先在企微手动打开目标会话，并保持该会话处于选中状态",
+                        retryable=True,
+                    ) from error
+            else:
+                try:
+                    resolved = resolve_conversation_candidate(candidates, target)
+                except RuntimeError as error:
+                    if _same_title_candidates(candidates, target):
+                        raise DraftOperationError(
+                            "conversation_identity_ambiguous",
+                            "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                        ) from error
+                    try:
+                        payload = read_conversation_rows(
+                            applications,
+                            visible_only=False,
+                            max_rows=DRAFT_EXTENDED_CONVERSATION_LIMIT,
+                        )
+                    except RuntimeError as extended_error:
+                        raise DraftOperationError(
+                            "conversation_snapshot_failed",
+                            "无法读取企微前 150 个会话",
+                            retryable=True,
+                        ) from extended_error
+                    candidates = conversation_candidates_from_rows(payload)
+                    try:
+                        resolved = resolve_conversation_candidate(candidates, target)
+                    except RuntimeError as extended_error:
+                        if _same_title_candidates(candidates, target):
+                            raise DraftOperationError(
+                                "conversation_identity_ambiguous",
+                                "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                            ) from extended_error
+                        raise DraftOperationError(
+                            "conversation_not_available",
+                            "当前前 150 个会话中仍未找到该会话；请在企微中手动打开后重试",
+                            retryable=True,
+                        ) from extended_error
+                if resolved.get("identity_ambiguous"):
+                    raise DraftOperationError(
+                        "conversation_identity_ambiguous",
+                        "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                    )
+                live_row_index = int(resolved["row_index"])
+                live_expected_subtitle = resolved.get("subtitle")
+        if not use_current_selection:
+            if not 0 <= int(live_row_index) < DRAFT_EXTENDED_CONVERSATION_LIMIT:
+                raise DraftOperationError(
+                    "conversation_not_available",
+                    "会话位置超出当前前 150 个会话范围；请重新定位或手动打开",
+                    retryable=True,
+                )
+            try:
+                select_existing_conversation(
+                    int(live_row_index),
+                    applications,
+                    expected_title=target["title"],
+                    expected_subtitle=live_expected_subtitle,
+                )
+            except RuntimeError as error:
+                live_scope_limit = (
+                    DRAFT_EXTENDED_CONVERSATION_LIMIT
+                    if int(live_row_index) >= DRAFT_RECENT_CONVERSATION_LIMIT
+                    else DRAFT_RECENT_CONVERSATION_LIMIT
+                )
+                raise DraftOperationError(
+                    "conversation_changed",
+                    f"当前前 {live_scope_limit} 个会话已发生变化；请重新定位或手动打开后重试",
+                    retryable=True,
+                ) from error
         settle_seconds = float(
             (config.get("conversation_navigation") or {}).get("sidebar_settle_seconds", 0.25)
         )
         time.sleep(settle_seconds)
-        result = fill_current_composer(draft, resolved["title"], applications)
+        result = _fill_current_composer_when_ready(draft, target["title"], applications)
     return {
         "ok": True,
         "conversationId": conversation_id,
         "draftLength": result["draft_length"],
-        "targetVerified": True,
+        "targetVerified": False,
+        "teacherVerificationRequired": True,
         "messageSent": False,
         "authorizationVersion": DRAFT_AUTHORIZATION_VERSION,
+    }
+
+
+def match_recent_conversations(
+    conversation_ids: list[str],
+    config: dict = None,
+    *,
+    visible_only: bool = False,
+    row_limit: int = None,
+) -> dict:
+    """Match a draft group against one visible or bounded sidebar snapshot."""
+    unique_ids = list(
+        dict.fromkeys(str(value).strip() for value in conversation_ids if str(value).strip())
+    )
+    if not unique_ids or len(unique_ids) > 100:
+        raise DraftOperationError(
+            "draft_batch_invalid",
+            "待定位会话数量必须在 1 到 100 之间",
+        )
+    config = config or load_config()
+    applications = config["application_names"]
+    if visible_only:
+        bounded_limit = None
+        scope = "visible"
+    else:
+        bounded_limit = DRAFT_RECENT_CONVERSATION_LIMIT if row_limit is None else int(row_limit)
+        if bounded_limit not in {
+            DRAFT_RECENT_CONVERSATION_LIMIT,
+            DRAFT_EXTENDED_CONVERSATION_LIMIT,
+        }:
+            raise DraftOperationError(
+                "draft_batch_invalid",
+                "企微会话扫描范围只能是前 50 行或前 150 行",
+            )
+        scope = "recent" if bounded_limit == DRAFT_RECENT_CONVERSATION_LIMIT else "extended"
+    profile = (config.get("source_profile") or {}).get("id") or PROJECT_ROOT.name
+    try:
+        lease = WeComControlLease.acquire(f"{profile}:draft-match")
+    except RuntimeError as error:
+        raise DraftOperationError(
+            "wecom_control_busy", "另一个 WCG 任务正在操作企业微信", retryable=True
+        ) from error
+    with lease:
+        try:
+            payload = read_conversation_rows(
+                applications,
+                visible_only=visible_only,
+                max_rows=bounded_limit,
+            )
+        except RuntimeError as error:
+            raise DraftOperationError(
+                "conversation_snapshot_failed",
+                "无法读取企微当前可见会话"
+                if visible_only
+                else f"无法读取企微前 {bounded_limit} 个会话",
+                retryable=True,
+            ) from error
+
+    candidates = conversation_candidates_from_rows(payload)
+    matches = []
+    for conversation_id in unique_ids:
+        try:
+            target = get_conversation_state(conversation_id)
+        except ValueError:
+            matches.append({"conversationId": conversation_id, "status": "not_found"})
+            continue
+        try:
+            candidate = resolve_conversation_candidate(candidates, target)
+        except RuntimeError as error:
+            status = "ambiguous" if "ambiguous" in str(error).casefold() else "not_found"
+            matches.append({"conversationId": conversation_id, "status": status})
+            continue
+        normalized_title = " ".join(str(candidate.get("title") or "").split()).casefold()
+        same_title = [
+            item
+            for item in candidates
+            if " ".join(str(item.get("title") or "").split()).casefold() == normalized_title
+        ]
+        expected_subtitle = candidate.get("subtitle") if len(same_title) > 1 else None
+        if len(same_title) > 1 and not expected_subtitle:
+            matches.append({"conversationId": conversation_id, "status": "ambiguous"})
+            continue
+        matches.append(
+            {
+                "conversationId": conversation_id,
+                "status": "ready",
+                "rowIndex": int(candidate["row_index"]),
+                "expectedSubtitle": expected_subtitle,
+            }
+        )
+    return {
+        "scope": scope,
+        "limit": len(candidates) if visible_only else bounded_limit,
+        "scannedCount": len(candidates),
+        "totalRowCount": int(payload.get("total_row_count") or len(candidates)),
+        "matches": matches,
     }
 
 
@@ -144,13 +320,20 @@ def fill_current_composer(text: str, expected_title: str, application_names: lis
     if not title:
         raise DraftOperationError("conversation_identity_missing", "会话标题不可用")
     binary = build_draft_tool()
-    result = subprocess.run(
-        [str(binary), "--expected-title", title, *application_names],
-        input=draft,
-        text=True,
-        capture_output=True,
-        timeout=15,
-    )
+    try:
+        result = subprocess.run(
+            [str(binary), "--expected-title", title, *application_names],
+            input=draft,
+            text=True,
+            capture_output=True,
+            timeout=DRAFT_HELPER_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise DraftOperationError(
+            "draft_helper_timeout",
+            "企微输入框响应超时，请保持目标会话打开后重试",
+            retryable=True,
+        ) from error
     try:
         payload = json.loads(result.stdout or "{}")
     except json.JSONDecodeError as error:
@@ -161,8 +344,8 @@ def fill_current_composer(text: str, expected_title: str, application_names: lis
         code = payload.get("code") or "draft_fill_failed"
         messages = {
             "existing_draft_present": "企微输入框已有未发送内容，未覆盖原草稿",
-            "composer_not_found": "未找到唯一可写的企微输入框",
-            "conversation_mismatch": "当前企微会话与目标不一致，未填入草稿",
+            "composer_not_found": "未找到唯一可写的企微输入框；请保持目标会话打开，等待聊天面板加载后重试",
+            "conversation_mismatch": "当前企微会话与目标不一致；请保持目标会话选中后重试",
             "accessibility_unavailable": "macOS 辅助功能权限不可用",
             "wecom_not_found": "企业微信未运行",
         }
@@ -172,6 +355,50 @@ def fill_current_composer(text: str, expected_title: str, application_names: lis
             retryable=code in {"composer_not_found", "conversation_mismatch"},
         )
     return payload
+
+
+def _fill_current_composer_when_ready(
+    text: str,
+    expected_title: str,
+    application_names: list,
+) -> dict:
+    """Wait briefly for WeCom's CEF conversation pane after a guarded switch."""
+    for attempt in range(DRAFT_READY_ATTEMPTS):
+        try:
+            return fill_current_composer(text, expected_title, application_names)
+        except DraftOperationError as error:
+            if error.code not in {
+                "composer_not_found",
+                "conversation_mismatch",
+                "draft_helper_timeout",
+            }:
+                raise
+            if attempt + 1 >= DRAFT_READY_ATTEMPTS:
+                raise
+            time.sleep(DRAFT_READY_RETRY_SECONDS)
+    raise AssertionError("unreachable")
+
+
+def _same_title_candidates(candidates: list, target: dict) -> list:
+    expected = " ".join(str(target.get("title") or "").split()).casefold()
+    return [
+        candidate
+        for candidate in candidates
+        if " ".join(str(candidate.get("title") or "").split()).casefold() == expected
+    ]
+
+
+def _resolve_current_selection(candidates: list, target: dict) -> dict:
+    """Use only the live row the teacher explicitly selected for a duplicate title."""
+    same_title = _same_title_candidates(candidates, target)
+    selected = [candidate for candidate in same_title if candidate.get("selected")]
+    if len(selected) != 1:
+        raise DraftOperationError(
+            "current_conversation_not_target",
+            "请先在企微手动打开目标同名会话，并保持该会话处于选中状态",
+            retryable=True,
+        )
+    return selected[0]
 
 
 def build_draft_tool() -> Path:

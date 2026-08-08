@@ -372,6 +372,39 @@ final class APIClientTests: XCTestCase {
         XCTAssertNotNil(body, "POST 应带 body")
     }
 
+    func testDraftFillRejectsUnknownSendStateAndNeverRequestsSend() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (makeResponse(url: request.url!), #"{"token":"draft-token"}"#.data(using: .utf8)!)
+            }
+            capturedRequest = request
+            let response = #"{"ok":true,"conversationId":"synthetic-chat","draftLength":15,"messageSent":true}"#
+            return (makeResponse(url: request.url!), response.data(using: .utf8)!)
+        }
+
+        let client = APIClient(baseURL: testBaseURL)
+        do {
+            _ = try await client.fillDraft(
+                conversationId: "synthetic-chat",
+                text: "synthetic draft"
+            )
+            XCTFail("未知发送状态必须阻止后续操作")
+        } catch APIError.draftSendStateViolation {
+            // Expected safety stop.
+        } catch {
+            XCTFail("期望 draftSendStateViolation，实际：\(error)")
+        }
+
+        let body = try XCTUnwrap(capturedRequest.flatMap { extractBody(from: $0) })
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["text"] as? String, "synthetic draft")
+        XCTAssertNil(json["send"])
+        XCTAssertNil(json["messageSent"])
+        XCTAssertEqual(json["confirmStudentMapping"] as? Bool, false)
+    }
+
     func testDELETERequestWithBody() async throws {
         // DELETE 请求带 body
         var capturedRequest: URLRequest?

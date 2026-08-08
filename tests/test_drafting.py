@@ -79,6 +79,49 @@ class DraftNativeBridgeTest(unittest.TestCase):
 
         self.assertEqual("existing_draft_present", raised.exception.code)
 
+    def test_native_timeout_becomes_a_retryable_draft_error(self):
+        with (
+            patch.object(drafting, "build_draft_tool", return_value=Path("/tmp/axdraft")),
+            patch.object(
+                drafting.subprocess,
+                "run",
+                side_effect=drafting.subprocess.TimeoutExpired("axdraft", 5),
+            ),
+        ):
+            with self.assertRaisesRegex(drafting.DraftOperationError, "响应超时") as raised:
+                drafting.fill_current_composer("测试草稿", "虚构家长", ["WeCom"])
+
+        self.assertEqual("draft_helper_timeout", raised.exception.code)
+        self.assertTrue(raised.exception.retryable)
+
+    def test_composer_readiness_retries_only_transient_errors(self):
+        transient = drafting.DraftOperationError("composer_not_found", "not ready", retryable=True)
+        with (
+            patch.object(
+                drafting,
+                "fill_current_composer",
+                side_effect=[transient, transient, {"draft_length": 4}],
+            ) as fill,
+            patch.object(drafting.time, "sleep") as sleep,
+        ):
+            result = drafting._fill_current_composer_when_ready("测试草稿", "虚构家长", ["WeCom"])
+
+        self.assertEqual(4, result["draft_length"])
+        self.assertEqual(3, fill.call_count)
+        self.assertEqual(2, sleep.call_count)
+
+    def test_composer_readiness_does_not_retry_existing_draft(self):
+        occupied = drafting.DraftOperationError("existing_draft_present", "occupied")
+        with (
+            patch.object(drafting, "fill_current_composer", side_effect=occupied) as fill,
+            patch.object(drafting.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(drafting.DraftOperationError):
+                drafting._fill_current_composer_when_ready("测试草稿", "虚构家长", ["WeCom"])
+
+        fill.assert_called_once()
+        sleep.assert_not_called()
+
 
 class DraftWorkflowTest(unittest.TestCase):
     def test_missing_archive_target_is_an_item_error(self):
@@ -95,7 +138,7 @@ class DraftWorkflowTest(unittest.TestCase):
 
         self.assertEqual("conversation_not_found", raised.exception.code)
 
-    def test_authorized_fill_revalidates_and_selects_the_target(self):
+    def test_authorized_fill_uses_bounded_live_row_and_revalidates_title(self):
         target = {
             "id": "ax-safe",
             "title": "虚构家长",
@@ -106,11 +149,9 @@ class DraftWorkflowTest(unittest.TestCase):
             "unread_count_hint": 0,
             "is_filtered": False,
         }
-        resolved = {**target, "row_index": 9, "identity_ambiguous": False}
         config = {
             "application_names": ["WeCom"],
             "source_profile": {"id": "test-profile"},
-            "sidebar_scan": {"settle_seconds": 0.08, "overlap_rows": 2},
             "conversation_navigation": {"sidebar_settle_seconds": 0.25},
         }
         with (
@@ -123,37 +164,58 @@ class DraftWorkflowTest(unittest.TestCase):
             patch.object(
                 drafting.WeComControlLease, "acquire", return_value=FakeLease()
             ) as acquire,
-            patch.object(drafting, "scan_conversation_rows", return_value={"rows": []}),
-            patch.object(drafting, "conversation_candidates_from_rows", return_value=[resolved]),
-            patch.object(drafting, "resolve_conversation_candidate", return_value=resolved),
+            patch.object(drafting, "normalize_wecom_window") as normalize,
             patch.object(drafting, "select_existing_conversation") as select,
             patch.object(
                 drafting, "fill_current_composer", return_value={"draft_length": 4}
             ) as fill,
             patch.object(drafting.time, "sleep"),
         ):
-            result = drafting.fill_conversation_draft("ax-safe", "测试草稿", config=config)
+            result = drafting.fill_conversation_draft(
+                "ax-safe",
+                "测试草稿",
+                config=config,
+                live_row_index=12,
+            )
 
         acquire.assert_called_once_with("test-profile:draft-fill")
-        select.assert_called_once_with(9, ["WeCom"], expected_title="虚构家长")
+        normalize.assert_called_once_with(config)
+        select.assert_called_once_with(
+            12,
+            ["WeCom"],
+            expected_title="虚构家长",
+            expected_subtitle=None,
+        )
         fill.assert_called_once_with("测试草稿", "虚构家长", ["WeCom"])
         self.assertFalse(result["messageSent"])
+        self.assertFalse(result["targetVerified"])
+        self.assertTrue(result["teacherVerificationRequired"])
 
-    def test_ambiguous_same_title_stops_before_selection(self):
+    def test_missing_live_row_is_resolved_from_fresh_recent_snapshot(self):
         target = {
             "id": "ax-unsafe",
-            "title": "同名家长",
-            "subtitle": None,
-            "identity_hint": "same\x001",
-            "row_index": 1,
+            "title": "虚构家长",
+            "subtitle": "当前预览",
             "visible_time": None,
             "unread_count_hint": 0,
             "is_filtered": False,
         }
-        resolved = {**target, "identity_ambiguous": True}
+        payload = {
+            "rows": [
+                {
+                    "row_index": 8,
+                    "selected": False,
+                    "fields": [
+                        {"role": "AXStaticText", "text": "虚构家长"},
+                        {"role": "AXStaticText", "text": "当前预览"},
+                    ],
+                }
+            ],
+            "total_row_count": 81,
+        }
+        empty_payload = {"rows": [], "total_row_count": 81}
         config = {
             "application_names": ["WeCom"],
-            "sidebar_scan": {},
             "conversation_navigation": {},
         }
         with (
@@ -164,15 +226,185 @@ class DraftWorkflowTest(unittest.TestCase):
             ),
             patch.object(drafting, "get_conversation_state", return_value=target),
             patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
-            patch.object(drafting, "scan_conversation_rows", return_value={"rows": []}),
-            patch.object(drafting, "conversation_candidates_from_rows", return_value=[resolved]),
-            patch.object(drafting, "resolve_conversation_candidate", return_value=resolved),
+            patch.object(
+                drafting, "read_conversation_rows", side_effect=[empty_payload, payload]
+            ) as read,
             patch.object(drafting, "select_existing_conversation") as select,
+            patch.object(
+                drafting, "_fill_current_composer_when_ready", return_value={"draft_length": 4}
+            ) as fill,
+            patch.object(drafting.time, "sleep"),
         ):
-            with self.assertRaisesRegex(drafting.DraftOperationError, "同名会话"):
-                drafting.fill_conversation_draft("ax-unsafe", "测试草稿", config=config)
+            result = drafting.fill_conversation_draft("ax-unsafe", "测试草稿", config=config)
+
+        self.assertEqual(
+            [
+                ((["WeCom"],), {"visible_only": False, "max_rows": 50}),
+                ((["WeCom"],), {"visible_only": False, "max_rows": 150}),
+            ],
+            read.call_args_list,
+        )
+        select.assert_called_once_with(
+            8, ["WeCom"], expected_title="虚构家长", expected_subtitle="当前预览"
+        )
+        fill.assert_called_once_with("测试草稿", "虚构家长", ["WeCom"])
+        self.assertFalse(result["messageSent"])
+
+    def test_recent_match_reads_only_first_50_rows_once(self):
+        target = {
+            "id": "ax-safe",
+            "title": "虚构家长",
+            "subtitle": "上次预览",
+            "is_filtered": False,
+        }
+        payload = {
+            "rows": [
+                {
+                    "row_index": 12,
+                    "selected": False,
+                    "fields": [
+                        {"role": "AXStaticText", "text": "虚构家长"},
+                        {"role": "AXStaticText", "text": "上次预览"},
+                    ],
+                }
+            ],
+            "total_row_count": 565,
+        }
+        config = {
+            "application_names": ["WeCom"],
+            "source_profile": {"id": "test-profile"},
+        }
+        with (
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(drafting, "read_conversation_rows", return_value=payload) as read,
+            patch.object(drafting, "get_conversation_state", return_value=target),
+        ):
+            result = drafting.match_recent_conversations(["ax-safe"], config=config)
+
+        read.assert_called_once_with(["WeCom"], visible_only=False, max_rows=50)
+        self.assertEqual(50, result["limit"])
+        self.assertEqual("recent", result["scope"])
+        self.assertEqual(565, result["totalRowCount"])
+        self.assertEqual("ready", result["matches"][0]["status"])
+        self.assertEqual(12, result["matches"][0]["rowIndex"])
+
+    def test_visible_match_does_not_expand_or_scroll(self):
+        target = {"id": "ax-safe", "title": "虚构家长", "subtitle": None}
+        payload = {
+            "rows": [
+                {
+                    "row_index": 2,
+                    "selected": False,
+                    "fields": [{"role": "AXStaticText", "text": "虚构家长"}],
+                }
+            ],
+            "total_row_count": 565,
+        }
+        config = {"application_names": ["WeCom"], "source_profile": {"id": "test-profile"}}
+        with (
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(drafting, "read_conversation_rows", return_value=payload) as read,
+            patch.object(drafting, "get_conversation_state", return_value=target),
+        ):
+            result = drafting.match_recent_conversations(
+                ["ax-safe"], config=config, visible_only=True
+            )
+
+        read.assert_called_once_with(["WeCom"], visible_only=True, max_rows=None)
+        self.assertEqual("visible", result["scope"])
+        self.assertEqual(1, result["limit"])
+
+    def test_extended_match_reads_only_first_150_rows(self):
+        target = {"id": "ax-safe", "title": "前 150 行家长", "subtitle": None}
+        payload = {
+            "rows": [
+                {
+                    "row_index": 104,
+                    "selected": False,
+                    "fields": [{"role": "AXStaticText", "text": "前 150 行家长"}],
+                }
+            ],
+            "total_row_count": 565,
+        }
+        config = {"application_names": ["WeCom"], "source_profile": {"id": "test-profile"}}
+        with (
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(drafting, "read_conversation_rows", return_value=payload) as read,
+            patch.object(drafting, "get_conversation_state", return_value=target),
+        ):
+            result = drafting.match_recent_conversations(
+                ["ax-safe"], config=config, row_limit=150
+            )
+
+        read.assert_called_once_with(["WeCom"], visible_only=False, max_rows=150)
+        self.assertEqual("extended", result["scope"])
+        self.assertEqual(150, result["limit"])
+        self.assertEqual(104, result["matches"][0]["rowIndex"])
+
+    def test_ambiguous_title_can_use_explicit_current_selection(self):
+        target = {
+            "id": "archived-target",
+            "title": "同名家长",
+            "subtitle": "旧预览",
+            "is_filtered": False,
+        }
+        config = {
+            "application_names": ["WeCom"],
+            "conversation_navigation": {},
+        }
+        with (
+            patch.object(
+                drafting,
+                "draft_operation_settings",
+                return_value={"draftInsertionEnabled": True},
+            ),
+            patch.object(drafting, "get_conversation_state", return_value=target),
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(
+                drafting,
+                "read_conversation_rows",
+                return_value={
+                    "rows": [
+                        {
+                            "row_index": 3,
+                            "selected": True,
+                            "fields": [{"role": "AXStaticText", "text": "同名家长"}],
+                        }
+                    ],
+                    "total_row_count": 1,
+                },
+            ) as read,
+            patch.object(drafting, "select_existing_conversation") as select,
+            patch.object(
+                drafting,
+                "_fill_current_composer_when_ready",
+                return_value={"draft_length": 4},
+            ) as fill,
+            patch.object(drafting.time, "sleep"),
+        ):
+            result = drafting.fill_conversation_draft(
+                "archived-target",
+                "测试草稿",
+                config=config,
+                use_current_selection=True,
+            )
 
         select.assert_not_called()
+        read.assert_called_once_with(["WeCom"], visible_only=True, max_rows=None)
+        fill.assert_called_once_with("测试草稿", "同名家长", ["WeCom"])
+        self.assertFalse(result["targetVerified"])
+        self.assertTrue(result["teacherVerificationRequired"])
+
+    def test_current_selection_fallback_rejects_wrong_or_unselected_title(self):
+        candidates = [
+            {"title": "同名家长", "selected": False},
+            {"title": "其他会话", "selected": True},
+        ]
+
+        with self.assertRaisesRegex(drafting.DraftOperationError, "手动打开") as raised:
+            drafting._resolve_current_selection(candidates, {"title": "同名家长"})
+
+        self.assertEqual("current_conversation_not_target", raised.exception.code)
 
 
 if __name__ == "__main__":

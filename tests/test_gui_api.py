@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,11 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
         self.assertEqual(409, response.status_code)
 
+    def test_api_only_backend_never_mounts_legacy_webui(self):
+        response = self.client.get("/")
+        self.assertEqual(404, response.status_code)
+        self.assertEqual({"detail": "Not Found"}, response.json())
+
     def test_rejects_forwarded_requests_and_unexpected_host(self):
         for header, value in (
             ("Forwarded", "for=127.0.0.1"),
@@ -52,38 +58,139 @@ class GuiApiSecurityTest(unittest.TestCase):
             ("X-Real-IP", "127.0.0.1"),
         ):
             with self.subTest(header=header):
-                response = self.client.get(
-                    "/api/v1/security/csrf", headers={header: value}
-                )
+                response = self.client.get("/api/v1/security/csrf", headers={header: value})
                 self.assertEqual(403, response.status_code)
 
-        response = self.client.get(
-            "/api/v1/security/csrf", headers={"Host": "untrusted.example"}
-        )
+        response = self.client.get("/api/v1/security/csrf", headers={"Host": "untrusted.example"})
         self.assertEqual(403, response.status_code)
 
     def test_review_data_deletion_requires_exact_confirmation(self):
-        gui_database.create_candidate({
-            "conversationId": "chat-1", "conversationTitle": "测试会话",
-            "summary": "待删除候选",
-        })
+        gui_database.create_candidate(
+            {
+                "conversationId": "chat-1",
+                "conversationTitle": "测试会话",
+                "summary": "待删除候选",
+            }
+        )
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
 
         response = self.client.request(
-            "DELETE", "/api/v1/privacy/data",
-            headers=headers, json={"confirmation": "delete"},
+            "DELETE",
+            "/api/v1/privacy/data",
+            headers=headers,
+            json={"confirmation": "delete"},
         )
         self.assertEqual(400, response.status_code)
         self.assertEqual(1, len(gui_database.list_candidates()))
 
         response = self.client.request(
-            "DELETE", "/api/v1/privacy/data",
-            headers=headers, json={"confirmation": "DELETE"},
+            "DELETE",
+            "/api/v1/privacy/data",
+            headers=headers,
+            json={"confirmation": "DELETE"},
         )
         self.assertEqual(200, response.status_code)
         self.assertEqual(1, response.json()["deleted"]["candidates"])
         self.assertEqual([], gui_database.list_candidates())
+
+    def test_explicit_current_conversation_can_be_used_once_or_replace_old_mapping(self):
+        archive_path = Path(self.temp.name) / "archive.sqlite3"
+        with sqlite3.connect(archive_path) as connection:
+            connection.execute(
+                """CREATE TABLE conversation_current_state (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, is_filtered INTEGER NOT NULL
+                )"""
+            )
+            connection.execute(
+                "INSERT INTO conversation_current_state VALUES ('chat-1', '虚构家长', 0)"
+            )
+        gui_database.save_directory_snapshot(
+            {
+                "version": "directory-current",
+                "source": "test",
+                "scope": {},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": [
+                    {
+                        "id": "student-1",
+                        "studentId": "S001",
+                        "name": "张三",
+                        "classId": "class-1",
+                    }
+                ],
+            }
+        )
+        gui_database.save_source_identity_mapping(
+            "source-1",
+            "chat-old",
+            "虚构旧会话",
+            {"id": "student-1", "studentId": "S001", "name": "张三"},
+            "directory-current",
+        )
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        with (
+            patch.object(gui_api, "DATABASE_PATH", archive_path),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(
+                gui_api,
+                "fill_conversation_draft",
+                return_value={"messageSent": False, "targetVerified": True},
+            ) as fill,
+        ):
+            once_response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={
+                    "text": "合成草稿",
+                    "studentId": "student-1",
+                    "useCurrentSelection": True,
+                    "mappingDecision": "once",
+                },
+            )
+            self.assertEqual(200, once_response.status_code)
+            self.assertNotIn("mappingSaved", once_response.json())
+            self.assertEqual(
+                ["student-1"],
+                gui_database.remembered_student_ids("source-1", "chat-old", "虚构旧会话"),
+            )
+            self.assertEqual(
+                [],
+                gui_database.remembered_student_ids("source-1", "chat-1", "虚构家长"),
+            )
+            response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={
+                    "text": "合成草稿",
+                    "studentId": "student-1",
+                    "useCurrentSelection": True,
+                    "confirmStudentMapping": True,
+                },
+            )
+
+        self.assertEqual(
+            [],
+            gui_database.remembered_student_ids("source-1", "chat-old", "虚构旧会话"),
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertTrue(response.json()["mappingSaved"])
+        self.assertEqual(2, fill.call_count)
+        fill.assert_called_with(
+            "chat-1",
+            "合成草稿",
+            use_current_selection=True,
+            live_row_index=None,
+            live_expected_subtitle=None,
+        )
+        self.assertEqual(
+            ["student-1"],
+            gui_database.remembered_student_ids("source-1", "chat-1", "虚构家长"),
+        )
+        self.assertEqual(1, gui_database.valid_source_identity_mapping_count("student-1"))
 
     def test_draft_mode_uses_one_time_versioned_authorization(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
@@ -107,9 +214,7 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual("draft-fill-v1", enabled.json()["draftAuthorizationVersion"])
         self.assertFalse(enabled.json()["messageSendingEnabled"])
 
-        self.client.post(
-            "/api/v1/settings/operations", headers=headers, json={"enabled": False}
-        )
+        self.client.post("/api/v1/settings/operations", headers=headers, json={"enabled": False})
         reenabled = self.client.post(
             "/api/v1/settings/operations", headers=headers, json={"enabled": True}
         )
@@ -125,9 +230,7 @@ class GuiApiSecurityTest(unittest.TestCase):
             "draftLength": 4,
             "messageSent": False,
         }
-        with patch.object(
-            gui_api, "fill_conversation_draft", return_value=result
-        ) as fill:
+        with patch.object(gui_api, "fill_conversation_draft", return_value=result) as fill:
             response = self.client.post(
                 "/api/v1/conversations/chat-1/draft",
                 headers=headers,
@@ -136,7 +239,78 @@ class GuiApiSecurityTest(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertFalse(response.json()["messageSent"])
-        fill.assert_called_once_with("chat-1", "测试草稿")
+        fill.assert_called_once_with(
+            "chat-1",
+            "测试草稿",
+            use_current_selection=False,
+            live_row_index=None,
+            live_expected_subtitle=None,
+        )
+
+    def test_draft_endpoint_forwards_explicit_current_selection_fallback(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        result = {
+            "ok": True,
+            "conversationId": "chat-1",
+            "draftLength": 4,
+            "targetVerified": True,
+            "messageSent": False,
+        }
+        with patch.object(gui_api, "fill_conversation_draft", return_value=result) as fill:
+            response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={"text": "测试草稿", "useCurrentSelection": True},
+            )
+
+        self.assertEqual(200, response.status_code)
+        fill.assert_called_once_with(
+            "chat-1",
+            "测试草稿",
+            use_current_selection=True,
+            live_row_index=None,
+            live_expected_subtitle=None,
+        )
+
+    def test_draft_live_match_uses_one_bounded_snapshot(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        result = {
+            "limit": 150,
+            "scannedCount": 140,
+            "totalRowCount": 565,
+            "matches": [{"conversationId": "chat-1", "status": "ready", "rowIndex": 4}],
+        }
+        with patch.object(gui_api, "match_recent_conversations", return_value=result) as match:
+            response = self.client.post(
+                "/api/v1/draft-packages/live-match",
+                headers=headers,
+                json={"conversationIds": ["chat-1"]},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(150, response.json()["limit"])
+        match.assert_called_once_with(["chat-1"], visible_only=True)
+
+    def test_transient_composer_timeout_is_scoped_to_one_item(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        error = gui_api.DraftOperationError(
+            "draft_helper_timeout",
+            "企微输入框响应超时",
+            retryable=True,
+        )
+        with patch.object(gui_api, "fill_conversation_draft", side_effect=error):
+            response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={"text": "测试草稿"},
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("item", response.json()["detail"]["scope"])
+        self.assertTrue(response.json()["detail"]["retryable"])
 
     def test_preference_recovery_preview_is_read_only_and_aggregate_only(self):
         with (
@@ -155,13 +329,16 @@ class GuiApiSecurityTest(unittest.TestCase):
             response = self.client.get("/api/v1/triage/preference-recovery")
 
         self.assertEqual(200, response.status_code)
-        self.assertEqual({
-            "archived": 2,
-            "eligible": 1,
-            "directEligible": 1,
-            "questionAnswerEligible": 0,
-            "limit": 25,
-        }, response.json())
+        self.assertEqual(
+            {
+                "archived": 2,
+                "eligible": 1,
+                "directEligible": 1,
+                "questionAnswerEligible": 0,
+                "limit": 25,
+            },
+            response.json(),
+        )
 
     def test_preference_recovery_requires_exact_confirmation(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
@@ -202,10 +379,14 @@ class GuiApiSecurityTest(unittest.TestCase):
             "reasonCodes": ["feedback_category_feedback_preference"],
         }
         with (
-            patch.object(gui_api, "load_settings", return_value={
-                "modelProfiles": [{"id": "triage", "enabled": True}],
-                "modelAssignments": {"triageProfileId": "triage"},
-            }),
+            patch.object(
+                gui_api,
+                "load_settings",
+                return_value={
+                    "modelProfiles": [{"id": "triage", "enabled": True}],
+                    "modelAssignments": {"triageProfileId": "triage"},
+                },
+            ),
             patch.object(gui_api, "_require_cached_directory", return_value={"students": []}),
             patch.object(
                 gui_api,
@@ -283,9 +464,11 @@ class GuiApiSecurityTest(unittest.TestCase):
         }
         plan = {"estimatedChunkCount": 1}
         task = {"id": "task-local-summary", "status": "running"}
-        with patch.object(gui_api, "load_settings", return_value={"model": model}), \
-             patch.object(gui_api, "incremental_summary_plan", return_value=plan), \
-             patch.object(gui_api.TASKS, "start_summary_task", return_value=task):
+        with (
+            patch.object(gui_api, "load_settings", return_value={"model": model}),
+            patch.object(gui_api, "incremental_summary_plan", return_value=plan),
+            patch.object(gui_api.TASKS, "start_summary_task", return_value=task),
+        ):
             response = self.client.post(
                 "/api/v1/summaries/batch",
                 headers=headers,
@@ -304,16 +487,16 @@ class GuiApiSecurityTest(unittest.TestCase):
             "modelProfiles": [{"id": "local-triage", "model": "test-model"}],
             "modelAssignments": {"triageProfileId": "local-triage"},
         }
-        with patch.object(gui_api, "load_settings", return_value=settings), \
-             patch.object(
-                 gui_api,
-                 "_require_cached_directory",
-                 return_value={"version": "directory-v1", "students": []},
-             ), \
-             patch.object(gui_api, "source_profile", return_value={"id": "source-1"}), \
-             patch.object(
-                 gui_api, "list_triage_segments", return_value=[]
-             ) as list_segments:
+        with (
+            patch.object(gui_api, "load_settings", return_value=settings),
+            patch.object(
+                gui_api,
+                "_require_cached_directory",
+                return_value={"version": "directory-v1", "students": []},
+            ),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(gui_api, "list_triage_segments", return_value=[]) as list_segments,
+        ):
             response = self.client.post(
                 "/api/v1/triage/run",
                 headers=headers,
@@ -333,13 +516,15 @@ class GuiApiSecurityTest(unittest.TestCase):
     def test_single_handoff_publish_uses_targeted_revision_guard(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
-        with patch.object(gui_api, "detect_revision_candidates", return_value=[]), \
-             patch.object(gui_api, "handoff_overview") as overview, \
-             patch.object(
-                 gui_api,
-                 "publish_segment",
-                 return_value={"status": "published", "packageId": "segment-1"},
-             ) as publish:
+        with (
+            patch.object(gui_api, "detect_revision_candidates", return_value=[]),
+            patch.object(gui_api, "handoff_overview") as overview,
+            patch.object(
+                gui_api,
+                "publish_segment",
+                return_value={"status": "published", "packageId": "segment-1"},
+            ) as publish,
+        ):
             response = self.client.post(
                 "/api/v1/handoff/publish/segment-1",
                 headers=headers,
@@ -354,15 +539,18 @@ class GuiApiSecurityTest(unittest.TestCase):
     def test_explicit_batch_publish_blocks_revision_candidates_per_item(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
-        with patch.object(
-            gui_api,
-            "detect_revision_candidates",
-            return_value=[{"segmentId": "blocked"}],
-        ), patch.object(
-            gui_api,
-            "publish_segment",
-            return_value={"status": "published", "packageId": "normal"},
-        ) as publish:
+        with (
+            patch.object(
+                gui_api,
+                "detect_revision_candidates",
+                return_value=[{"segmentId": "blocked"}],
+            ),
+            patch.object(
+                gui_api,
+                "publish_segment",
+                return_value={"status": "published", "packageId": "normal"},
+            ) as publish,
+        ):
             response = self.client.post(
                 "/api/v1/handoff/publish",
                 headers=headers,
@@ -386,14 +574,17 @@ class GuiApiSecurityTest(unittest.TestCase):
         provider.assert_not_called()
 
     def test_expired_cache_blocks_only_new_roster_gate(self):
-        with patch.object(
-            gui_api,
-            "_latest_directory_snapshot",
-            return_value=({"version": "directory-v1", "students": []}, {"createdAt": ""}),
-        ), patch.object(
-            gui_api,
-            "_directory_cache_status",
-            return_value={"state": "expired"},
+        with (
+            patch.object(
+                gui_api,
+                "_latest_directory_snapshot",
+                return_value=({"version": "directory-v1", "students": []}, {"createdAt": ""}),
+            ),
+            patch.object(
+                gui_api,
+                "_directory_cache_status",
+                return_value={"state": "expired"},
+            ),
         ):
             with self.assertRaisesRegex(RuntimeError, "roster_snapshot_expired"):
                 gui_api._require_cached_directory(for_new_queue=True)
@@ -451,43 +642,135 @@ class GuiApiSecurityTest(unittest.TestCase):
 
 class MessagePackageApiTest(unittest.TestCase):
     def test_new_roster_student_creates_archived_identity_binding_suggestion(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
             previous = {
-                "version": "directory-old", "source": "test", "scope": {},
-                "classes": [], "semesters": [], "sessions": [], "students": [],
+                "version": "directory-old",
+                "source": "test",
+                "scope": {},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": [],
             }
             current = {
                 **previous,
                 "version": "directory-new",
-                "students": [{
-                    "id": "student-1", "studentId": "S001",
-                    "name": "张三", "classId": "class-1",
-                }],
+                "students": [
+                    {
+                        "id": "student-1",
+                        "studentId": "S001",
+                        "name": "张三",
+                        "classId": "class-1",
+                    }
+                ],
             }
             gui_database.save_directory_snapshot(current)
-            gui_database.save_triage_segment({
-                "id": "package-1", "sourceId": "source-1", "sourceWatermark": 1,
-                "conversation": {"id": "chat-1", "title": "张三家长"},
-                "timeRange": {"start": "2026-01-01", "end": "2026-01-01"},
-                "messages": [{"id": "message-1"}],
-                "fingerprint": "sha256:roster-suggestion",
-            }, {
-                "decision": "low_value",
-                "studentNames": [],
-                "relevantMessageIds": ["message-1"],
-                "reasonCodes": ["not_in_current_roster"],
-                "classifier": "roster-whitelist-v1",
-            }, previous)
-
-            result = gui_api._reconcile_roster_bindings(
-                previous, current, "suggest"
+            gui_database.save_triage_segment(
+                {
+                    "id": "package-1",
+                    "sourceId": "source-1",
+                    "sourceWatermark": 1,
+                    "conversation": {"id": "chat-1", "title": "张三家长"},
+                    "timeRange": {"start": "2026-01-01", "end": "2026-01-01"},
+                    "messages": [{"id": "message-1"}],
+                    "fingerprint": "sha256:roster-suggestion",
+                },
+                {
+                    "decision": "low_value",
+                    "studentNames": [],
+                    "relevantMessageIds": ["message-1"],
+                    "reasonCodes": ["not_in_current_roster"],
+                    "classifier": "roster-whitelist-v1",
+                },
+                previous,
             )
+
+            result = gui_api._reconcile_roster_bindings(previous, current, "suggest")
             self.assertEqual(1, result["newStudentCount"])
             self.assertEqual(1, result["suggestionsCreated"])
             suggestion = gui_database.load_settings()["rosterBindingSuggestions"][0]
             self.assertEqual("张三", suggestion["studentName"])
             self.assertEqual("pending", suggestion["status"])
+
+    def test_unique_published_conversation_can_be_backfilled_but_ambiguity_is_not_guessed(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
+            previous = {
+                "version": "directory-old",
+                "source": "test",
+                "scope": {},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": [],
+            }
+            current = {
+                **previous,
+                "version": "directory-new",
+                "students": [
+                    {
+                        "id": "student-1",
+                        "studentId": "S001",
+                        "name": "张三",
+                        "classId": "class-1",
+                    }
+                ],
+            }
+            gui_database.save_directory_snapshot(current)
+
+            def published_segment(segment_id: str, conversation_id: str, watermark: int):
+                gui_database.save_triage_segment(
+                    {
+                        "id": segment_id,
+                        "sourceId": "source-1",
+                        "sourceWatermark": watermark,
+                        "conversation": {
+                            "id": conversation_id,
+                            "title": f"张三家长{watermark}",
+                        },
+                        "timeRange": {"start": "2026-01-01", "end": "2026-01-01"},
+                        "messages": [{"id": f"message-{watermark}"}],
+                        "fingerprint": f"sha256:published-{watermark}",
+                    },
+                    {
+                        "decision": "medium_value",
+                        "studentNames": ["张三"],
+                        "relevantMessageIds": [f"message-{watermark}"],
+                        "reasonCodes": ["student_feedback"],
+                        "classifier": "test",
+                    },
+                    current,
+                )
+                with gui_database.connect_gui() as connection:
+                    connection.execute(
+                        "UPDATE triage_segments SET status='handoff_published' WHERE id=?",
+                        (segment_id,),
+                    )
+
+            published_segment("package-1", "chat-1", 1)
+            result = gui_api._reconcile_roster_bindings(previous, current, "auto_exact")
+            self.assertEqual(1, result["automaticBindingsCreated"])
+            self.assertEqual(
+                ["student-1"],
+                gui_database.remembered_student_ids("source-1", "chat-1", "张三家长1"),
+            )
+
+            with gui_database.connect_gui() as connection:
+                connection.execute("DELETE FROM source_identity_mappings")
+            gui_database.save_setting("rosterBindingSuggestions", [])
+            published_segment("package-2", "chat-2", 2)
+            result = gui_api._reconcile_roster_bindings(previous, current, "auto_exact")
+            self.assertEqual(0, result["automaticBindingsCreated"])
+            self.assertEqual(2, result["suggestionsCreated"])
+            self.assertEqual(
+                [],
+                gui_database.remembered_student_ids("source-1", "chat-1", "张三家长1"),
+            )
 
     def test_old_unmatched_package_is_archived_before_model_triage(self):
         package = {
@@ -504,35 +787,56 @@ class MessagePackageApiTest(unittest.TestCase):
             ["past_message_without_current_student"],
             result["reasonCodes"],
         )
-        self.assertIsNone(gui_api._deterministic_past_archive(
-            package,
-            {"students": [{"id": "current"}], "ambiguousNames": []},
-            6,
-        ))
+        self.assertIsNone(
+            gui_api._deterministic_past_archive(
+                package,
+                {"students": [{"id": "current"}], "ambiguousNames": []},
+                6,
+            )
+        )
 
     def test_returns_generic_versioned_packages_without_student_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             archive_path = root / "archive.sqlite3"
-            with patch.object(database, "DATABASE_PATH", archive_path), \
-                 patch.object(message_packages, "DATABASE_PATH", archive_path), \
-                 patch.object(gui_api, "DATABASE_PATH", archive_path), \
-                 patch.object(gui_database, "GUI_DATABASE_PATH", root / "gui.sqlite3"):
+            with (
+                patch.object(database, "DATABASE_PATH", archive_path),
+                patch.object(message_packages, "DATABASE_PATH", archive_path),
+                patch.object(gui_api, "DATABASE_PATH", archive_path),
+                patch.object(gui_database, "GUI_DATABASE_PATH", root / "gui.sqlite3"),
+            ):
                 database.initialize()
-                database.record_scan([{
-                    "id": "chat-1", "title": "Example", "subtitle": "preview",
-                    "identity_hint": "example", "row_index": 1,
-                    "archive_filter": {"excluded": False},
-                }], "scan-1")
-                database.merge_messages([{
-                    "id": "message-1", "conversation_id": "chat-1",
-                    "sent_at": "2026-07-22T10:00:00+08:00",
-                    "time_context": "2026-07-22 10:00", "sender": "sender",
-                    "direction": "incoming", "message_type": "text",
-                    "content": "请确认这件事情，可以吗？", "source_snapshot": "snapshot.json",
-                    "source_row": 1, "confidence": 0.9,
-                    "extracted_at": "2026-07-22T02:00:00+00:00",
-                }])
+                database.record_scan(
+                    [
+                        {
+                            "id": "chat-1",
+                            "title": "Example",
+                            "subtitle": "preview",
+                            "identity_hint": "example",
+                            "row_index": 1,
+                            "archive_filter": {"excluded": False},
+                        }
+                    ],
+                    "scan-1",
+                )
+                database.merge_messages(
+                    [
+                        {
+                            "id": "message-1",
+                            "conversation_id": "chat-1",
+                            "sent_at": "2026-07-22T10:00:00+08:00",
+                            "time_context": "2026-07-22 10:00",
+                            "sender": "sender",
+                            "direction": "incoming",
+                            "message_type": "text",
+                            "content": "请确认这件事情，可以吗？",
+                            "source_snapshot": "snapshot.json",
+                            "source_row": 1,
+                            "confidence": 0.9,
+                            "extracted_at": "2026-07-22T02:00:00+00:00",
+                        }
+                    ]
+                )
                 with TestClient(
                     create_app(static_directory=root / "missing", allow_test_client=True)
                 ) as client:

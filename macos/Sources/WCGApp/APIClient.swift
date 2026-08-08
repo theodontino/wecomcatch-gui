@@ -1,5 +1,5 @@
 // APIClient.swift - HTTP 客户端，对接 FastAPI 后端
-// 覆盖后端全部 54 个路由：基础设施（CSRF / Origin / 错误处理）+ SSE + 路由方法
+// 覆盖 SwiftUI 所需的版本化路由：基础设施（CSRF / Origin / 错误处理）+ SSE + 路由方法
 
 import Foundation
 
@@ -190,6 +190,14 @@ final class APIClient {
         return try decode(data)
     }
 
+    /// 保留原始 JSON 字段集合的 POST。用于必须由服务端严格拒绝未知字段的草稿包契约。
+    private func postRawJSON<T: Decodable>(_ path: String, bodyData: Data) async throws -> T {
+        let data = try await execute(
+            path: path, method: "POST", query: [], bodyData: bodyData, isMutating: true
+        )
+        return try decode(data)
+    }
+
     private func delete<T: Decodable>(
         _ path: String, body: Encodable? = nil
     ) async throws -> T {
@@ -342,7 +350,7 @@ final class APIClient {
         return events
     }
 
-    // MARK: - 4. 会话与消息（2 个路由）
+    // MARK: - 4. 会话、消息与受控草稿
 
     /// GET /api/v1/conversations
     func fetchConversations(limit: Int = 100, offset: Int = 0) async throws -> [Conversation] {
@@ -357,6 +365,49 @@ final class APIClient {
         try await get(
             "api/v1/conversations/\(encoded(conversationId))/messages",
             query: [URLQueryItem(name: "limit", value: String(limit))]
+        )
+    }
+
+    /// POST /api/v1/conversations/{conversation_id}/draft — 只填入草稿，永不发送。
+    func fillDraft(
+        conversationId: String,
+        text: String,
+        useCurrentSelection: Bool = false,
+        liveRowIndex: Int? = nil,
+        liveExpectedSubtitle: String = "",
+        studentId: String = "",
+        mappingDecision: String = "none"
+    ) async throws -> DraftFillResponse {
+        let response: DraftFillResponse = try await post(
+            "api/v1/conversations/\(encoded(conversationId))/draft",
+            body: DraftFillRequest(
+                text: text,
+                useCurrentSelection: useCurrentSelection,
+                liveRowIndex: liveRowIndex,
+                liveExpectedSubtitle: liveExpectedSubtitle,
+                studentId: studentId,
+                confirmStudentMapping: false,
+                mappingDecision: mappingDecision
+            )
+        )
+        guard response.messageSent == false else {
+            throw APIError.draftSendStateViolation
+        }
+        return response
+    }
+
+    /// POST /api/v1/draft-packages/preview — 服务端校验版本、字段与全部哈希。
+    func previewDraftPackage(rawJSON: Data) async throws -> DraftPackagePreview {
+        try await postRawJSON("api/v1/draft-packages/preview", bodyData: rawJSON)
+    }
+
+    /// POST /api/v1/draft-packages/live-match — 一次读取有界企微会话列表。
+    func matchLiveDraftConversations(
+        conversationIds: [String], scope: String
+    ) async throws -> DraftLiveMatchResponse {
+        try await post(
+            "api/v1/draft-packages/live-match",
+            body: DraftLiveMatchRequest(conversationIds: conversationIds, scope: scope)
         )
     }
 
@@ -506,6 +557,22 @@ final class APIClient {
             studentNames: studentNames,
             thresholdMonths: thresholdMonths
         ))
+    }
+
+    /// GET /api/v1/triage/preference-recovery — 只预览可安全恢复的历史项。
+    func previewPreferenceRecovery() async throws -> PreferenceRecoveryPreview {
+        try await get("api/v1/triage/preference-recovery")
+    }
+
+    /// POST /api/v1/triage/preference-recovery — 固定确认词后最多重筛 25 项。
+    func recoverExplicitPreferences(limit: Int = 25) async throws -> PreferenceRecoveryResult {
+        try await post(
+            "api/v1/triage/preference-recovery",
+            body: PreferenceRecoveryRequest(
+                confirmation: "REPROCESS_EXPLICIT_PREFERENCES",
+                limit: min(max(limit, 1), 25)
+            )
+        )
     }
 
     // MARK: - 8. 中转包（4 个路由）
@@ -679,6 +746,20 @@ final class APIClient {
         try await get("api/v1/settings")
     }
 
+    /// POST /api/v1/settings/operations — draft-fill-v1 一次授权开关。
+    func saveDraftOperations(
+        enabled: Bool,
+        acknowledgeNoSendBoundary: Bool = false
+    ) async throws -> DraftOperationSettings {
+        try await post(
+            "api/v1/settings/operations",
+            body: DraftOperationSettingsRequest(
+                enabled: enabled,
+                acknowledgeNoSendBoundary: acknowledgeNoSendBoundary
+            )
+        )
+    }
+
     /// POST /api/v1/settings — 保存模型与隐私设置
     func saveSettings(_ request: SettingsSaveRequest) async throws -> SettingsSaveResponse {
         try await post("api/v1/settings", body: request)
@@ -810,13 +891,31 @@ private struct ExceptionSegmentIdsBody: Encodable {
 
 enum APIError: LocalizedError {
     case invalidResponse
+    case draftSendStateViolation
     case httpError(statusCode: Int, message: String?, code: String?, retryable: Bool?, scope: String?)
     case decodingError(Error)
+
+    var code: String? {
+        guard case .httpError(_, _, let code, _, _) = self else { return nil }
+        return code
+    }
+
+    var retryable: Bool {
+        guard case .httpError(_, _, _, let retryable, _) = self else { return false }
+        return retryable == true
+    }
+
+    var scope: String? {
+        guard case .httpError(_, _, _, _, let scope) = self else { return nil }
+        return scope
+    }
 
     var errorDescription: String? {
         switch self {
         case .invalidResponse:
             return "无效响应"
+        case .draftSendStateViolation:
+            return "草稿接口返回了未知发送状态，已停止后续操作"
         case .httpError(let statusCode, let message, let code, let retryable, let scope):
             var parts = ["HTTP \(statusCode)"]
             if let code { parts.append("(\(code))") }

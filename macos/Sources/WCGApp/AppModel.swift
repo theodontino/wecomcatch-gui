@@ -1,5 +1,5 @@
 // AppModel.swift - 全局状态与后端连接管理
-// 第一版：探测本机已运行的 FastAPI，不嵌入 Python
+// SwiftUI 正式版：优先连接既有回环后端；发布包可启动内置 API-only 后端
 
 import Foundation
 import Observation
@@ -25,6 +25,7 @@ final class AppModel {
     var activePipelineOperation: String?
 
     let apiClient: APIClient
+    private let backendController: BackendProcessController
 
     // SSE 监听任务句柄，避免重复启动
     private var listenerTask: Task<Void, Never>?
@@ -32,11 +33,13 @@ final class AppModel {
 
     init(
         baseURL: URL? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        backendController: BackendProcessController = .shared
     ) {
         let resolvedBaseURL = baseURL ?? Self.resolveAPIBaseURL(environment: environment)
         self.apiBaseURL = resolvedBaseURL
         self.apiClient = APIClient(baseURL: resolvedBaseURL)
+        self.backendController = backendController
     }
 
     /// 开发/测试可用不同 loopback 端口，生产默认仍固定为 3210。
@@ -60,13 +63,32 @@ final class AppModel {
             try await refreshDashboard()
             backendStatus = .running
             startEventListener()
-        } catch let error as URLError where error.code == .cannotConnectToHost {
-            backendStatus = .stopped
-        } catch let error as URLError where error.code == .timedOut {
-            backendStatus = .stopped
+        } catch let error as URLError where [.cannotConnectToHost, .timedOut].contains(error.code) {
+            guard backendController.startBundledBackend() else {
+                backendStatus = .stopped
+                return
+            }
+            await connectToStartingBackend()
         } catch {
             backendStatus = .error
         }
+    }
+
+    /// 内置进程刚启动时做一次有界就绪等待；不会形成后台轮询。
+    private func connectToStartingBackend() async {
+        let delays: [UInt64] = [80, 160, 320, 640, 1_000, 1_000]
+        for delay in delays {
+            try? await Task.sleep(nanoseconds: delay * 1_000_000)
+            do {
+                try await refreshDashboard()
+                backendStatus = .running
+                startEventListener()
+                return
+            } catch {
+                continue
+            }
+        }
+        backendStatus = .stopped
     }
 
     /// 显示一条 toast 通知，约 3.6 秒后自动清除

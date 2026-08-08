@@ -89,7 +89,16 @@ from wecomcatch.navigation import read_conversation_rows, read_visible_messages
 
 APPLICATIONS = ["WCGFakeWeCom"]
 rows = read_conversation_rows(APPLICATIONS)
+limited_rows = read_conversation_rows(APPLICATIONS, max_rows=2)
 messages = read_visible_messages(APPLICATIONS)
+
+try:
+    fill_current_composer("不应写入错误会话", "虚构学生乙家长", APPLICATIONS)
+except DraftOperationError as error:
+    wrong_conversation_code = error.code
+else:
+    raise AssertionError("wrong conversation title was unexpectedly accepted")
+
 first = fill_current_composer("虚构草稿，仅供测试", "虚构学生甲家长", APPLICATIONS)
 
 try:
@@ -99,24 +108,21 @@ except DraftOperationError as error:
 else:
     raise AssertionError("existing draft was unexpectedly overwritten")
 
-try:
-    fill_current_composer("错误会话不应填入", "虚构学生乙家长", APPLICATIONS)
-except DraftOperationError as error:
-    wrong_conversation_code = error.code
-else:
-    raise AssertionError("wrong conversation was unexpectedly accepted")
-
 summary = {
     "conversationCount": len(rows.get("rows", [])),
+    "limitedConversationCount": len(limited_rows.get("rows", [])),
     "visibleMessageCount": len(messages.get("rows", [])),
     "draftLength": first["draft_length"],
-    "existingDraftCode": existing_draft_code,
     "wrongConversationCode": wrong_conversation_code,
+    "existingDraftCode": existing_draft_code,
+    "recipientVerification": "teacher_before_send",
     "messageSent": False,
 }
 print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
 assert summary["conversationCount"] == 3
+assert summary["limitedConversationCount"] == 2
 assert summary["visibleMessageCount"] == 2
-assert summary["existingDraftCode"] == "existing_draft_present"
 assert summary["wrongConversationCode"] == "conversation_mismatch"
+assert summary["existingDraftCode"] == "existing_draft_present"
+assert summary["recipientVerification"] == "teacher_before_send"
 PY

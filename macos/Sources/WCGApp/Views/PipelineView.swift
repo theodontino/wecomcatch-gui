@@ -1,6 +1,6 @@
 // PipelineView.swift - 三层消息入库流水线页
 // 确定性初筛 → LLM 筛选 → 人工处理例外，外加全部历史记录视图
-// 参照 React 版 App.tsx 中的 Pipeline 组件翻译，循环逻辑做了适度精简
+// SwiftUI 原生流水线；所有状态由 FastAPI 检查点与本地视图状态共同恢复
 
 import SwiftUI
 
@@ -102,8 +102,11 @@ struct PipelineView: View {
     @State private var modelRouting: ModelRouting = .init(primary: nil, cloudFallback: nil)
     @State private var scanningRoster = false
     @State private var settings: SettingsResponse?
+    @State private var preferenceRecovery: PreferenceRecoveryPreview?
+    @State private var preferenceRecoveryConfirmation = ""
+    @State private var recoveringPreferences = false
 
-    // 持续筛选开关持久化到 UserDefaults，与 React 版 localStorage 等价
+    // 持续筛选开关持久化到 UserDefaults
     @AppStorage("wcc-continuous-triage") private var continuousRun: Bool = false
 
     // 引用类型标志：跨 View 重建保持实例，且不触发额外渲染
@@ -458,7 +461,60 @@ struct PipelineView: View {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
+
+            Divider()
+
+            preferenceRecoverySection
         }
+    }
+
+    @ViewBuilder
+    private var preferenceRecoverySection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("历史反馈偏好恢复")
+                .font(.headline)
+            Text("只读预检能唯一匹配当前学生的明确提问与家长直接回复。确认后最多重筛 25 项并发布到 ST 待教师复核，不会直接改写反馈偏好。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button("只读预检历史回复") {
+                    Task { await previewPreferenceRecovery() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(running || recoveringPreferences || pipelineBusy)
+
+                if let preview = preferenceRecovery {
+                    Text("归档池 \(preview.archived) · 直接回复 \(preview.directEligible) · 问答证据对 \(preview.questionAnswerEligible) · 可安全重筛 \(preview.eligible)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if let preview = preferenceRecovery, preview.eligible > 0 {
+                HStack(spacing: 8) {
+                    TextField(
+                        "输入 REPROCESS_EXPLICIT_PREFERENCES",
+                        text: $preferenceRecoveryConfirmation
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 330)
+                    Button(recoveringPreferences ? "正在重筛与发布…" : "确认重筛最多 25 项") {
+                        Task { await recoverPreferenceReplies() }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .disabled(
+                        running || recoveringPreferences || pipelineBusy
+                            || preferenceRecoveryConfirmation != "REPROCESS_EXPLICIT_PREFERENCES"
+                    )
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - triage 子视图
@@ -927,6 +983,45 @@ struct PipelineView: View {
     // MARK: - 刷新（并发拉取，单项失败不清空整页）
 
     @MainActor
+    private func previewPreferenceRecovery() async {
+        do {
+            let result = try await appModel.apiClient.previewPreferenceRecovery()
+            await MainActor.run {
+                preferenceRecovery = result
+                notify(result.eligible > 0
+                    ? "发现 \(result.eligible) 个可安全重筛的历史反馈偏好证据对"
+                    : "没有发现可安全自动重筛的历史反馈偏好回复")
+            }
+        } catch {
+            await MainActor.run { notify(error.localizedDescription) }
+        }
+    }
+
+    private func recoverPreferenceReplies() async {
+        guard preferenceRecoveryConfirmation == "REPROCESS_EXPLICIT_PREFERENCES" else { return }
+        guard appModel.beginPipelineOperation("preference-recovery") else {
+            notify("已有流水线长任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        await MainActor.run { recoveringPreferences = true }
+        defer { appModel.endPipelineOperation("preference-recovery") }
+        do {
+            let result = try await appModel.apiClient.recoverExplicitPreferences(limit: 25)
+            await MainActor.run {
+                preferenceRecoveryConfirmation = ""
+                recoveringPreferences = false
+                notify("已重筛 \(result.attempted) 项；发布 \(result.published)，保持归档 \(result.unchanged)，失败 \(result.failed)")
+            }
+            await refresh()
+            await previewPreferenceRecovery()
+        } catch {
+            await MainActor.run {
+                recoveringPreferences = false
+                notify(error.localizedDescription)
+            }
+        }
+    }
+
     private func refresh() async {
         do {
             async let segmentsTask = appModel.apiClient.fetchTriageSegments()

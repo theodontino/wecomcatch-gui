@@ -15,18 +15,19 @@
 
 ## WCG run
 
-Install local Python and frontend dependencies once, then start the loopback
-service:
+Install local Python and Swift dependencies once, then start the native app:
 
 ```bash
 make gui-install
 ./bin/wecomcatch gui
 ```
 
-Use `./bin/wecomcatch gui --no-browser` when another supervisor opens the page.
-The launcher uses `build/venv` for the GUI but unchanged CLI commands continue to
-use the system Python runtime. The built web assets remain rebuildable output
-and are not committed.
+`./bin/wecomcatch gui` starts the API-only loopback service and launches SwiftUI;
+it never opens a browser. The compatibility flag `--no-browser` now means
+API-only mode for supervisors and tests. A packaged `WCGApp.app` starts its own
+bundled backend and stores runtime/configuration under
+`~/Library/Application Support/WCG`, with build cache under `~/Library/Caches/WCG`.
+The frozen WebUI under `legacy/webui/` is not a recovery path and is not rebuilt.
 
 The primary processing workspace has three explicit checkpoints:
 
@@ -50,8 +51,8 @@ are running, the GUI keeps a global activity strip below the top bar. It shows
 the current phase, observed progress, elapsed time and available ETA on every
 page. The processing workspace remains mounted during in-app navigation, so
 switching pages does not stop its current loop or discard its progress state.
-Refreshing or closing the browser is a different boundary: backend sync and
-summary tasks can be reconstructed from the server, while frontend-orchestrated
+Closing the window is a different boundary: backend sync and summary tasks can
+be reconstructed from the server, while SwiftUI-orchestrated
 LLM ingestion should be resumed from its saved five-item checkpoint.
 
 Optional local path overrides include `WECOMCATCH_GUI_DATABASE_PATH`. Keep
@@ -73,7 +74,7 @@ records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
 For stable WCG v0.4.0, the recommended downstream pair is Student Track v1.0.0
-or newer. WCG v0.5.0-beta.4 must pair with Student Track v1.1.0-beta.4 for
+or newer. WCG v0.6.0-beta.1 must pair with Student Track v1.1.0-beta.6 for
 revision publishing. The handoff v1 fields, directory structure and atomic write
 order are stable across these minor releases.
 The neutral relay root defaults to
@@ -143,12 +144,28 @@ settings and Keychain entry intact.
 
 The archive native helpers expose no text entry, send action, call action,
 reaction, or contact mutation. After a one-time `draft-fill-v1` authorization,
-the separate draft helper may set one empty composer in a uniquely identified
-existing conversation. It never presses Send or Return and never overwrites an
-existing draft.
+the separate draft helper may set one empty composer in the selected existing
+conversation. The teacher verifies the recipient before sending. The helper
+never presses Send or Return and never overwrites an
+existing draft. Before each draft write WCG reads a fresh snapshot of the first 50
+sidebar conversations and locates only that target. If it is absent (not ambiguous),
+WCG takes one fallback snapshot of the first 150 rows. A later draft never reuses the
+previous row index. Only a unique live match may be selected automatically.
+Selection revalidates the left-sidebar title and, for duplicate titles, the preview
+before changing the selected row; the draft helper then independently verifies the
+chat-header title. Missing or ambiguous matches require the teacher to open the
+conversation manually and choose either **仅本次使用** or **确认并记住**. Remembering
+the choice replaces the student's other valid conversation mappings for that source.
+WCG retries transient missing or timeout results for a short bounded interval while
+WeCom finishes loading the conversation pane, but existing composer content is
+checked once and is never retried. Composer discovery hit-tests a bounded region inside the
+normalized chat window, then validates a unique writable and empty AX text area;
+it does not traverse the full message tree.
 
 Enable or disable the capability in **设置与隐私 → 草稿填入授权**. Once enabled,
 open **已归档会话**, select a conversation, write the draft and choose
-**填入企微（不发送）**. Keep WeCom open and unlocked. A busy control lease,
-same-title ambiguity, a stale target, a missing composer or existing composer
-content stops the operation without changing the input box.
+**填入企微（不发送）**. Keep WeCom open and unlocked. A busy control lease, a
+missing live match after both bounded scans, a missing composer or existing composer
+content stops the operation without changing the input box. WCG never traverses the full sidebar
+for draft fill; always confirm the recipient in WeCom before manually
+sending.

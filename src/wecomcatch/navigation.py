@@ -10,6 +10,8 @@ SCROLL_SOURCE = PROJECT_ROOT / "native" / "AXScrollMessages.m"
 SCROLL_BINARY = BUILD_DIR / "axscrollmessages"
 VISIBLE_SOURCE = PROJECT_ROOT / "native" / "AXVisibleMessages.m"
 VISIBLE_BINARY = BUILD_DIR / "axvisiblemessages"
+CONVERSATION_SELECT_TIMEOUT_SECONDS = 10
+CONVERSATION_SCAN_TIMEOUT_SECONDS = 20
 
 
 def build_navigation_tool() -> Path:
@@ -57,11 +59,15 @@ def select_existing_conversation(
     if expected_subtitle:
         arguments.extend(["--expected-subtitle", expected_subtitle])
     arguments.extend(application_names)
-    result = subprocess.run(
-        arguments,
-        text=True,
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            arguments,
+            text=True,
+            capture_output=True,
+            timeout=CONVERSATION_SELECT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("conversation selection timed out") from error
     payload = json.loads(result.stdout or "{}")
     if result.returncode != 0 or not payload.get("ok"):
         raise RuntimeError(payload.get("error") or result.stderr.strip() or "navigation failed")
@@ -104,11 +110,14 @@ def read_conversation_rows(
     application_names: list,
     scroll_value: float = None,
     visible_only: bool = False,
+    max_rows: int = None,
 ) -> dict:
     if scroll_value is not None and not 0 <= scroll_value <= 1:
         raise RuntimeError("conversation scroll value must be within 0..1")
     if scroll_value is not None and not visible_only:
         raise RuntimeError("scroll-and-read requires visible_only=True")
+    if max_rows is not None and not 1 <= int(max_rows) <= 250:
+        raise RuntimeError("conversation row limit must be within 1..250")
     binary = build_navigation_tool()
     arguments = [
         str(binary),
@@ -116,6 +125,8 @@ def read_conversation_rows(
     ]
     if scroll_value is not None:
         arguments.extend(["--scroll-conversations", str(scroll_value)])
+    if max_rows is not None:
+        arguments.extend(["--max-conversation-rows", str(int(max_rows))])
     arguments.extend(application_names)
     result = subprocess.run(
         arguments,
@@ -142,19 +153,23 @@ def scan_conversation_rows(
     if not 1 <= overlap_rows <= 10:
         raise RuntimeError("conversation scan overlap must be within 1..10 rows")
     binary = build_navigation_tool()
-    result = subprocess.run(
-        [
-            str(binary),
-            "--scan-conversations",
-            "--scan-settle-ms",
-            str(round(settle_seconds * 1000)),
-            "--scan-overlap-rows",
-            str(overlap_rows),
-            *application_names,
-        ],
-        text=True,
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            [
+                str(binary),
+                "--scan-conversations",
+                "--scan-settle-ms",
+                str(round(settle_seconds * 1000)),
+                "--scan-overlap-rows",
+                str(overlap_rows),
+                *application_names,
+            ],
+            text=True,
+            capture_output=True,
+            timeout=CONVERSATION_SCAN_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("conversation scan timed out") from error
     payload = json.loads(result.stdout or "{}")
     if result.returncode != 0 or not payload.get("ok"):
         raise RuntimeError(

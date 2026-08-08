@@ -13,6 +13,13 @@ web/playwright-report/
 web/*.tsbuildinfo
 web/vite.config.js
 web/vite.config.d.ts
+legacy/webui/node_modules/
+legacy/webui/dist/
+legacy/webui/test-results/
+legacy/webui/playwright-report/
+legacy/webui/*.tsbuildinfo
+legacy/webui/vite.config.js
+legacy/webui/vite.config.d.ts
 src/*.egg-info/
 
 # Swift / SPM 构建产物

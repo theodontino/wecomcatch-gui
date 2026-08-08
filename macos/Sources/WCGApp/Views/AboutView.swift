@@ -47,7 +47,7 @@ struct AboutView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 BulletLine("只读取本机已加载的会话与消息，整理为本地归档")
                                 BulletLine("不破解、注入或读取企业微信内部数据库")
-                                BulletLine("不发送消息、不粘贴、不输入、不点赞、不回复")
+                                BulletLine("除已授权的空白草稿填入外，不发送、不点赞、不回复")
                                 BulletLine("默认只监听 127.0.0.1，不与外部服务直接通信")
                             }
                         }
