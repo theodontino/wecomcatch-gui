@@ -278,13 +278,22 @@ def detect_revision_candidates(
                 root / "v1" / "packages" / current["source"]["id"] / f"{latest['packageId']}.json"
             )
             previous = json.loads(previous_path.read_text(encoding="utf-8"))
+            candidate = upsert_handoff_revision_candidate(
+                root_package_id,
+                current_segment["id"],
+                current_fingerprint,
+                _revision_diff(previous, current),
+            )
+            # The lineage table intentionally stores package identity only.  Add
+            # the current conversation reference to this read-only response so
+            # the GUI can open archived evidence without changing the handoff
+            # contract or duplicating message content in the lineage table.
             candidates.append(
-                upsert_handoff_revision_candidate(
-                    root_package_id,
-                    current_segment["id"],
-                    current_fingerprint,
-                    _revision_diff(previous, current),
-                )
+                {
+                    **candidate,
+                    "conversationId": current_segment.get("conversationId"),
+                    "conversationTitle": current_segment.get("conversationTitle"),
+                }
             )
         except (OSError, ValueError, KeyError, HandoffError, json.JSONDecodeError):
             continue
@@ -539,6 +548,7 @@ def handoff_overview(root: Path | None = None) -> dict:
                 {
                     "packageId": package["packageId"],
                     "sourceId": package["source"]["id"],
+                    "conversationId": package["conversation"].get("id"),
                     "conversationTitle": package["conversation"].get("title") or "未命名会话",
                     "messageCount": len(package["messages"]),
                     "producedAt": package["producedAt"],
@@ -559,6 +569,7 @@ def handoff_overview(root: Path | None = None) -> dict:
             {
                 "id": item["id"],
                 "sourceId": item["sourceId"],
+                "conversationId": item["conversationId"],
                 "conversationTitle": item["conversationTitle"],
                 "messageCount": len(item.get("messageIds") or []),
                 "decision": item.get("decision"),

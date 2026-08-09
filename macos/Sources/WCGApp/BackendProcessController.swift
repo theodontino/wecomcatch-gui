@@ -219,6 +219,11 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
         environment["WECOMCATCH_RUNTIME_DIR"] = dataRoot.appendingPathComponent("runtime").path
         environment["WECOMCATCH_BUILD_DIR"] = cacheRoot.appendingPathComponent("build").path
         environment["WECOMCATCH_CONFIG_PATH"] = dataRoot.appendingPathComponent("config.local.json").path
+        environment["WECOMCATCH_NATIVE_HELPER_DIR"] = Bundle.main.bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Helpers", isDirectory: true)
+            .path
         environment["PYTHONUNBUFFERED"] = "1"
 
         let child = Process()

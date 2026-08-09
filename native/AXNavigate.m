@@ -109,6 +109,22 @@ static NSDictionary *ConversationRowSummary(AXUIElementRef row, NSInteger rowInd
     };
 }
 
+// A scan may revisit the same row while the list is being scrolled. Keep a
+// textual identity fingerprint so a same-count reorder cannot silently
+// produce a hybrid snapshot. Geometry and selection are intentionally
+// excluded because scrolling can change them without changing the chat.
+static NSString *ConversationRowFingerprint(NSDictionary *summary) {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSDictionary *field in summary[@"fields"] ?: @[]) {
+        NSString *role = field[@"role"] ?: @"";
+        NSString *text = field[@"text"] ?: @"";
+        if (role.length > 0 && text.length > 0) {
+            [parts addObject:[NSString stringWithFormat:@"%@\x1f%@", role, text]];
+        }
+    }
+    return [parts componentsJoinedByString:@"\x1e"];
+}
+
 static NSInteger ConversationRowIndex(AXUIElementRef table, AXUIElementRef row, NSInteger fallback) {
     NSNumber *sourceIndex = AXChildIndex(table, row);
     return sourceIndex ? [sourceIndex integerValue] : fallback;
@@ -122,6 +138,65 @@ static NSArray *StaticTexts(NSDictionary *summary) {
         }
     }
     return texts;
+}
+
+static BOOL RowHasUnreadBadge(AXUIElementRef row) {
+    NSDictionary *summary = ConversationRowSummary(row, NSNotFound);
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    for (NSDictionary *field in summary[@"fields"]) {
+        NSString *role = field[@"role"] ?: @"";
+        NSString *text = NormalizedText(field[@"text"]);
+        if ([role isEqualToString:(__bridge NSString *)kAXButtonRole]
+            && text.length > 0
+            && [text rangeOfCharacterFromSet:nonDigits].location == NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static AXUIElementRef FindUnreadMenuItem(AXUIElementRef element, NSInteger depth) {
+    if (depth > 16) return NULL;
+    NSString *role = AXRole(element);
+    if ([role isEqualToString:(__bridge NSString *)kAXMenuItemRole]) {
+        NSString *title = [NormalizedText(AXText(element)) lowercaseString];
+        NSSet *allowedTitles = [NSSet setWithArray:@[
+            @"标为未读", @"设为未读", @"mark as unread"
+        ]];
+        if ([allowedTitles containsObject:title]) return element;
+    }
+    id children = AXAttribute(element, kAXChildrenAttribute);
+    if (![children isKindOfClass:[NSArray class]]) return NULL;
+    for (id childObject in children) {
+        AXUIElementRef found = FindUnreadMenuItem(
+            (__bridge AXUIElementRef)childObject, depth + 1
+        );
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static BOOL SupportsAction(AXUIElementRef element, CFStringRef action) {
+    CFArrayRef actionNames = NULL;
+    AXError error = AXUIElementCopyActionNames(element, &actionNames);
+    if (error != kAXErrorSuccess || actionNames == NULL) return NO;
+    BOOL supported = [(__bridge NSArray *)actionNames containsObject:(__bridge NSString *)action];
+    CFRelease(actionNames);
+    return supported;
+}
+
+static AXUIElementRef FindActionTarget(AXUIElementRef element, CFStringRef action, NSInteger depth) {
+    if (depth > 8) return NULL;
+    if (SupportsAction(element, action)) return element;
+    id children = AXAttribute(element, kAXChildrenAttribute);
+    if (![children isKindOfClass:[NSArray class]]) return NULL;
+    for (id childObject in children) {
+        AXUIElementRef found = FindActionTarget(
+            (__bridge AXUIElementRef)childObject, action, depth + 1
+        );
+        if (found) return found;
+    }
+    return NULL;
 }
 
 static void FindTables(AXUIElementRef element, NSInteger depth, NSMutableArray *tables) {
@@ -313,6 +388,7 @@ int main(int argc, const char *argv[]) {
         BOOL getConversationScroll = NO;
         BOOL getWindowSize = NO;
         BOOL setWindowSize = NO;
+        BOOL restoreConversationUnread = NO;
         double requestedConversationScroll = -1;
         double requestedWindowWidth = 0;
         double requestedWindowHeight = 0;
@@ -349,6 +425,8 @@ int main(int argc, const char *argv[]) {
                 setWindowSize = YES;
                 requestedWindowWidth = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
                 requestedWindowHeight = [[NSString stringWithUTF8String:argv[++index]] doubleValue];
+            } else if ([argument isEqualToString:@"--restore-conversation-unread"]) {
+                restoreConversationUnread = YES;
             } else if ([argument isEqualToString:@"--expected-title"] && index + 1 < argc) {
                 expectedTitle = [NSString stringWithUTF8String:argv[++index]];
             } else if ([argument isEqualToString:@"--expected-subtitle"] && index + 1 < argc) {
@@ -513,9 +591,22 @@ int main(int argc, const char *argv[]) {
                 ? [allRows count]
                 : [StrictVisibleConversationRows(conversationTable) count];
             NSMutableDictionary<NSString *, NSDictionary *> *rowsByIndex = [NSMutableDictionary dictionary];
+            NSMutableDictionary<NSString *, NSString *> *fingerprintsByIndex = [NSMutableDictionary dictionary];
             NSInteger rounds = 0;
             NSInteger stableRounds = 0;
+            BOOL boundedPrefix = maxConversationRows > 0;
+            NSInteger requestedRowLimit = boundedPrefix
+                ? MIN((NSInteger)totalRowCount, maxConversationRows)
+                : (NSInteger)totalRowCount;
+            NSArray *initialVisibleRows = StrictVisibleConversationRows(conversationTable);
+            NSInteger visibleRowCount = MAX((NSInteger)initialVisibleRows.count, 1);
             double nextPosition = 1.0;
+            if (boundedPrefix && totalRowCount > visibleRowCount
+                && requestedRowLimit < (NSInteger)totalRowCount) {
+                NSInteger lowerBoundary = MAX((NSInteger)totalRowCount - requestedRowLimit, 0);
+                double denominator = MAX((NSInteger)totalRowCount - visibleRowCount, 1);
+                nextPosition = MIN(1.0, MAX(0.0, lowerBoundary / denominator));
+            }
             NSString *scanError = nil;
             while (rounds < 500) {
                 AXError scrollResult = AXUIElementSetAttributeValue(
@@ -537,6 +628,17 @@ int main(int argc, const char *argv[]) {
                     scanError = @"WeCom sidebar width changed during full sidebar scan";
                     break;
                 }
+                if (boundedPrefix) {
+                    id liveRows = AXAttribute(conversationTable, kAXRowsAttribute);
+                    if (![liveRows isKindOfClass:[NSArray class]]) {
+                        liveRows = AXAttribute(conversationTable, kAXChildrenAttribute);
+                    }
+                    if ([liveRows isKindOfClass:[NSArray class]]
+                        && [liveRows count] != totalRowCount) {
+                        scanError = @"Conversation row count changed during bounded sidebar scan";
+                        break;
+                    }
+                }
                 NSArray *visibleRows = StrictVisibleConversationRows(conversationTable);
                 if (visibleRows.count == 0) {
                     scanError = @"Visible conversation rows disappeared during full sidebar scan";
@@ -551,10 +653,20 @@ int main(int argc, const char *argv[]) {
                         && size.height >= 50 && size.height <= 90;
                     if (!validRow) continue;
                     NSInteger rowIndex = ConversationRowIndex(conversationTable, row, index);
+                    if (boundedPrefix && (rowIndex < 0 || rowIndex >= requestedRowLimit)) continue;
                     NSString *key = [NSString stringWithFormat:@"%ld", (long)rowIndex];
+                    NSDictionary *summary = ConversationRowSummary(row, rowIndex);
+                    NSString *fingerprint = ConversationRowFingerprint(summary);
+                    NSString *previousFingerprint = fingerprintsByIndex[key];
+                    if (previousFingerprint && ![previousFingerprint isEqualToString:fingerprint]) {
+                        scanError = @"Conversation row identity changed during sidebar scan";
+                        break;
+                    }
                     if (!rowsByIndex[key]) newRows += 1;
-                    rowsByIndex[key] = ConversationRowSummary(row, rowIndex);
+                    rowsByIndex[key] = summary;
+                    fingerprintsByIndex[key] = fingerprint;
                 }
+                if (scanError) break;
                 double currentPosition = [AXAttribute(scrollBar, kAXValueAttribute) doubleValue];
                 if (newRows > 0) {
                     stableRounds = 0;
@@ -588,6 +700,15 @@ int main(int argc, const char *argv[]) {
             }];
             NSMutableArray *summaries = [NSMutableArray arrayWithCapacity:sortedKeys.count];
             for (NSString *key in sortedKeys) [summaries addObject:rowsByIndex[key]];
+            BOOL coverageComplete = YES;
+            for (NSInteger index = 0; index < requestedRowLimit; index++) {
+                if (!rowsByIndex[[NSString stringWithFormat:@"%ld", (long)index]]) {
+                    coverageComplete = NO;
+                    break;
+                }
+            }
+            NSInteger coverageStart = sortedKeys.count ? [sortedKeys.firstObject integerValue] : -1;
+            NSInteger coverageEnd = sortedKeys.count ? [sortedKeys.lastObject integerValue] : -1;
             CFRelease(appElement);
             return Emit(@{
                 @"ok": @YES,
@@ -602,6 +723,12 @@ int main(int argc, const char *argv[]) {
                 @"conversation_table_width": @(initialTableWidth),
                 @"settle_ms": @(scanSettleSeconds * 1000.0),
                 @"overlap_rows": @(scanOverlapRows),
+                @"scope": boundedPrefix ? @"prefix" : @"full",
+                @"requested_row_limit": @(boundedPrefix ? requestedRowLimit : 0),
+                @"observed_row_count": @(rowsByIndex.count),
+                @"coverage_start": @(coverageStart),
+                @"coverage_end": @(coverageEnd),
+                @"coverage_complete": @(coverageComplete),
                 @"communication_action": @NO
             }, 0);
         }
@@ -692,9 +819,33 @@ int main(int argc, const char *argv[]) {
         NSString *actualTitle = staticTexts.count > 0 ? staticTexts[0] : @"";
         if (expectedTitle && ![[NormalizedText(actualTitle) lowercaseString]
             isEqualToString:[NormalizedText(expectedTitle) lowercaseString]]) {
+            if (restoreConversationUnread) {
+                for (id candidateObject in VisibleConversationRows(conversationTable)) {
+                    AXUIElementRef candidate = (__bridge AXUIElementRef)candidateObject;
+                    id selected = AXAttribute(candidate, kAXSelectedAttribute);
+                    if (![selected isKindOfClass:[NSNumber class]] || ![selected boolValue]) continue;
+                    NSDictionary *candidateSummary = ConversationRowSummary(candidate, requestedRow);
+                    NSArray *candidateTexts = StaticTexts(candidateSummary);
+                    NSString *candidateTitle = candidateTexts.count > 0 ? candidateTexts[0] : @"";
+                    if ([[NormalizedText(candidateTitle) lowercaseString]
+                        isEqualToString:[NormalizedText(expectedTitle) lowercaseString]]) {
+                        row = candidate;
+                        summary = candidateSummary;
+                        staticTexts = candidateTexts;
+                        actualTitle = candidateTitle;
+                        break;
+                    }
+                }
+            }
+        }
+        if (expectedTitle && ![[NormalizedText(actualTitle) lowercaseString]
+            isEqualToString:[NormalizedText(expectedTitle) lowercaseString]]) {
             CFRelease(appElement);
             return Emit(@{
                 @"ok": @NO,
+                @"code": restoreConversationUnread
+                    ? @"restore_unread_row_changed"
+                    : @"conversation_row_changed",
                 @"error": @"Conversation row changed before selection",
                 @"expected_title": expectedTitle,
                 @"actual_title": actualTitle,
@@ -714,11 +865,85 @@ int main(int argc, const char *argv[]) {
                 CFRelease(appElement);
                 return Emit(@{
                     @"ok": @NO,
+                    @"code": restoreConversationUnread
+                        ? @"restore_unread_row_changed"
+                        : @"conversation_preview_changed",
                     @"error": @"Conversation preview changed before selection",
                     @"expected_subtitle": expectedSubtitle,
                     @"conversation_row": @(requestedRow)
                 }, 3);
             }
+        }
+        if (restoreConversationUnread) {
+            if (RowHasUnreadBadge(row)) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @YES,
+                    @"action": @"restore_conversation_unread",
+                    @"already_unread": @YES,
+                    @"restored": @NO,
+                    @"authorization_version": @"restore-unread-v1",
+                    @"communication_action": @NO
+                }, 0);
+            }
+            AXUIElementRef menuTarget = FindActionTarget(row, kAXShowMenuAction, 0);
+            if (!menuTarget && SupportsAction(conversationTable, kAXShowMenuAction)) {
+                menuTarget = conversationTable;
+            }
+            AXError showResult = menuTarget
+                ? AXUIElementPerformAction(menuTarget, kAXShowMenuAction)
+                : kAXErrorActionUnsupported;
+            if (showResult != kAXErrorSuccess) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @NO,
+                    @"code": @"restore_unread_menu_unavailable",
+                    @"error": @"Conversation unread menu is unavailable"
+                }, 2);
+            }
+            AXUIElementRef menuItem = NULL;
+            for (NSInteger attempt = 0; attempt < 20 && !menuItem; attempt++) {
+                [NSThread sleepForTimeInterval:0.05];
+                menuItem = FindUnreadMenuItem(appElement, 0);
+            }
+            if (!menuItem) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @NO,
+                    @"code": @"restore_unread_action_unavailable",
+                    @"error": @"Exact mark-as-unread action was not found"
+                }, 2);
+            }
+            AXError pressResult = AXUIElementPerformAction(menuItem, kAXPressAction);
+            if (pressResult != kAXErrorSuccess) {
+                CFRelease(appElement);
+                return Emit(@{
+                    @"ok": @NO,
+                    @"code": @"restore_unread_action_failed",
+                    @"error": @"Mark-as-unread action failed"
+                }, 2);
+            }
+            BOOL restored = NO;
+            for (NSInteger attempt = 0; attempt < 20 && !restored; attempt++) {
+                [NSThread sleepForTimeInterval:0.05];
+                restored = RowHasUnreadBadge(row);
+            }
+            CFRelease(appElement);
+            if (!restored) {
+                return Emit(@{
+                    @"ok": @NO,
+                    @"code": @"restore_unread_verification_failed",
+                    @"error": @"Unread marker did not appear after the action"
+                }, 2);
+            }
+            return Emit(@{
+                @"ok": @YES,
+                @"action": @"restore_conversation_unread",
+                @"already_unread": @NO,
+                @"restored": @YES,
+                @"authorization_version": @"restore-unread-v1",
+                @"communication_action": @NO
+            }, 0);
         }
         AXError result = AXUIElementSetAttributeValue(row, kAXSelectedAttribute, kCFBooleanTrue);
         CFRelease(appElement);

@@ -11,6 +11,7 @@ from .database import pending_conversations, set_conversation_status, update_con
 from .filtering import annotate_candidates, conversation_filter
 from .navigation import select_existing_conversation
 from .paths import RUNS_DIR
+from .unread import RestoreUnreadError, restore_conversation_unread, restore_unread_requested
 from .windowing import normalize_wecom_window, restore_wecom_window
 from .workflow import archive_conversation_row
 
@@ -63,6 +64,15 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
     max_consecutive_navigation_failures = int(
         config.get("batch", {}).get("max_consecutive_navigation_failures", 5)
     )
+    restore_unread_enabled = restore_unread_requested()
+    report["restore_unread"] = {
+        "enabled": restore_unread_enabled,
+        "authorization_version": "restore-unread-v1" if restore_unread_enabled else None,
+        "attempted": 0,
+        "restored": 0,
+        "already_unread": 0,
+        "failed": 0,
+    }
     try:
         if tasks:
             window_state = normalize_wecom_window(config)
@@ -81,6 +91,7 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
             }
             report["tasks"].append(item)
             _persist(report)
+            unread_restore_target = None
             try:
                 child = None
                 for attempt in range(2):
@@ -103,6 +114,13 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                         "subtitle": task.get("subtitle"),
                         "visible_time": task.get("visible_time"),
                         "identity_ambiguous": task.get("identity_ambiguous", False),
+                    }
+                    unread_restore_target = {
+                        "row_index": resolved_row,
+                        "expected_title": task["title"],
+                        "expected_subtitle": (
+                            resolved.get("subtitle") if resolved.get("identity_ambiguous") else None
+                        ),
                     }
                     try:
                         child = archive_conversation_row(
@@ -135,6 +153,15 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
             except Exception as error:
                 item["status"] = "failed"
                 item["error"] = str(error)
+                try:
+                    set_conversation_status(task["id"], "failed")
+                    item["failure_checkpoint"] = "saved"
+                except Exception:
+                    item["failure_checkpoint"] = "failed"
+                    report["status"] = "partial"
+                    report["stopped_reason"] = "failure_checkpoint_unavailable"
+                    _persist(report)
+                    break
                 if _is_structural_navigation_failure(error):
                     consecutive_navigation_failures += 1
                     if consecutive_navigation_failures >= max_consecutive_navigation_failures:
@@ -147,6 +174,31 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                         break
                 else:
                     consecutive_navigation_failures = 0
+            finally:
+                if (
+                    restore_unread_enabled
+                    and int(task.get("unread_count_hint") or 0) > 0
+                    and unread_restore_target is not None
+                ):
+                    report["restore_unread"]["attempted"] += 1
+                    try:
+                        restored = restore_conversation_unread(
+                            unread_restore_target["row_index"],
+                            config["application_names"],
+                            expected_title=unread_restore_target["expected_title"],
+                            expected_subtitle=unread_restore_target["expected_subtitle"],
+                        )
+                        result_key = (
+                            "already_unread" if restored.get("already_unread") else "restored"
+                        )
+                        report["restore_unread"][result_key] += 1
+                        item["unread_restore"] = result_key
+                    except RestoreUnreadError as restore_error:
+                        report["restore_unread"]["failed"] += 1
+                        item["unread_restore"] = "failed"
+                        item["unread_restore_error_code"] = restore_error.code
+                        if item.get("status") not in {"failed", "partial"}:
+                            item["status"] = "partial"
             _persist(report)
         failures = sum(item["status"] in {"failed", "partial"} for item in report["tasks"])
         report["status"] = "complete" if failures == 0 else "partial"

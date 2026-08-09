@@ -122,6 +122,37 @@ class NavigationGuardTest(unittest.TestCase):
         )
         self.assertEqual(20, run.call_args.kwargs["timeout"])
 
+    def test_bounded_scan_passes_prefix_limit_to_native_helper(self):
+        completed = CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout='{"ok": true, "scope": "prefix", "rows": [], "total_row_count": 50}',
+            stderr="",
+        )
+        with (
+            patch(
+                "wecomcatch.navigation.build_navigation_tool",
+                return_value=Path("/tmp/axnavigate"),
+            ),
+            patch("wecomcatch.navigation.subprocess.run", return_value=completed) as run,
+        ):
+            scan_conversation_rows(["WeCom"], max_rows=50)
+
+        self.assertEqual(
+            [
+                "/tmp/axnavigate",
+                "--scan-conversations",
+                "--scan-settle-ms",
+                "80",
+                "--scan-overlap-rows",
+                "2",
+                "--max-conversation-rows",
+                "50",
+                "WeCom",
+            ],
+            run.call_args.args[0],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

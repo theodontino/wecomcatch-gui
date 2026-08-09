@@ -62,6 +62,17 @@ struct SummariesView: View {
         settings?.modelAuthenticationRequired ?? false
     }
 
+    private var canStart: Bool {
+        SummaryStartPolicy.canStart(
+            selectedCount: selected.count,
+            modelEnabled: modelEnabled,
+            authenticationRequired: authRequired,
+            keychainReady: keychainReady,
+            acknowledged: ack,
+            busy: starting || task?.status == "running"
+        )
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -79,7 +90,8 @@ struct SummariesView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
-                            .disabled(starting || task?.status == "running")
+                            .disabled(!canStart)
+                            .help(startButtonHelp)
                         }
                     )
                 )
@@ -93,40 +105,42 @@ struct SummariesView: View {
                     // 左侧：目标列表 + 筛选
                     WCGCard {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                HStack {
-                                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                                    TextField("搜索会话", text: $query)
-                                        .textFieldStyle(.plain)
-                                }
-                                .padding(6)
-                                .background(Color(nsColor: .controlBackgroundColor).opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
-
-                                Picker("有效消息池", selection: $scope) {
-                                    ForEach((validScopes.isEmpty ? ["feedback_only", "important", "all"] : validScopes), id: \.self) { option in
-                                        Text(scopeLabels[option] ?? option).tag(option)
+                            HStack(alignment: .bottom, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("搜索")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    HStack {
+                                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                                        TextField("搜索会话", text: $query)
+                                            .textFieldStyle(.plain)
                                     }
+                                    .padding(6)
+                                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
                                 }
-                                .pickerStyle(.menu)
-                                .frame(width: 140)
-                                .onChange(of: scope) { _, _ in
-                                    Task { await refresh() }
+                                .frame(minWidth: 150)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("消息范围")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Picker("消息范围", selection: $scope) {
+                                        ForEach((validScopes.isEmpty ? ["feedback_only", "important", "all"] : validScopes), id: \.self) { option in
+                                            Text(scopeLabels[option] ?? option).tag(option)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
+                                    .frame(minWidth: 150)
+                                    .onChange(of: scope) { _, _ in
+                                        Task { await refresh() }
+                                    }
                                 }
                             }
 
                             HStack(spacing: 8) {
-                                DatePicker("起始", selection: Binding(
-                                    get: { dateFromString(fromDate) },
-                                    set: { fromDate = stringFromDate($0) }
-                                ), displayedComponents: .date)
-                                .labelsHidden()
-                                .onChange(of: fromDate) { _, _ in plan = nil }
-
-                                DatePicker("结束", selection: Binding(
-                                    get: { dateFromString(toDate) },
-                                    set: { toDate = stringFromDate($0) }
-                                ), displayedComponents: .date)
-                                .labelsHidden()
+                                dateFilter(title: "起始日期", value: $fromDate)
+                                dateFilter(title: "结束日期", value: $toDate)
                             }
 
                             // 批量选择条
@@ -139,6 +153,8 @@ struct SummariesView: View {
                                         } else {
                                             selected.removeAll()
                                         }
+                                        plan = nil
+                                        ack = false
                                     }
                                 )) {
                                     Text("已选 \(selected.count) / 50")
@@ -191,14 +207,19 @@ struct SummariesView: View {
 
                             if let plan {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    HStack(spacing: 16) {
-                                        Label("\(plan.conversationCount)", systemImage: "bubble.left.and.bubble.right")
-                                            .font(.caption.bold())
-                                        Label("\(plan.items.reduce(0) { $0 + ($1.pendingMessageCount ?? 0) })", systemImage: "text.alignleft")
-                                            .font(.caption.bold())
+                                    HStack(spacing: 12) {
+                                        ImpactMetric(
+                                            value: plan.conversationCount,
+                                            label: "个会话",
+                                            systemImage: "bubble.left.and.bubble.right"
+                                        )
+                                        ImpactMetric(
+                                            value: plan.items.reduce(0) { $0 + ($1.pendingMessageCount ?? 0) },
+                                            label: "条消息",
+                                            systemImage: "text.alignleft"
+                                        )
                                         if let calls = plan.estimatedModelCalls {
-                                            Label("\(calls)", systemImage: "cpu")
-                                                .font(.caption.bold())
+                                            ImpactMetric(value: calls, label: "次调用", systemImage: "cpu")
                                         }
                                         Spacer()
                                     }
@@ -298,6 +319,8 @@ struct SummariesView: View {
         } else {
             notify("每批最多 50 个会话")
         }
+        plan = nil
+        ack = false
     }
 
     /// 影响预览
@@ -358,6 +381,63 @@ struct SummariesView: View {
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
         return formatter.string(from: date)
+    }
+
+    private var startButtonHelp: String {
+        if selected.isEmpty { return "请先选择至少一个会话" }
+        if !modelEnabled { return "请先在设置中启用模型" }
+        if authRequired && !keychainReady { return "请先配置模型密钥" }
+        if !ack { return "请先确认外部数据边界" }
+        return "启动所选会话的增量摘要"
+    }
+
+    @ViewBuilder
+    private func dateFilter(title: String, value: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            DatePicker(title, selection: Binding(
+                get: { dateFromString(value.wrappedValue) },
+                set: { value.wrappedValue = stringFromDate($0) }
+            ), displayedComponents: .date)
+            .labelsHidden()
+            .onChange(of: value.wrappedValue) { _, _ in plan = nil }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+enum SummaryStartPolicy {
+    static func canStart(
+        selectedCount: Int,
+        modelEnabled: Bool,
+        authenticationRequired: Bool,
+        keychainReady: Bool,
+        acknowledged: Bool,
+        busy: Bool
+    ) -> Bool {
+        selectedCount > 0
+            && modelEnabled
+            && (!authenticationRequired || keychainReady)
+            && acknowledged
+            && !busy
+    }
+}
+
+private struct ImpactMetric: View {
+    let value: Int
+    let label: String
+    let systemImage: String
+
+    var body: some View {
+        Label {
+            Text("\(value) \(label)")
+                .font(.caption.bold())
+        } icon: {
+            Image(systemName: systemImage)
+        }
+        .accessibilityLabel("\(value) \(label)")
     }
 }
 

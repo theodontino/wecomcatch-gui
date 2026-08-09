@@ -228,11 +228,19 @@ final class APIClient {
         try await get("api/v1/overview")
     }
 
+    /// GET /api/v1/sync/recommendation — 只读扫描策略建议
+    func fetchScanRecommendation() async throws -> ScanRecommendation {
+        try await get("api/v1/sync/recommendation")
+    }
+
     // MARK: - 3. 任务与事件（2 个路由）
 
     /// POST /api/v1/tasks/{command} — 启动 CLI 任务
-    func startTask(command: String) async throws -> TaskInfo {
-        try await post("api/v1/tasks/\(encoded(command))")
+    func startTask(command: String, scanMode: String? = nil) async throws -> TaskInfo {
+        let body = command == "sync-start" && scanMode != nil
+            ? SyncTaskStartBody(scanMode: scanMode!)
+            : nil
+        return try await post("api/v1/tasks/\(encoded(command))", body: body)
     }
 
     /// GET /api/v1/events — SSE 事件流，支持断线重连与 Last-Event-ID 续传。
@@ -464,9 +472,17 @@ final class APIClient {
     // MARK: - 7. 分诊（12 个路由）
 
     /// GET /api/v1/triage
-    func fetchTriageSegments(status: String = "") async throws -> [TriageSegment] {
+    func fetchTriageSegments(
+        status: String = "",
+        limit: Int? = nil,
+        offset: Int = 0
+    ) async throws -> [TriageSegment] {
         var query: [URLQueryItem] = []
         if !status.isEmpty { query.append(URLQueryItem(name: "status", value: status)) }
+        if let limit {
+            query.append(URLQueryItem(name: "limit", value: String(limit)))
+            if offset > 0 { query.append(URLQueryItem(name: "offset", value: String(offset))) }
+        }
         return try await get("api/v1/triage", query: query)
     }
 
@@ -751,16 +767,20 @@ final class APIClient {
         try await get("api/v1/settings")
     }
 
-    /// POST /api/v1/settings/operations — draft-fill-v1 一次授权开关。
+    /// POST /api/v1/settings/operations — 独立版本化的企微受控操作授权。
     func saveDraftOperations(
         enabled: Bool,
-        acknowledgeNoSendBoundary: Bool = false
+        acknowledgeNoSendBoundary: Bool = false,
+        restoreUnreadEnabled: Bool = false,
+        acknowledgeRestoreUnreadBoundary: Bool = false
     ) async throws -> DraftOperationSettings {
         try await post(
             "api/v1/settings/operations",
             body: DraftOperationSettingsRequest(
                 enabled: enabled,
-                acknowledgeNoSendBoundary: acknowledgeNoSendBoundary
+                acknowledgeNoSendBoundary: acknowledgeNoSendBoundary,
+                restoreUnreadEnabled: restoreUnreadEnabled,
+                acknowledgeRestoreUnreadBoundary: acknowledgeRestoreUnreadBoundary
             )
         )
     }
@@ -830,6 +850,10 @@ final class APIClient {
 
 private struct CSRFResponse: Decodable {
     let token: String
+}
+
+private struct SyncTaskStartBody: Encodable {
+    let scanMode: String
 }
 
 private struct TriageRunBody: Encodable {
@@ -918,18 +942,31 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidResponse:
-            return "无效响应"
+            return ErrorGuidance(
+                summary: "无法读取本机服务响应。",
+                cause: "返回格式不符合当前 WCG App 版本。",
+                recovery: "完全退出并重新打开 WCG；若仍失败，请重新安装同一版本的完整 App 包。"
+            ).message
         case .draftSendStateViolation:
-            return "草稿接口返回了未知发送状态，已停止后续操作"
+            return ErrorGuidance(
+                summary: "草稿操作已安全停止。",
+                cause: "接口没有明确确认 messageSent=false。",
+                recovery: "不要继续操作该草稿；完全退出并重开 WCG 后再试。"
+            ).message
         case .httpError(let statusCode, let message, let code, let retryable, let scope):
-            var parts = ["HTTP \(statusCode)"]
-            if let code { parts.append("(\(code))") }
-            if let message, !message.isEmpty { parts.append(message) }
-            if let retryable, retryable { parts.append("可重试") }
-            if let scope, scope == "system" { parts.append("系统错误") }
-            return parts.joined(separator: " ")
+            return ErrorPresentation.message(
+                statusCode: statusCode,
+                code: code,
+                rawMessage: message,
+                retryable: retryable,
+                scope: scope
+            )
         case .decodingError(let error):
-            return "数据解析失败：\(error.localizedDescription)"
+            return ErrorGuidance(
+                summary: "页面数据解析失败。",
+                cause: "本机服务返回了当前 App 无法识别的数据格式。",
+                recovery: "完全退出并重新打开 WCG；若仍失败，请确认 App 与后端来自同一个安装包。"
+            ).message + "\n技术信息：\(error.localizedDescription)"
         }
     }
 

@@ -1324,7 +1324,12 @@ def get_triage_segment(segment_id: str) -> dict:
     return items[0]
 
 
-def list_triage_segments(status: str = "", segment_id: str = "") -> list:
+def list_triage_segments(
+    status: str = "",
+    segment_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> list:
     initialize_gui_database()
     conditions, parameters = [], []
     if status:
@@ -1334,9 +1339,13 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
         conditions.append("s.id=?")
         parameters.append(segment_id)
     where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    pagination = ""
+    if limit > 0:
+        pagination = " LIMIT ? OFFSET ?"
+        parameters.extend((limit, max(0, offset)))
     with connect_gui() as connection:
         rows = connection.execute(
-            f"SELECT s.* FROM triage_segments s {where} ORDER BY s.updated_at DESC",
+            f"SELECT s.* FROM triage_segments s {where} ORDER BY s.updated_at DESC{pagination}",
             parameters,
         ).fetchall()
         output = []
@@ -1408,6 +1417,25 @@ def list_triage_segments(status: str = "", segment_id: str = "") -> list:
     return output
 
 
+def triage_totals(source_id: str = "") -> dict:
+    """Return aggregate counts without hydrating every triage relationship."""
+    initialize_gui_database()
+    source_clause = "WHERE source_id=?" if source_id else ""
+    params = (source_id,) if source_id else ()
+    with connect_gui() as connection:
+        row = connection.execute(
+            f"""SELECT COUNT(*) AS segment_count,
+                       SUM(CASE WHEN reason_codes_json LIKE '%\"model_failed%' THEN 1 ELSE 0 END)
+                           AS failed_count
+                FROM triage_segments {source_clause}""",
+            params,
+        ).fetchone()
+    return {
+        "segmentCount": int(row["segment_count"] or 0),
+        "failed": int(row["failed_count"] or 0),
+    }
+
+
 def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[dict]:
     """Return the small triage index needed by handoff/revision scans.
 
@@ -1426,7 +1454,7 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
         parameters = tuple(ordered)
     with connect_gui() as connection:
         rows = connection.execute(
-            "SELECT id, source_id, conversation_id, status, updated_at "
+            "SELECT id, source_id, conversation_id, conversation_title, status, updated_at "
             f"FROM triage_segments{where} ORDER BY updated_at DESC",
             parameters,
         ).fetchall()
@@ -1435,6 +1463,7 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
             "id": row["id"],
             "sourceId": row["source_id"],
             "conversationId": row["conversation_id"],
+            "conversationTitle": row["conversation_title"],
             "status": row["status"],
             "updatedAt": row["updated_at"],
         }

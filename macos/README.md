@@ -11,6 +11,11 @@ swift run WCGApp
 
 预览只使用 `127.0.0.1:3210`；测试必须使用临时数据库、假模型和假 Student Track。
 
+同步页提供“快速增量”和“完整概览”两档。快速档只读取企微侧栏前缀并显示
+`50 → 100 → 150 → 200` 的观察范围；完整档执行全表覆盖校验。首次建库必须先完成
+完整档，页面会显示程序推荐的原因。顶部“立即同步”使用推荐档位，用户可在非强制建议下
+手动覆盖。
+
 隔离烟测可将后端放在其他 loopback 端口，SwiftUI 只接受本机地址：
 
 ```bash
@@ -23,6 +28,14 @@ WCG_API_BASE_URL=http://127.0.0.1:3211 swift run WCGApp
 macos/scripts/build_app.sh
 codesign --verify --deep --strict build/wcg-app/WCGApp.app
 ```
+
+该脚本会在打包阶段编译五个原生 Accessibility helper，复制到
+`WCGApp.app/Contents/Library/Helpers`，为每个 helper 设置固定签名标识，然后再签名外层
+App。发布包运行时不会在 `~/Library/Caches/WCG/build` 重新编译 helper。
+
+ad-hoc 签名只适合本机烟测：每次重新打包后，macOS 可能要求删除“辅助功能”中的旧
+WCG 条目并重新添加当前 App。需要让授权在正式升级间稳定，必须始终使用同一个
+Developer ID 身份；不能在 ad-hoc 与 Developer ID 包之间来回覆盖。
 
 需要分发签名时显式提供本机已有的 Developer ID 身份：
 

@@ -14,7 +14,15 @@
 make test
 ```
 
-重点覆盖：扫描水位、结构化模型输出、handoff v1 原子写入与不可变性、回执/修订谱系、草稿一次授权、同名会话拒绝猜测、已有草稿拒绝覆盖和 `messageSent=false`。
+重点覆盖：扫描水位、双档侧栏扫描、扫描推荐矩阵、结构化模型输出、handoff v1 原子写入与不可变性、回执/修订谱系、草稿一次授权、未读恢复独立授权、同名会话拒绝猜测、已有草稿拒绝覆盖和 `messageSent=false`。
+
+双档扫描的最小合成回归应断言：稳定尾部在 50 行停止；变化尾部依次扩大到
+100/150/200；同数量重排或候选身份缺失时不写观察；前缀不连续时不写观察；未观察行保持原状态；
+全表扫描在 90% 原始覆盖时建立基线、低于 90% 时拒绝；已成功归档且 30 天内连续 5 次未出现的
+会话转为可恢复的 `archived_only`，重新出现后恢复 pending；
+首次快速请求返回 `full_scan_required`；任务结果显示“本次观察行数 / 企微总行数”，达到
+200 行上限后给出完整扫描建议。测试不得连接真实
+企业微信或把真实归档库作为 fixture。
 
 ### 2. SwiftUI 类型与关键 API 契约
 
@@ -30,7 +38,14 @@ swift build --package-path macos
 swift test --package-path macos
 ```
 
-XCTest 使用 `URLProtocol` 合成响应，不连接本机真实后端。草稿测试至少断言请求正文不含发送字段、响应必须明确 `messageSent=false`、结构化安全错误保留 `code/scope/retryable`。
+XCTest 使用 `URLProtocol` 合成响应，不连接本机真实后端。扫描模式测试必须断言：仅
+`fullRequired=true` 会禁用快速扫描；`recommendedMode=full` 与任何非强制原因不得阻止用户
+选择快速模式；建议暂不可用时也保留快速按钮，由后端执行首次基线校验。任务状态测试还应
+覆盖 SSE 静默后的单次重连与快照校准，以及每完成 1 个归档目标、失败数变化、阶段变化或
+进入终态时的事件驱动会话列表刷新；同步任务还必须持久化并展示本轮未读恢复的实际启用状态。
+草稿测试至少断言请求正文不含发送字段、响应必须明确
+`messageSent=false`、结构化
+安全错误保留 `code/scope/retryable`。
 
 ### 3. API-only 边界
 
@@ -50,6 +65,10 @@ FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得�
 - `/api/v1/overview` 返回 200 与 `no_outbound_communication`；
 - `/` 返回 404；
 - config.example、SQLite 初始化和 FastAPI 路由在 PyInstaller 环境可用；
+- `Contents/Library/Helpers` 包含 `axdump`、`axnavigate`、`axscrollmessages`、
+  `axvisiblemessages`、`axdraft`，均可执行且有固定签名标识；
+- 包内后端设置 `WECOMCATCH_NATIVE_HELPER_DIR` 后只解析上述内置 helper，缺失时明确失败，
+  不得回退到 `~/Library/Caches/WCG/build` 动态编译；
 - `.app` 通过 `codesign --verify --deep --strict`。
 
 烟测结束后停止自己启动的进程并删除临时目录。不要启动真实同步、模型、ST 刷新或草稿填入。
@@ -62,7 +81,7 @@ FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得�
 tests/fixtures/fake_wecom/run_smoke.sh
 ```
 
-`WCGFakeWeCom` 只有虚构会话和空白输入框，没有发送按钮、回车发送、网络或持久化。必须验证首次填入、已有草稿拒绝、错误会话拒绝和 `message_sent=false`。修改 `native/*.m` 前仍须显式确认，并额外运行 `make doctor` 与全表扫描。
+`WCGFakeWeCom` 只有虚构会话、合成未读标记和空白输入框，没有发送按钮、回车发送、网络或持久化。必须验证首次填入、已有草稿拒绝、错误会话拒绝、选中后清除未读、精确恢复未读，以及所有结果均为 `communication_action=false` / `message_sent=false`。修改 `native/*.m` 前仍须显式确认，并额外运行 `make doctor` 与全表扫描。只修改 helper 的选择或打包路径时，不读取真实企微；运行 `tests/test_native_helpers.py` 与假企微烟测即可验证桥接边界。
 
 ## 合成主流程
 
@@ -89,7 +108,10 @@ tests/fixtures/fake_wecom/run_smoke.sh
 - 启动、路径、打包：一次 `.app` 打包主流程烟测。
 - 原生 AX：假企微烟测；真实企微只做显式批准的专门测试会话。
 
-CI 固定运行 Python lint/tests/privacy 与 `swift test --package-path macos`。发布前再运行打包烟测；不要恢复历史 Playwright 多视口矩阵，也不要连续重复相同重型测试。
+CI 固定在项目声明的最低 Python 3.9 上运行 lint/tests/privacy，并运行
+`swift test --package-path macos`。最低版本、Ruff `py39` 目标和 CI 解释器由版本一致性测试
+共同约束。发布前再运行打包烟测；不要恢复历史 Playwright 多视口矩阵，也不要连续重复
+相同重型测试。
 
 ## 真实数据核对
 

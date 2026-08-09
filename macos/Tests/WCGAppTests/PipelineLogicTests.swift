@@ -171,8 +171,8 @@ final class PipelineLogicTests: XCTestCase {
     // MARK: - pipelineStatusLabels
 
     func testPipelineStatusLabelsCount() {
-        // 验证状态码映射数量（实际有 10 个）
-        XCTAssertEqual(pipelineStatusLabels.count, 10, "应有 10 个状态码映射")
+        // 既覆盖流水线状态，也覆盖归档页的终态状态码。
+        XCTAssertEqual(pipelineStatusLabels.count, 17, "应有 17 个状态码映射")
     }
 
     func testPipelineStatusLabelsValues() {

@@ -12,6 +12,20 @@ struct BackendIdentity: Codable, Equatable {
 
 // MARK: - 概览
 
+struct ScanRecommendation: Codable, Equatable {
+    let recommendedMode: String
+    let fullRequired: Bool
+    let reasons: [String]
+    let lastFullScanAt: String?
+    let quickScansSinceFull: Int
+    let lastObservedRows: Int?
+    let lastTotalRows: Int?
+    let lastCoverageRatio: Double?
+    let lastScanMode: String?
+    let lastScanStatus: String?
+    let pendingCount: Int?
+}
+
 /// /api/v1/overview 响应
 /// 后端返回嵌套结构，此处通过自定义解码映射为 OverviewView 所需的扁平字段
 struct OverviewData: Codable {
@@ -26,10 +40,11 @@ struct OverviewData: Codable {
     let cloudModelEnabled: Bool
     let draftInsertionEnabled: Bool
     let tasks: [TaskInfo]
+    let scanRecommendation: ScanRecommendation?
 
     // 解码用的后端嵌套键
     private enum BackendKeys: String, CodingKey {
-        case archive, candidates, sync, tasks
+        case archive, candidates, sync, tasks, scanRecommendation
         case safetyMode
         case cloudModelEnabled, draftInsertionEnabled
     }
@@ -47,6 +62,7 @@ struct OverviewData: Codable {
         case conversations, messages, messagePackages
         case pendingTriage, pendingHandoff, openExceptions
         case lastSyncAt, safetyMode, cloudModelEnabled, draftInsertionEnabled, tasks
+        case scanRecommendation
     }
 
     init(from decoder: Decoder) throws {
@@ -75,6 +91,7 @@ struct OverviewData: Codable {
         cloudModelEnabled = try container.decodeIfPresent(Bool.self, forKey: .cloudModelEnabled) ?? false
         draftInsertionEnabled = try container.decodeIfPresent(Bool.self, forKey: .draftInsertionEnabled) ?? false
         tasks = try container.decodeIfPresent([TaskInfo].self, forKey: .tasks) ?? []
+        scanRecommendation = try container.decodeIfPresent(ScanRecommendation.self, forKey: .scanRecommendation)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -90,6 +107,7 @@ struct OverviewData: Codable {
         try container.encode(cloudModelEnabled, forKey: .cloudModelEnabled)
         try container.encode(draftInsertionEnabled, forKey: .draftInsertionEnabled)
         try container.encode(tasks, forKey: .tasks)
+        try container.encodeIfPresent(scanRecommendation, forKey: .scanRecommendation)
     }
 }
 
@@ -110,6 +128,15 @@ struct TaskInfo: Codable {
     let completedCount: Int?
     let failedCount: Int?
     let failureStrategy: String?
+    let restoreUnreadEnabled: Bool?
+    let scanMode: String?
+    let observedRows: Int?
+    let totalRows: Int?
+    let coverageRatio: Double?
+    let coverageComplete: Bool?
+    let stopReason: String?
+    let fullScanRecommended: Bool?
+    let recommendationReasons: [String]?
     let result: TaskResult?
     let results: [TaskResultItem]?
     let failures: [TaskFailure]?
@@ -123,8 +150,23 @@ extension TaskInfo: Equatable {
             && lhs.status == rhs.status
             && lhs.phase == rhs.phase
             && lhs.progress == rhs.progress
+            && lhs.startedAt == rhs.startedAt
+            && lhs.finishedAt == rhs.finishedAt
             && lhs.error == rhs.error
             && lhs.errorCode == rhs.errorCode
+            && lhs.targetCount == rhs.targetCount
+            && lhs.completedCount == rhs.completedCount
+            && lhs.failedCount == rhs.failedCount
+            && lhs.failureStrategy == rhs.failureStrategy
+            && lhs.restoreUnreadEnabled == rhs.restoreUnreadEnabled
+            && lhs.scanMode == rhs.scanMode
+            && lhs.observedRows == rhs.observedRows
+            && lhs.totalRows == rhs.totalRows
+            && lhs.coverageRatio == rhs.coverageRatio
+            && lhs.coverageComplete == rhs.coverageComplete
+            && lhs.stopReason == rhs.stopReason
+            && lhs.fullScanRecommended == rhs.fullScanRecommended
+            && lhs.recommendationReasons == rhs.recommendationReasons
     }
 }
 
@@ -670,6 +712,7 @@ struct HandoffResponse: Codable {
 struct HandoffReadyItem: Codable {
     let id: String
     let sourceId: String?
+    let conversationId: String?
     let conversationTitle: String?
     let messageCount: Int?
     let decision: String?
@@ -681,6 +724,7 @@ struct HandoffReadyItem: Codable {
 struct HandoffPackage: Codable {
     let packageId: String
     let sourceId: String?
+    let conversationId: String?
     let conversationTitle: String?
     let messageCount: Int?
     let producedAt: String?
@@ -700,12 +744,15 @@ struct HandoffReceipt: Codable {
     let code: String?
 }
 
-struct HandoffRevisionCandidate: Codable {
+struct HandoffRevisionCandidate: Codable, Identifiable {
+    var id: String { packageId }
     let packageId: String
     let rootPackageId: String?
     let parentPackageId: String?
     let revisionNumber: Int?
     let segmentId: String?
+    let conversationId: String?
+    let conversationTitle: String?
     let fingerprintAlgorithm: String?
     let evidenceFingerprint: String?
     let status: String?
@@ -979,11 +1026,16 @@ struct DraftOperationSettings: Codable, Equatable {
     let draftAuthorizationVersion: String?
     let draftAuthorizedAt: String?
     let messageSendingEnabled: Bool?
+    let restoreUnreadEnabled: Bool?
+    let restoreUnreadAuthorizationVersion: String?
+    let restoreUnreadAuthorizedAt: String?
 }
 
 struct DraftOperationSettingsRequest: Encodable {
     let enabled: Bool
     let acknowledgeNoSendBoundary: Bool
+    let restoreUnreadEnabled: Bool
+    let acknowledgeRestoreUnreadBoundary: Bool
 }
 
 struct DraftFillRequest: Encodable {

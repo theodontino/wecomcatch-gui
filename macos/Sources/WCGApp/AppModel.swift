@@ -22,9 +22,31 @@ final class AppModel {
 
     // 通知与活动状态：跨页共享，由 SSE 事件流和各页操作更新
     var toastMessage: String?
-    var backgroundTasks: [TaskInfo] = []
+    var backgroundTasks: [TaskInfo] = [] {
+        didSet { scheduleActiveTaskWatchdog() }
+    }
     var pipelineActivity: PipelineActivityInfo?
     var activePipelineOperation: String?
+    var dashboardSupplementStatus = DashboardSupplementStatus()
+    var dashboardContext = DashboardContext()
+
+    var globalActivity: PipelineActivityInfo? {
+        if let pipelineActivity { return pipelineActivity }
+        guard let task = activeBackgroundTask else { return nil }
+        return PipelineActivityInfo(
+            kind: task.command,
+            title: taskTitle(task.command),
+            phase: task.phase,
+            progress: task.progress.map { Double($0) / 100.0 },
+            etaSeconds: 0,
+            startedAt: nil
+        )
+    }
+
+    var globalActivityDestination: Page {
+        if pipelineActivity != nil { return .pipeline }
+        return activeBackgroundTask?.command == "summarize-batch" ? .summaries : .sync
+    }
 
     let apiClient: APIClient
     private let backendController: any BackendProcessControlling
@@ -33,16 +55,23 @@ final class AppModel {
     // SSE 监听任务句柄，避免重复启动
     private var listenerTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var activeTaskWatchdog: Task<Void, Never>?
+    private let activeTaskWatchdogDelayNanoseconds: UInt64
 
     init(
         baseURL: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        backendController: any BackendProcessControlling = BackendProcessController.shared
+        backendController: any BackendProcessControlling = BackendProcessController.shared,
+        activeTaskWatchdogDelayNanoseconds: UInt64 = 12_000_000_000
     ) {
         let resolvedBaseURL = baseURL ?? Self.resolveAPIBaseURL(environment: environment)
         self.apiBaseURL = resolvedBaseURL
         self.apiClient = APIClient(baseURL: resolvedBaseURL)
         self.backendController = backendController
+        self.activeTaskWatchdogDelayNanoseconds = max(
+            10_000_000,
+            activeTaskWatchdogDelayNanoseconds
+        )
         backendController.unexpectedExitHandler = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.recoverAfterUnexpectedExit()
@@ -218,9 +247,27 @@ final class AppModel {
     @discardableResult
     func refreshBackgroundTasks() async -> Bool {
         do {
-            try await refreshDashboard()
+            let overview = try await apiClient.fetchOverview()
+            lastOverview = overview
+            backgroundTasks = overview.tasks
             return true
         } catch {
+            return false
+        }
+    }
+
+    /// 启动推荐扫描；推荐接口不可用时安全回退为完整扫描。
+    @discardableResult
+    func startRecommendedSync() async -> Bool {
+        let mode = (try? await apiClient.fetchScanRecommendation())?.recommendedMode ?? "full"
+        do {
+            let task = try await apiClient.startTask(command: "sync-start", scanMode: mode)
+            backgroundTasks = [task] + backgroundTasks.filter { $0.id != task.id }
+            currentPage = .sync
+            notify(mode == "quick" ? "已启动快速增量同步" : "已启动完整概览同步")
+            return true
+        } catch {
+            notify(error.localizedDescription)
             return false
         }
     }
@@ -231,6 +278,7 @@ final class AppModel {
         let overview = try await apiClient.fetchOverview()
         lastOverview = overview
         backgroundTasks = overview.tasks
+        dashboardSupplementStatus = DashboardSupplementStatus()
 
         async let triageTask = apiClient.fetchTriageProgress()
         async let handoffTask = apiClient.fetchHandoff()
@@ -239,13 +287,35 @@ final class AppModel {
         if let triage = try? await triageTask {
             let fallback = lastOverview?.pendingTriage ?? 0
             lastOverview?.pendingTriage = triage.pendingTriage ?? fallback
+            dashboardSupplementStatus.triageLoaded = true
+            if let sourceID = triage.sourceId, !sourceID.isEmpty {
+                dashboardContext.sourceID = sourceID
+            }
         }
         if let handoff = try? await handoffTask {
             lastOverview?.messagePackages = handoff.publishedCount
             lastOverview?.pendingHandoff = handoff.readyCount
+            dashboardSupplementStatus.handoffLoaded = true
+            if let root = handoff.root, !root.isEmpty {
+                dashboardContext.handoffRoot = root
+            }
         }
         if let exceptions = try? await exceptionsTask {
             lastOverview?.openExceptions = exceptions.total
+            dashboardSupplementStatus.exceptionsLoaded = true
+        }
+    }
+
+    private var activeBackgroundTask: TaskInfo? {
+        backgroundTasks.first { ["queued", "pending", "running"].contains($0.status) }
+    }
+
+    private func taskTitle(_ command: String) -> String {
+        switch command {
+        case "sync-start": "正在同步企微归档"
+        case "export": "正在导出本地归档"
+        case "summarize-batch": "正在生成增量摘要"
+        default: "后台任务正在运行"
         }
     }
 
@@ -263,7 +333,44 @@ final class AppModel {
         }
     }
 
+    /// 活跃任务正常收到事件时，这个一次性检查会被不断重排而不会发请求。
+    /// 只有任务状态超过阈值没有变化时，才重连事件流并补一份权威快照。
+    /// 这让 SSE 静默失活可以自愈，同时避免常驻固定轮询。
+    private func scheduleActiveTaskWatchdog() {
+        activeTaskWatchdog?.cancel()
+        guard let activeTask = activeBackgroundTask else {
+            activeTaskWatchdog = nil
+            return
+        }
+        let snapshot = ActiveTaskFreshnessSnapshot(task: activeTask)
+        let delay = activeTaskWatchdogDelayNanoseconds
+        activeTaskWatchdog = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                return
+            }
+            guard let self,
+                  let current = self.activeBackgroundTask,
+                  ActiveTaskFreshnessSnapshot(task: current) == snapshot
+            else { return }
+            self.restartEventListener()
+            _ = await self.refreshBackgroundTasks()
+        }
+    }
+
+    private func restartEventListener() {
+        listenerTask?.cancel()
+        listenerTask = nil
+        startEventListener()
+    }
+
     private func handleServerEvent(_ event: ServerEvent) {
+        if event.event == "task-removed",
+           let payload = try? JSONDecoder().decode(TaskRemovalEvent.self, from: event.data) {
+            backgroundTasks.removeAll { $0.id == payload.id }
+            return
+        }
         guard event.event == "task" else { return }
         guard let task = try? JSONDecoder().decode(TaskInfo.self, from: event.data) else { return }
         // 替换同 id 任务，最多保留 20 条
@@ -279,6 +386,39 @@ final class AppModel {
             }
         }
     }
+}
+
+private struct TaskRemovalEvent: Decodable {
+    let id: String
+}
+
+private struct ActiveTaskFreshnessSnapshot: Equatable {
+    let id: String
+    let status: String
+    let phase: String?
+    let progress: Int?
+    let completedCount: Int?
+    let failedCount: Int?
+
+    init(task: TaskInfo) {
+        id = task.id
+        status = task.status
+        phase = task.phase
+        progress = task.progress
+        completedCount = task.completedCount
+        failedCount = task.failedCount
+    }
+}
+
+struct DashboardSupplementStatus: Equatable {
+    var triageLoaded = false
+    var handoffLoaded = false
+    var exceptionsLoaded = false
+}
+
+struct DashboardContext: Equatable {
+    var sourceID: String?
+    var handoffRoot: String?
 }
 
 enum BackendStatus: Equatable {

@@ -14,6 +14,7 @@ struct OverviewView: View {
                 // 指标卡片网格
                 if let overview = appModel.lastOverview {
                     metricsGrid(overview)
+                    contextSection(overview)
                 } else if appModel.backendStatus == .unknown {
                     loadingView
                 }
@@ -28,18 +29,17 @@ struct OverviewView: View {
     }
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("WCC 理想工作流")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-            Text("把散落的企微消息，变成下游可直接处理的信息流")
-                .font(.title.bold())
-            Text("WeComCatch 负责采集、整理和减负：发现新增消息，保存可追溯原文，完成去重、切段与基础过滤，再交付通用候选消息包。")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .padding(.top, 4)
-        }
+        PageHeader(
+            eyebrow: "WCG 本机工作台",
+            title: "从企微归档到受控交付",
+            description: "保存本机已加载的会话证据，完成确定性筛选，并把不可变中转包交给 Student Track；WCG 不发送消息。",
+            action: AnyView(
+                Button("立即同步") {
+                    Task { await appModel.startRecommendedSync() }
+                }
+                .buttonStyle(.borderedProminent)
+            )
+        )
     }
 
     private func metricsGrid(_ overview: OverviewData) -> some View {
@@ -48,13 +48,106 @@ struct OverviewView: View {
             GridItem(.flexible(), spacing: 12),
             GridItem(.flexible(), spacing: 12),
         ], spacing: 12) {
-            MetricCard(label: "会话", value: "\(overview.conversations)", systemImage: "message")
+            MetricCard(
+                label: "上次观察到的会话",
+                value: overview.scanRecommendation?.lastTotalRows.map(String.init) ?? "—",
+                systemImage: "message"
+            )
+            MetricCard(
+                label: "上次侧栏覆盖",
+                value: coverageValue(overview.scanRecommendation?.lastCoverageRatio),
+                systemImage: "chart.pie"
+            )
             MetricCard(label: "消息", value: "\(overview.messages)", systemImage: "text.bubble")
-            MetricCard(label: "已发布包", value: "\(overview.messagePackages)", systemImage: "box")
-            MetricCard(label: "待 LLM", value: "\(overview.pendingTriage)", systemImage: "funnel", accent: overview.pendingTriage > 0 ? .orange : nil)
-            MetricCard(label: "待中转", value: "\(overview.pendingHandoff)", systemImage: "paperplane", accent: overview.pendingHandoff > 0 ? .blue : nil)
-            MetricCard(label: "异常", value: "\(overview.openExceptions)", systemImage: "exclamationmark.triangle", accent: overview.openExceptions > 0 ? .red : nil)
+            MetricCard(
+                label: "已发布包",
+                value: metricValue(overview.messagePackages, available: appModel.dashboardSupplementStatus.handoffLoaded),
+                systemImage: "box"
+            )
+            MetricCard(
+                label: "待 LLM",
+                value: metricValue(overview.pendingTriage, available: appModel.dashboardSupplementStatus.triageLoaded),
+                systemImage: "funnel",
+                accent: appModel.dashboardSupplementStatus.triageLoaded && overview.pendingTriage > 0 ? .orange : nil
+            )
+            MetricCard(
+                label: "待中转",
+                value: metricValue(overview.pendingHandoff, available: appModel.dashboardSupplementStatus.handoffLoaded),
+                systemImage: "paperplane",
+                accent: appModel.dashboardSupplementStatus.handoffLoaded && overview.pendingHandoff > 0 ? .blue : nil
+            )
+            MetricCard(
+                label: "异常",
+                value: metricValue(overview.openExceptions, available: appModel.dashboardSupplementStatus.exceptionsLoaded),
+                systemImage: "exclamationmark.triangle",
+                accent: appModel.dashboardSupplementStatus.exceptionsLoaded && overview.openExceptions > 0 ? .red : nil
+            )
         }
+    }
+
+    private func metricValue(_ value: Int, available: Bool) -> String {
+        available ? "\(value)" : "—"
+    }
+
+    private func coverageValue(_ ratio: Double?) -> String {
+        guard let ratio else { return "—" }
+        return "约 \(Int((max(0, min(1, ratio)) * 100).rounded()))%"
+    }
+
+    private func contextSection(_ overview: OverviewData) -> some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前运行边界")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+                        Text("数据来源与交付")
+                            .font(.headline)
+                    }
+                    Spacer()
+                    Pill(text: "只监听 127.0.0.1", tone: .green)
+                }
+
+                Divider()
+
+                LazyVGrid(columns: [
+                    GridItem(.flexible(), alignment: .leading),
+                    GridItem(.flexible(), alignment: .leading),
+                ], spacing: 14) {
+                    ContextItem(
+                        label: "数据源",
+                        value: appModel.dashboardContext.sourceID ?? "尚未载入",
+                        systemImage: "tray.full"
+                    )
+                    ContextItem(
+                        label: "输出契约",
+                        value: "wcc.student-track-file.v1",
+                        systemImage: "doc.badge.gearshape"
+                    )
+                    ContextItem(
+                        label: "中转目录",
+                        value: appModel.dashboardContext.handoffRoot ?? "尚未载入",
+                        systemImage: "folder"
+                    )
+                    ContextItem(
+                        label: "最近同步",
+                        value: overview.lastSyncAt.map(shortDateTime) ?? "尚无记录",
+                        systemImage: "clock.arrow.circlepath"
+                    )
+                }
+
+                Text("WCG 只写中转包；Student Track 负责学生匹配、课次绑定和教师复核。草稿能力只填入空白输入框，不包含发送。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func shortDateTime(_ value: String) -> String {
+        String(value.prefix(16)).replacingOccurrences(of: "T", with: " ")
     }
 
     private var loadingView: some View {
@@ -118,6 +211,31 @@ struct OverviewView: View {
     }
     private func stepState(done: Bool) -> PipelineStepState {
         done ? .done : .idle
+    }
+}
+
+private struct ContextItem: View {
+    let label: String
+    let value: String
+    let systemImage: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(value)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

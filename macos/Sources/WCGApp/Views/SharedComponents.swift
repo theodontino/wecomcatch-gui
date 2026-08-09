@@ -26,21 +26,31 @@ struct PageHeader: View {
     var action: AnyView? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(eyebrow)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                Text(title)
-                    .font(.title.bold())
-                Text(description)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 16) {
+                titleBlock
+                Spacer(minLength: 12)
+                if let action { action }
             }
-            Spacer(minLength: 12)
-            if let action { action }
+            VStack(alignment: .leading, spacing: 12) {
+                titleBlock
+                if let action { action }
+            }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(eyebrow)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            Text(title)
+                .font(.title.bold())
+            Text(description)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -85,12 +95,32 @@ extension View {
 /// 通用卡片容器：Liquid Glass 背景，用于所有页面区块
 struct WCGCard<Content: View>: View {
     var tint: Color? = nil
+    var usesGlass: Bool = true
     @ViewBuilder var content: Content
 
     var body: some View {
         content
             .padding(16)
-            .glassBackground(cornerRadius: 12, tint: tint)
+            .modifier(CardSurfaceModifier(usesGlass: usesGlass, tint: tint))
+    }
+}
+
+private struct CardSurfaceModifier: ViewModifier {
+    let usesGlass: Bool
+    let tint: Color?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if usesGlass {
+            content.glassBackground(cornerRadius: 12, tint: tint)
+        } else {
+            content
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                )
+        }
     }
 }
 
@@ -276,6 +306,9 @@ struct ToastView: View {
     var body: some View {
         Text(message)
             .font(.body)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 620, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .glassBackground(cornerRadius: 10)
@@ -356,6 +389,7 @@ func deliveryFailureHint(_ message: String, code: String = "") -> String {
         "directory_conflict": "学生身份已变化，需要重新对齐后再入库",
         "invalid_batch": "这一项候选数据未通过校验，已单独隔离",
         "evidence_mismatch": "这一项的模型证据与原始消息不一致，已单独隔离",
+        "revision_requires_confirmation": "已发布证据发生变化，请在“中转包 → 待确认修订”重新确认；原包不会被覆盖",
         "package_conflict": "同一交接编号已存在不同证据包；为保护已交付内容，系统没有覆盖旧包。如需使用当前证据请走更正包流程",
         "model_not_found": "Student Track 配置的模型不存在或不可用",
         "model_output_invalid": "这一项的模型结果未通过校验，已单独隔离",
@@ -385,7 +419,25 @@ let pipelineStatusLabels: [String: String] = [
     "archived_only": "仅归档",
     "retired_archived": "过去学生 · 停止追踪",
     "pending_triage": "待 LLM 入库",
+    "complete": "已完成",
+    "client_limit": "已完成（客户端限制）",
+    "partial": "部分完成",
+    "failed": "归档失败",
+    "running": "归档中",
+    "pending": "等待归档",
+    "not_started": "未开始",
 ]
+
+/// 归档状态的中文标签与颜色，避免把后端内部状态码直接展示给用户。
+func archiveStatusTone(_ status: String) -> PillTone {
+    switch status {
+    case "complete": .green
+    case "client_limit", "partial": .amber
+    case "failed": .red
+    case "running": .blue
+    default: .neutral
+    }
+}
 
 /// 候选包判定理由码 → 中文标签
 let reasonLabels: [String: String] = [

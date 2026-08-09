@@ -1,8 +1,11 @@
 import json
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +49,272 @@ class GuiSummaryTaskTest(unittest.TestCase):
 
 
 class GuiCliTaskRecoveryTest(unittest.TestCase):
+    def test_reordered_sidebar_failure_has_specific_safe_error(self):
+        code, message = GuiTaskManager._classify_cli_failure(
+            "Conversation row identity changed during sidebar scan", "sync-start"
+        )
+        self.assertEqual("sidebar_scan_reordered", code)
+        self.assertIn("列表", message)
+
+    def test_scan_mode_is_allowlisted_and_aggregate_result_is_persisted(self):
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "scan_mode": "quick",
+                    "scan": {
+                        "mode": "quick",
+                        "observed_rows": 50,
+                        "total_rows": 500,
+                        "coverage_complete": False,
+                        "stop_reason": "stable_tail",
+                        "full_scan_recommended": False,
+                        "recommendation_reasons": [],
+                    },
+                    "job": {"job_status": "idle"},
+                }
+            ),
+            stderr="",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed) as run:
+                task = manager.start_cli_task("sync-start", scan_mode="quick")
+                current = self._wait_until_finished(manager, task["id"])
+
+        self.assertFalse(task["restoreUnreadEnabled"])
+        self.assertEqual("quick", current["scanMode"])
+        self.assertEqual(50, current["observedRows"])
+        self.assertEqual(500, current["totalRows"])
+        self.assertEqual("stable_tail", current["stopReason"])
+        self.assertEqual("quick", run.call_args.kwargs["env"]["WECOMCATCH_SCAN_MODE"])
+
+    def test_restore_unread_capability_is_passed_only_to_authorized_sync_child(self):
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"job":{"job_status":"idle"}}', stderr=""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed) as run:
+                task = manager.start_cli_task("sync-start", restore_unread=True)
+                current = self._wait_until_finished(manager, task["id"])
+
+            recovered = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            recovered_task = next(item for item in recovered.snapshot() if item["id"] == task["id"])
+
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual("1", environment["WECOMCATCH_RESTORE_UNREAD_V1"])
+        self.assertTrue(task["restoreUnreadEnabled"])
+        self.assertTrue(current["restoreUnreadEnabled"])
+        self.assertTrue(recovered_task["restoreUnreadEnabled"])
+
+    def test_sync_task_stays_running_until_archive_worker_finishes(self):
+        monitor_entered = threading.Event()
+        allow_worker_exit = threading.Event()
+        status_calls = 0
+
+        def archive_status():
+            nonlocal status_calls
+            status_calls += 1
+            if status_calls == 1:
+                monitor_entered.set()
+                allow_worker_exit.wait(timeout=1)
+                return {
+                    "job_id": "archive-fictional-1",
+                    "job_status": "running",
+                    "target_count": 2,
+                    "batch": {"status": "running", "task_count": 2, "completed": 0},
+                }
+            return {
+                "job_id": "archive-fictional-1",
+                "job_status": "exited",
+                "target_count": 2,
+                "batch": {"status": "complete", "task_count": 2, "completed": 2},
+            }
+
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "job": {
+                        "job_id": "archive-fictional-1",
+                        "job_status": "running",
+                        "target_count": 2,
+                    }
+                }
+            ),
+            stderr="",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(
+                storage_dir=Path(directory) / "gui-tasks",
+                archive_status_interval_seconds=0.01,
+            )
+            with (
+                patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed),
+                patch("wecomcatch.jobs.archive_job_status", side_effect=archive_status),
+            ):
+                task = manager.start_cli_task("sync-start")
+                self.assertTrue(monitor_entered.wait(timeout=1))
+                running = next(item for item in manager.snapshot() if item["id"] == task["id"])
+                self.assertEqual("running", running["status"])
+                self.assertLess(running["progress"], 100)
+                self.assertEqual("archive-fictional-1", running["jobId"])
+
+                allow_worker_exit.set()
+                finished = self._wait_until_finished(manager, task["id"])
+
+            self.assertEqual("complete", finished["status"])
+            self.assertEqual(100, finished["progress"])
+
+    def test_archive_status_database_failure_reaches_terminal_state(self):
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "job": {
+                        "job_id": "archive-fictional-unreadable",
+                        "job_status": "running",
+                        "target_count": 1,
+                    }
+                }
+            ),
+            stderr="",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(
+                storage_dir=Path(directory) / "gui-tasks",
+                archive_status_interval_seconds=0.001,
+            )
+            with (
+                patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed),
+                patch(
+                    "wecomcatch.jobs.archive_job_status",
+                    side_effect=sqlite3.DatabaseError("synthetic database lock"),
+                ),
+            ):
+                task = manager.start_cli_task("sync-start")
+                finished = self._wait_until_finished(manager, task["id"])
+
+        self.assertEqual("failed", finished["status"])
+        self.assertEqual("archive_status_unavailable", finished["errorCode"])
+        self.assertEqual(100, finished["progress"])
+
+    def test_terminal_task_expires_and_removes_persisted_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage_dir = Path(directory) / "gui-tasks"
+            storage_dir.mkdir(parents=True)
+            task_id = "task-00000000-0000-0000-0000-000000000002"
+            task_path = storage_dir / f"{task_id}.json"
+            task_path.write_text(
+                json.dumps(
+                    {
+                        "id": task_id,
+                        "command": "sync-start",
+                        "status": "failed",
+                        "phase": "failed",
+                        "progress": 100,
+                        "startedAt": datetime.now(timezone.utc).isoformat(),
+                        "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            manager = GuiTaskManager(
+                storage_dir=storage_dir,
+                terminal_retention_seconds=0.02,
+            )
+            self.assertEqual(1, len(manager.snapshot()))
+
+            events = manager.events_after(0, timeout=0.5)
+
+            self.assertEqual("task-removed", events[-1]["type"])
+            self.assertEqual(task_id, events[-1]["data"]["id"])
+            self.assertEqual([], manager.snapshot())
+            self.assertFalse(task_path.exists())
+
+    def test_completed_archive_batch_with_isolated_failures_is_partial_not_failed(self):
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "job": {
+                        "job_id": "archive-fictional-partial",
+                        "job_status": "running",
+                        "target_count": 2,
+                    }
+                }
+            ),
+            stderr="",
+        )
+        final_status = {
+            "job_id": "archive-fictional-partial",
+            "job_status": "exited",
+            "target_count": 2,
+            "batch": {
+                "status": "partial",
+                "task_count": 2,
+                "completed": 1,
+                "failed": 1,
+                "partial": 0,
+                "remaining": 0,
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(
+                storage_dir=Path(directory) / "gui-tasks",
+                archive_status_interval_seconds=0.01,
+            )
+            with (
+                patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed),
+                patch("wecomcatch.jobs.archive_job_status", return_value=final_status),
+            ):
+                task = manager.start_cli_task("sync-start")
+                finished = self._wait_until_finished(manager, task["id"])
+
+            self.assertEqual("partial", finished["status"])
+            self.assertEqual(100, finished["progress"])
+            self.assertEqual(1, finished["completedCount"])
+            self.assertEqual(1, finished["failedCount"])
+            self.assertEqual("isolate", finished["failureStrategy"])
+            self.assertEqual("archive_items_failed", finished["errorCode"])
+
+    def test_retry_removes_previous_terminal_task_for_same_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage_dir = Path(directory) / "gui-tasks"
+            storage_dir.mkdir(parents=True)
+            old_task_id = "task-00000000-0000-0000-0000-000000000003"
+            (storage_dir / f"{old_task_id}.json").write_text(
+                json.dumps(
+                    {
+                        "id": old_task_id,
+                        "command": "export",
+                        "status": "failed",
+                        "phase": "failed",
+                        "progress": 100,
+                        "startedAt": datetime.now(timezone.utc).isoformat(),
+                        "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manager = GuiTaskManager(storage_dir=storage_dir)
+            completed = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout='{"result":"complete"}', stderr=""
+            )
+
+            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed):
+                task = manager.start_cli_task("export")
+                self._wait_until_finished(manager, task["id"])
+
+            self.assertNotIn(old_task_id, [item["id"] for item in manager.snapshot()])
+            self.assertFalse((storage_dir / f"{old_task_id}.json").exists())
+
     def test_cli_failure_is_classified_without_persisting_private_stderr(self):
         private_stderr = "Accessibility permission is not granted for student-secret@example.test"
         with tempfile.TemporaryDirectory() as directory:

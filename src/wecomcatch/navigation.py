@@ -2,6 +2,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from .native_helpers import packaged_native_helper
 from .paths import BUILD_DIR, PROJECT_ROOT, ensure_layout
 
 SOURCE = PROJECT_ROOT / "native" / "AXNavigate.m"
@@ -15,6 +16,10 @@ CONVERSATION_SCAN_TIMEOUT_SECONDS = 20
 
 
 def build_navigation_tool() -> Path:
+    packaged = packaged_native_helper("axnavigate")
+    if packaged is not None:
+        return packaged
+
     ensure_layout()
     needs_build = not BINARY.exists() or SOURCE.stat().st_mtime > BINARY.stat().st_mtime
     if needs_build:
@@ -145,6 +150,7 @@ def scan_conversation_rows(
     application_names: list,
     settle_seconds: float = 0.08,
     overlap_rows: int = 2,
+    max_rows: int = None,
 ) -> dict:
     settle_seconds = float(settle_seconds)
     overlap_rows = int(overlap_rows)
@@ -152,18 +158,23 @@ def scan_conversation_rows(
         raise RuntimeError("conversation scan settle time must be within 0.05..0.5 seconds")
     if not 1 <= overlap_rows <= 10:
         raise RuntimeError("conversation scan overlap must be within 1..10 rows")
+    if max_rows is not None and not 1 <= int(max_rows) <= 250:
+        raise RuntimeError("conversation scan row limit must be within 1..250")
     binary = build_navigation_tool()
+    arguments = [
+        str(binary),
+        "--scan-conversations",
+        "--scan-settle-ms",
+        str(round(settle_seconds * 1000)),
+        "--scan-overlap-rows",
+        str(overlap_rows),
+    ]
+    if max_rows is not None:
+        arguments.extend(["--max-conversation-rows", str(int(max_rows))])
+    arguments.extend(application_names)
     try:
         result = subprocess.run(
-            [
-                str(binary),
-                "--scan-conversations",
-                "--scan-settle-ms",
-                str(round(settle_seconds * 1000)),
-                "--scan-overlap-rows",
-                str(overlap_rows),
-                *application_names,
-            ],
+            arguments,
             text=True,
             capture_output=True,
             timeout=CONVERSATION_SCAN_TIMEOUT_SECONDS,
@@ -250,6 +261,10 @@ def read_visible_messages(application_names: list) -> dict:
 
 
 def _build_native(source: Path, binary: Path, label: str) -> Path:
+    packaged = packaged_native_helper(binary.name)
+    if packaged is not None:
+        return packaged
+
     ensure_layout()
     needs_build = not binary.exists() or source.stat().st_mtime > binary.stat().st_mtime
     if needs_build:

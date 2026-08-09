@@ -37,6 +37,8 @@ private struct RunProgressState: Equatable {
     var enteredReview: Int = 0
     var noValue: Int = 0
     var deliveryFailed: Int = 0
+    /// 已发现已发布证据的变化；这不是交付失败，必须去中转包确认修订。
+    var revisionPending: Int = 0
     var needsAttention: Int = 0
     var archived: Int = 0
     var etaSeconds: TimeInterval = 0
@@ -80,6 +82,9 @@ struct PipelineView: View {
     var onActivityChange: (PipelineActivityInfo?) -> Void
 
     @State private var items: [TriageSegment] = []
+    @State private var historyItems: [TriageSegment] = []
+    @State private var historyHasMore = false
+    @State private var historyLoading = false
     @State private var directory: DirectoryResponse?
     @State private var view: PipelineSubview = .screen
     @State private var historyStatus: String = ""
@@ -125,7 +130,7 @@ struct PipelineView: View {
 
                 pipelineActions
 
-                WCGCard {
+                WCGCard(usesGlass: false) {
                     VStack(alignment: .leading, spacing: 14) {
                         workspaceHead
                         Divider()
@@ -140,25 +145,34 @@ struct PipelineView: View {
         }
         .onChange(of: scanningQueue) { _, _ in pushActivity() }
         .onChange(of: running) { _, _ in pushActivity() }
+        .onChange(of: view) { _, newValue in
+            guard newValue == .history else { return }
+            Task { await loadHistory(reset: true) }
+        }
+        .onChange(of: historyStatus) { _, _ in
+            guard view == .history else { return }
+            Task { await loadHistory(reset: true) }
+        }
     }
 
     // MARK: - 派生计数
 
     /// 按 status 聚合的计数字典
-    private var counts: [String: Int] {
-        Dictionary(grouping: items, by: { $0.status ?? "" }).mapValues { $0.count }
-    }
-
     /// 待人工处理项：待对齐 + 模型未判定 + 转交失败
     private var attentionCount: Int {
-        (counts["pending_alignment"] ?? 0) + (counts["needs_triage"] ?? 0) + (counts["delivery_failed"] ?? 0)
+        if let pipelineStats {
+            return (pipelineStats.pendingAlignment ?? 0)
+                + (pipelineStats.needsTriage ?? 0)
+                + (pipelineStats.deliveryFailed ?? 0)
+        }
+        return items.count
     }
 
     /// 待发布项
-    private var deliverableCount: Int { counts["ready_delivery"] ?? 0 }
+    private var deliverableCount: Int { pipelineStats?.readyDelivery ?? 0 }
 
     /// 待 LLM 入库或发布总数
-    private var ingestionCount: Int { (counts["pending_triage"] ?? 0) + deliverableCount }
+    private var ingestionCount: Int { (pipelineStats?.pendingTriage ?? 0) + deliverableCount }
 
     /// 建议当前应查看的子视图
     private var suggestedView: PipelineSubview {
@@ -169,9 +183,9 @@ struct PipelineView: View {
     private var visibleItems: [TriageSegment] {
         switch view {
         case .align:
-            return items.filter { ["pending_alignment", "needs_triage", "delivery_failed"].contains($0.status ?? "") }
+            return items
         case .history:
-            return historyStatus.isEmpty ? items : items.filter { $0.status == historyStatus }
+            return historyItems
         default:
             return []
         }
@@ -571,6 +585,9 @@ struct PipelineView: View {
             HStack(spacing: 20) {
                 statCell(title: "发布到中转仓库", value: "\(runProgress?.enteredReview ?? 0)")
                 statCell(title: "无需长期保留", value: "\(runProgress?.noValue ?? 0)")
+                if (runProgress?.revisionPending ?? 0) > 0 {
+                    statCell(title: "待确认修订", value: "\(runProgress?.revisionPending ?? 0)")
+                }
                 statCell(title: "剩余待处理", value: "\(runProgress?.remaining ?? ingestionCount)")
                 statCell(title: "预计时间", value: formatDuration(runProgress?.etaSeconds ?? Double(pipelineStats?.pendingTriage ?? 0) * (pipelineStats?.baselineSecondsPerItem ?? 3)))
                 Spacer(minLength: 0)
@@ -609,6 +626,13 @@ struct PipelineView: View {
             retiredPolicySection
 
             Divider()
+
+            if attentionCount > items.count {
+                Text("为保持页面流畅，先显示最近 \(items.count) / \(attentionCount) 项；处理后刷新会自动补入后续项目。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             queueList(showActions: true)
         }
@@ -722,12 +746,26 @@ struct PipelineView: View {
                 .pickerStyle(.menu)
                 .frame(width: 200)
                 Spacer()
-                Text("\(visibleItems.count) 个消息段").font(.caption).foregroundStyle(.secondary)
+                Text(historyHasMore ? "已加载最近 \(visibleItems.count) 项" : "\(visibleItems.count) 个消息段")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .padding(10)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
 
             queueList(showActions: false)
+
+            if historyLoading {
+                ProgressView("正在读取记录…")
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
+            } else if historyHasMore {
+                Button("再加载 100 项") {
+                    Task { await loadHistory(reset: false) }
+                }
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity)
+            }
         }
     }
 
@@ -741,7 +779,7 @@ struct PipelineView: View {
                 body: showActions ? "姓名明确且模型可判定的消息会自动进入本地中转仓库。" : "尝试切换状态筛选。"
             )
         } else {
-            VStack(spacing: 10) {
+            LazyVStack(spacing: 10) {
                 ForEach(visibleItems, id: \.id) { item in
                     queueRow(item, showActions: showActions)
                 }
@@ -1024,21 +1062,31 @@ struct PipelineView: View {
 
     private func refresh() async {
         do {
-            async let segmentsTask = appModel.apiClient.fetchTriageSegments()
+            async let alignmentTask = appModel.apiClient.fetchTriageSegments(
+                status: "pending_alignment", limit: 200
+            )
+            async let needsTriageTask = appModel.apiClient.fetchTriageSegments(
+                status: "needs_triage", limit: 200
+            )
+            async let deliveryFailedTask = appModel.apiClient.fetchTriageSegments(
+                status: "delivery_failed", limit: 200
+            )
             async let directoryTask = appModel.apiClient.fetchDirectory()
             async let progressTask = appModel.apiClient.fetchTriageProgress()
             async let retiredTask = appModel.apiClient.fetchRetiredEligibility(thresholdMonths: archiveMonths)
             async let rosterStatusTask = appModel.apiClient.fetchRosterRefreshStatus()
             async let settingsTask = appModel.apiClient.fetchSettings()
 
-            let segments = try? await segmentsTask
+            let alignmentItems = (try? await alignmentTask) ?? []
+            let needsTriageItems = (try? await needsTriageTask) ?? []
+            let deliveryFailedItems = (try? await deliveryFailedTask) ?? []
             let dir = try? await directoryTask
             let progress = try? await progressTask
             let retired = try? await retiredTask
             let rosterRefresh = try? await rosterStatusTask
             let settingsResponse = try? await settingsTask
 
-            if let segments { items = segments }
+            items = alignmentItems + needsTriageItems + deliveryFailedItems
             if let dir { directory = dir }
             if let progress {
                 pipelineStats = progress
@@ -1064,12 +1112,35 @@ struct PipelineView: View {
             }
 
             // attentionCount 已根据新 items 重算；align 视图无待处理项时自动切走
-            if view == .align && attentionCount == 0 && !items.isEmpty {
+            if view == .align && attentionCount == 0 {
                 view = suggestedView
             }
             pushActivity()
         } catch {
             notify(error.localizedDescription)
+        }
+    }
+
+    private func loadHistory(reset: Bool) async {
+        guard !historyLoading else { return }
+        await MainActor.run { historyLoading = true }
+        let offset = reset ? 0 : historyItems.count
+        do {
+            let page = try await appModel.apiClient.fetchTriageSegments(
+                status: historyStatus,
+                limit: 100,
+                offset: offset
+            )
+            await MainActor.run {
+                historyItems = reset ? page : historyItems + page
+                historyHasMore = page.count == 100
+                historyLoading = false
+            }
+        } catch {
+            await MainActor.run {
+                historyLoading = false
+                notify(error.localizedDescription)
+            }
         }
     }
 
@@ -1166,6 +1237,7 @@ struct PipelineView: View {
         var pendingTriage = 0
         var enteredReview = 0
         var deliveryFailed = 0
+        var revisionPending = 0
         var needsAttention = 0
         var archived = 0
         var deliverySystemFailureMessage = ""
@@ -1183,8 +1255,7 @@ struct PipelineView: View {
         do {
             let latestStats = try await appModel.apiClient.fetchTriageProgress()
             pendingTriage = latestStats.pendingTriage ?? 0
-            let latestItems = try await appModel.apiClient.fetchTriageSegments()
-            var ready = latestItems.filter { $0.status == "ready_delivery" }
+            var ready = try await appModel.apiClient.fetchTriageSegments(status: "ready_delivery")
             let initialTotal = pendingTriage + ready.count
             var attempted = Set<String>()
 
@@ -1203,23 +1274,32 @@ struct PipelineView: View {
                             enteredReview += 1
                         }
                     } catch {
-                        deliveryFailed += 1
-                        let hint = deliveryFailureHint(error.localizedDescription, code: errorCode(error))
+                        let code = errorCode(error)
+                        let isRevision = code == "revision_requires_confirmation"
+                        if isRevision {
+                            revisionPending += 1
+                        } else {
+                            deliveryFailed += 1
+                        }
+                        let hint = deliveryFailureHint(error.localizedDescription, code: code)
                         ready.removeAll { $0.id == deliverable.id }
                         let elapsedSeconds = Date().timeIntervalSince(startedAt)
                         let secondsPerItem = completed > 0 ? elapsedSeconds / Double(completed) : 0
                         let remaining = pendingTriage + ready.count
                         if errorScope(error) == "item" {
-                            // 单项契约冲突已由后端隔离；计入本次尝试并继续，
-                            // 后续刷新会把它留在异常中心供人工处理。
+                            // 单项问题已由后端隔离；修订项不是失败，留在中转包
+                            // 待确认列表，其余单项错误进入异常中心。
                             completed += 1
                             runProgress = RunProgressState(
                                 completed: completed, target: initialTotal, continuous: runContinuously,
-                                phase: "已隔离发布失败项，继续处理剩余队列",
+                                phase: isRevision
+                                    ? "发现证据修订，已移交中转包确认"
+                                    : "已隔离发布失败项，继续处理剩余队列",
                                 percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 0,
                                 remaining: remaining, readyRemaining: ready.count,
                                 enteredReview: enteredReview,
-                                deliveryFailed: deliveryFailed, needsAttention: needsAttention,
+                                deliveryFailed: deliveryFailed, revisionPending: revisionPending,
+                                needsAttention: needsAttention,
                                 archived: archived,
                                 etaSeconds: Double(remaining) * secondsPerItem,
                                 secondsPerItem: secondsPerItem,
@@ -1238,7 +1318,8 @@ struct PipelineView: View {
                             percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 0,
                             remaining: remaining, readyRemaining: ready.count,
                             enteredReview: enteredReview,
-                            deliveryFailed: deliveryFailed, needsAttention: needsAttention,
+                            deliveryFailed: deliveryFailed, revisionPending: revisionPending,
+                            needsAttention: needsAttention,
                             archived: archived, etaSeconds: 0,
                             secondsPerItem: secondsPerItem,
                             startedAt: runStartedAt, failed: true
@@ -1257,7 +1338,8 @@ struct PipelineView: View {
                         percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 100,
                         remaining: remaining, readyRemaining: ready.count,
                         enteredReview: enteredReview,
-                        deliveryFailed: deliveryFailed, needsAttention: needsAttention,
+                        deliveryFailed: deliveryFailed, revisionPending: revisionPending,
+                        needsAttention: needsAttention,
                         archived: archived,
                         etaSeconds: Double(remaining) * secondsPerItem,
                         secondsPerItem: secondsPerItem,
@@ -1302,7 +1384,8 @@ struct PipelineView: View {
                     percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 100,
                     remaining: remaining, readyRemaining: ready.count,
                     enteredReview: enteredReview,
-                    deliveryFailed: deliveryFailed, needsAttention: needsAttention,
+                    deliveryFailed: deliveryFailed, revisionPending: revisionPending,
+                    needsAttention: needsAttention,
                     archived: archived,
                     etaSeconds: Double(remaining) * secondsPerItem,
                     secondsPerItem: secondsPerItem,
@@ -1322,7 +1405,14 @@ struct PipelineView: View {
             } else if stopRequested.value {
                 notify("已在安全检查点停止；本次处理 \(completed) 项，\(enteredReview) 项已发布到中转仓库")
             } else {
-                notify("LLM 筛选完成 \(completed) 项：\(enteredReview) 项已发布到中转仓库\(deliveryFailed > 0 ? "，\(deliveryFailed) 项发布失败" : "")")
+                var summary = "LLM 筛选完成 \(completed) 项：\(enteredReview) 项已发布到中转仓库"
+                if deliveryFailed > 0 {
+                    summary += "，\(deliveryFailed) 项发布失败"
+                }
+                if revisionPending > 0 {
+                    summary += "，\(revisionPending) 项等待修订确认（前往中转包批量发布）"
+                }
+                notify(summary)
             }
             if unresolved > 0 && deliverySystemFailureMessage.isEmpty {
                 view = .align

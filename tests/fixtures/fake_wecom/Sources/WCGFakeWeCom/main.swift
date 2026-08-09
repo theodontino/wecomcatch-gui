@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 
 private struct Conversation {
     let title: String
@@ -39,6 +40,7 @@ private final class ConversationCell: NSTableCellView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let previewLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
+    private let unreadButton = NSButton(title: "", target: nil, action: nil)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -47,7 +49,11 @@ private final class ConversationCell: NSTableCellView {
         previewLabel.textColor = .secondaryLabelColor
         timeLabel.font = .systemFont(ofSize: 11)
         timeLabel.textColor = .tertiaryLabelColor
-        for view in [titleLabel, previewLabel, timeLabel] {
+        unreadButton.bezelStyle = .circular
+        unreadButton.isBordered = false
+        unreadButton.font = .systemFont(ofSize: 11, weight: .semibold)
+        unreadButton.setAccessibilityLabel("未读消息数")
+        for view in [titleLabel, previewLabel, timeLabel, unreadButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -58,8 +64,11 @@ private final class ConversationCell: NSTableCellView {
             timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             timeLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             previewLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            previewLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            previewLabel.trailingAnchor.constraint(equalTo: unreadButton.leadingAnchor, constant: -8),
             previewLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 5),
+            unreadButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            unreadButton.centerYAnchor.constraint(equalTo: previewLabel.centerYAnchor),
+            unreadButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
         ])
     }
 
@@ -67,10 +76,12 @@ private final class ConversationCell: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(with conversation: Conversation) {
+    func update(with conversation: Conversation, unreadCount: Int) {
         titleLabel.stringValue = conversation.title
         previewLabel.stringValue = conversation.preview
         timeLabel.stringValue = conversation.time
+        unreadButton.title = unreadCount > 0 ? String(unreadCount) : ""
+        unreadButton.isHidden = unreadCount == 0
     }
 }
 
@@ -120,9 +131,14 @@ private final class FakeComposerTextView: NSTextView {
 private final class FakeWeComController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private let conversationTable = NSTableView()
     private let messageTable = NSTableView()
+    private let conversationMenu = NSMenu(title: "会话操作")
     private let heading = NSTextField(labelWithString: conversations[0].title)
     private let composer = FakeComposerTextView()
+    private var displayedConversations = conversations
     private var selectedConversation = 0
+    private var unreadCounts = [0, 2, 0]
+    private var reorderTimer: DispatchSourceTimer?
+    private var reorderScheduled = false
 
     init() {
         let window = NSWindow(
@@ -136,11 +152,40 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
         super.init(window: window)
         buildInterface(in: window)
         conversationTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        configureReorderTestIfRequested()
         window.center()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configureReorderTestIfRequested() {
+        guard let triggerPath = ProcessInfo.processInfo.environment["WCG_FAKE_REORDER_TRIGGER"],
+              !triggerPath.isEmpty else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            guard let self,
+                  !self.reorderScheduled,
+                  FileManager.default.fileExists(atPath: triggerPath) else { return }
+            self.reorderScheduled = true
+            // Let the first bounded window be fingerprinted, then reorder while the
+            // native scanner is settling the next window.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500)) { [weak self] in
+                self?.reorderConversationsOnce()
+            }
+        }
+        timer.resume()
+        reorderTimer = timer
+    }
+
+    private func reorderConversationsOnce() {
+        guard displayedConversations.count >= 2 else { return }
+        displayedConversations.swapAt(0, 1)
+        conversationTable.reloadData()
+        heading.stringValue = displayedConversations[selectedConversation].title
+        messageTable.reloadData()
     }
 
     private func buildInterface(in window: NSWindow) {
@@ -160,6 +205,14 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
         let sidebar = NSView()
         sidebar.widthAnchor.constraint(equalToConstant: 284).isActive = true
         configureTable(conversationTable, identifier: "ConversationTable")
+        let unreadItem = NSMenuItem(
+            title: "标为未读",
+            action: #selector(markSelectedConversationUnread(_:)),
+            keyEquivalent: ""
+        )
+        unreadItem.target = self
+        conversationMenu.addItem(unreadItem)
+        conversationTable.menu = conversationMenu
         conversationTable.rowHeight = 64
         conversationTable.headerView = nil
         let conversationScroll = NSScrollView()
@@ -237,18 +290,19 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
 
     func numberOfRows(in tableView: NSTableView) -> Int {
         tableView === conversationTable
-            ? conversations.count
-            : conversations[selectedConversation].messages.count
+            ? displayedConversations.count
+            : displayedConversations[selectedConversation].messages.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         if tableView === conversationTable {
             let cell = ConversationCell(frame: .zero)
-            cell.update(with: conversations[row])
+            cell.menu = conversationMenu
+            cell.update(with: displayedConversations[row], unreadCount: unreadCounts[row])
             return cell
         }
         let cell = MessageCell(frame: .zero)
-        let message = conversations[selectedConversation].messages[row]
+        let message = displayedConversations[selectedConversation].messages[row]
         cell.update(sender: message.sender, content: message.content, time: message.time)
         return cell
     }
@@ -256,9 +310,22 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard conversationTable.selectedRow >= 0 else { return }
         selectedConversation = conversationTable.selectedRow
-        heading.stringValue = conversations[selectedConversation].title
+        if unreadCounts[selectedConversation] > 0 {
+            unreadCounts[selectedConversation] = 0
+            conversationTable.reloadData(forRowIndexes: IndexSet(integer: selectedConversation), columnIndexes: IndexSet(integer: 0))
+        }
+        heading.stringValue = displayedConversations[selectedConversation].title
         messageTable.reloadData()
         composer.string = ""
+    }
+
+    @objc private func markSelectedConversationUnread(_ sender: Any?) {
+        guard selectedConversation >= 0, selectedConversation < unreadCounts.count else { return }
+        unreadCounts[selectedConversation] = max(1, unreadCounts[selectedConversation])
+        conversationTable.reloadData(
+            forRowIndexes: IndexSet(integer: selectedConversation),
+            columnIndexes: IndexSet(integer: 0)
+        )
     }
 }
 

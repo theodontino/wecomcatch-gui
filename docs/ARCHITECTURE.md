@@ -97,7 +97,29 @@ The full sidebar scan keeps one guarded native process alive for the complete
 visible-row traversal. It locates the window, table and scrollbar once, uses a
 two-row overlap between pages, validates window/table dimensions on every round,
 and restores the original scrollbar value before returning. Python still applies
-the raw coverage guard before any scan observation is committed.
+the raw coverage guard (90% of the reported row count) before any scan
+observation is committed. A smaller tail gap is therefore visible in the
+reported ratio but does not invalidate the baseline; structural AX failures
+still abort before persistence.
+
+The GUI exposes two discovery modes. `full` preserves the traversal above and
+is the only mode that establishes the complete-scan baseline. `quick` asks the
+same native helper for bounded prefixes of 50, 100, 150, then 200 rows. Python
+compares the observed prefix with the persisted archive baseline and stops only
+when its last 25 rows are stable; a prefix never invokes `scan_coverage` or
+prunes rows outside that prefix. The append-only `sidebar_scans` table stores
+one finalized aggregate record per scan (including target count), and never
+rewrites an earlier scan id; it stores only mode, coverage counts, stop reason,
+filter fingerprint and recommendation codes. The recommendation endpoint reads
+this aggregate state without touching the WeCom UI. A bootstrap without a
+successful full scan returns
+`full_scan_required` for a quick request.
+
+After five successful sidebar scans have omitted a conversation and its last
+observation is older than 30 days, the database appends an `archived_only`
+conversation status. This is reversible state only: message and observation
+rows remain, and a later observation appends `pending` so the normal worker can
+reconcile the conversation again.
 
 Incremental summaries are an optional add-on and never alter candidate message
 packages or their watermarks. They form a separate version chain in the GUI database. Each
@@ -133,6 +155,14 @@ teacher verifies the recipient in WeCom before sending; WCG reports this as an
 explicit manual-verification boundary rather than claiming target verification.
 Composer discovery retries only transient missing/timeout results for a bounded
 interval. Existing composer content is checked once and never retried or overwritten.
+
+Unread-state restoration is a second, independent control capability named
+`restore-unread-v1`. The deterministic sidebar scan captures only the unread count hint; the
+archive batch may later invoke the exact mark-as-unread menu action for an originally unread row
+that it attempted. Restoration runs in the per-item cleanup path, is idempotent when the row is
+already unread, and verifies the resulting badge. It never inherits draft authorization and a
+failure is isolated as a partial item rather than causing archived messages or the whole queue to
+be replayed.
 
 The draft body is sent to the helper over stdin. It is never placed in process
 arguments, diagnostics or task logs. The helper exposes no press, Return-key or

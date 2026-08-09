@@ -44,6 +44,34 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertFalse(overview.cloudModelEnabled)
     }
 
+    func testScanRecommendationDecoding() throws {
+        let recommendation = try decode(
+            """
+            {
+              "recommendedMode": "full",
+              "fullRequired": false,
+              "reasons": ["quick_scan_limit_reached", "total_row_count_changed"],
+              "lastFullScanAt": "2026-08-09T08:00:00+08:00",
+              "quickScansSinceFull": 10,
+              "lastObservedRows": 200,
+              "lastTotalRows": 240,
+              "lastScanMode": "quick",
+              "lastScanStatus": "complete",
+              "pendingCount": 3
+            }
+            """,
+            as: ScanRecommendation.self
+        )
+
+        XCTAssertEqual(recommendation.recommendedMode, "full")
+        XCTAssertFalse(recommendation.fullRequired)
+        XCTAssertEqual(recommendation.reasons, ["quick_scan_limit_reached", "total_row_count_changed"])
+        XCTAssertEqual(recommendation.quickScansSinceFull, 10)
+        XCTAssertEqual(recommendation.lastObservedRows, 200)
+        XCTAssertEqual(recommendation.lastTotalRows, 240)
+        XCTAssertEqual(recommendation.pendingCount, 3)
+    }
+
     // MARK: - Conversation 解码
 
     func testConversationDecoding() throws {
@@ -193,6 +221,7 @@ final class ModelDecodingTests: XCTestCase {
         // readyItems
         XCTAssertEqual(handoff.readyItems.count, 1)
         XCTAssertEqual(handoff.readyItems[0].id, "seg-test-001")
+        XCTAssertEqual(handoff.readyItems[0].conversationId, "conv-test-001")
         XCTAssertEqual(handoff.readyItems[0].conversationTitle, "虚构家长群")
         XCTAssertEqual(handoff.readyItems[0].messageCount, 3)
         XCTAssertEqual(handoff.readyItems[0].decision, "worth_processing")
@@ -200,6 +229,7 @@ final class ModelDecodingTests: XCTestCase {
         // packages
         XCTAssertEqual(handoff.packages.count, 1)
         XCTAssertEqual(handoff.packages[0].packageId, "pkg-test-001")
+        XCTAssertEqual(handoff.packages[0].conversationId, "conv-test-001")
         XCTAssertEqual(handoff.packages[0].messageCount, 3)
 
         // receipt（嵌套在 package 中）
@@ -213,6 +243,8 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(handoff.revisionCapabilityReady, true)
         XCTAssertEqual(handoff.revisionCandidates.count, 1)
         XCTAssertEqual(handoff.revisionCandidates[0].packageId, "pkg-test-001")
+        XCTAssertEqual(handoff.revisionCandidates[0].conversationId, "conv-test-001")
+        XCTAssertEqual(handoff.revisionCandidates[0].conversationTitle, "虚构家长群")
         XCTAssertEqual(handoff.revisionCandidates[0].revisionNumber, 1)
         XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?.previousMessageCount, 2)
         XCTAssertEqual(handoff.revisionCandidates[0].diffSummary?.currentMessageCount, 3)

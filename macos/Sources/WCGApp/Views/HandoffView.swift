@@ -11,6 +11,10 @@ struct HandoffView: View {
     @State private var loading: Bool = true
     @State private var publishing: Bool = false
     @State private var publishingId: String? = nil
+    @State private var selectedRevisionIDs: Set<String> = []
+    @State private var revisionBatchCompleted: Int = 0
+    @State private var revisionBatchTotal: Int = 0
+    @State private var detailReference: HandoffConversationReference?
 
     var body: some View {
         ScrollView {
@@ -58,6 +62,10 @@ struct HandoffView: View {
         .task {
             await refresh()
         }
+        .sheet(item: $detailReference) { reference in
+            HandoffConversationDetailView(reference: reference)
+                .environment(appModel)
+        }
     }
 
     /// 待发布候选表
@@ -95,6 +103,13 @@ struct HandoffView: View {
                         publishing: publishing,
                         onPublish: { id in
                             Task { await publishOne(id: id) }
+                        },
+                        onViewConversation: { item in
+                            showConversation(
+                                id: item.conversationId,
+                                title: item.conversationTitle,
+                                context: "待发布候选 · \(item.messageCount ?? 0) 条消息"
+                            )
                         }
                     )
                 }
@@ -119,6 +134,42 @@ struct HandoffView: View {
                     )
                 }
 
+                HStack(spacing: 8) {
+                    Toggle(isOn: Binding(
+                        get: {
+                            !data.revisionCandidates.isEmpty
+                                && selectedRevisionIDs.count == data.revisionCandidates.count
+                        },
+                        set: { isSelected in
+                            selectedRevisionIDs = isSelected
+                                ? Set(data.revisionCandidates.map(\.packageId))
+                                : []
+                        }
+                    )) {
+                        Text("已选 \(selectedRevisionIDs.count) / \(data.revisionCandidates.count)")
+                            .font(.caption)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Spacer()
+
+                    if revisionBatchTotal > 0 && publishing {
+                        Text("批量发布 \(revisionBatchCompleted) / \(revisionBatchTotal)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("批量确认发布（\(selectedRevisionIDs.count)）") {
+                        Task { await publishSelectedRevisions() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        !(data.revisionCapabilityReady ?? false)
+                            || selectedRevisionIDs.isEmpty
+                            || publishing
+                            || publishingId != nil
+                    )
+                }
+
                 Text("修订沿用 handoff v1，只使用 .r2、.r3 递增 ID。发布前会再次核对证据指纹；证据变化时必须重新确认。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -129,8 +180,23 @@ struct HandoffView: View {
                     capabilityReady: data.revisionCapabilityReady ?? false,
                     publishingId: publishingId,
                     publishing: publishing,
+                    selectedIDs: selectedRevisionIDs,
                     onPublish: { candidate in
                         Task { await publishRevision(candidate) }
+                    },
+                    onToggleSelection: { id, isSelected in
+                        if isSelected {
+                            selectedRevisionIDs.insert(id)
+                        } else {
+                            selectedRevisionIDs.remove(id)
+                        }
+                    },
+                    onViewConversation: { candidate in
+                        showConversation(
+                            id: candidate.conversationId,
+                            title: candidate.conversationTitle,
+                            context: "待确认修订 · \(candidate.packageId)"
+                        )
                     }
                 )
             }
@@ -161,7 +227,16 @@ struct HandoffView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                PublishedTable(packages: data.packages)
+                PublishedTable(
+                    packages: data.packages,
+                    onViewConversation: { item in
+                        showConversation(
+                            id: item.conversationId,
+                            title: item.conversationTitle,
+                            context: "已发布证据包 · \(item.messageCount ?? 0) 条消息"
+                        )
+                    }
+                )
             }
         }
     }
@@ -173,6 +248,8 @@ struct HandoffView: View {
             let response = try await appModel.apiClient.fetchHandoff()
             await MainActor.run {
                 data = response
+                let available = Set(response.revisionCandidates.map(\.packageId))
+                selectedRevisionIDs = selectedRevisionIDs.intersection(available)
                 loading = false
             }
         } catch {
@@ -232,6 +309,81 @@ struct HandoffView: View {
         }
         await MainActor.run { publishingId = nil }
     }
+
+    /// 按用户明确勾选的修订逐条确认发布；单条失败会隔离，其余项继续。
+    private func publishSelectedRevisions() async {
+        guard !publishing, publishingId == nil, let data else { return }
+        let candidates = data.revisionCandidates.filter { selectedRevisionIDs.contains($0.packageId) }
+        guard !candidates.isEmpty, data.revisionCapabilityReady ?? false else { return }
+
+        await MainActor.run {
+            publishing = true
+            revisionBatchCompleted = 0
+            revisionBatchTotal = candidates.count
+        }
+
+        var published = 0
+        var failed = 0
+        var firstFailureHint: String?
+        for candidate in candidates {
+            await MainActor.run { publishingId = candidate.packageId }
+            do {
+                _ = try await appModel.apiClient.publishHandoffRevision(
+                    packageId: candidate.packageId,
+                    evidenceFingerprint: candidate.evidenceFingerprint ?? ""
+                )
+                published += 1
+            } catch {
+                failed += 1
+                if firstFailureHint == nil {
+                    firstFailureHint = deliveryFailureHint(
+                        error.localizedDescription,
+                        code: handoffErrorCode(error)
+                    )
+                }
+            }
+            await MainActor.run {
+                revisionBatchCompleted += 1
+            }
+        }
+
+        await MainActor.run {
+            publishingId = nil
+            publishing = false
+            selectedRevisionIDs.removeAll()
+        }
+        var message = "批量修订完成：已发布 \(published) 项"
+        if failed > 0 {
+            message += "，\(failed) 项需重新查看"
+            if let firstFailureHint { message += "；原因：\(firstFailureHint)" }
+        }
+        notify(message)
+        await refresh()
+    }
+
+    private func showConversation(id: String?, title: String?, context: String) {
+        guard let id, !id.isEmpty else {
+            notify("这条中转记录没有关联的会话证据")
+            return
+        }
+        detailReference = HandoffConversationReference(
+            id: id,
+            title: title ?? "未命名会话",
+            context: context
+        )
+    }
+}
+
+private struct HandoffConversationReference: Identifiable {
+    let id: String
+    let title: String
+    let context: String
+}
+
+private func handoffErrorCode(_ error: Error) -> String {
+    guard let apiError = error as? APIError else { return "" }
+    if case let .httpError(_, _, code, _, _) = apiError { return code ?? "" }
+    return ""
 }
 
 // MARK: - 待发布候选表
@@ -241,6 +393,7 @@ private struct ReadyItemsTable: View {
     let publishingId: String?
     let publishing: Bool
     let onPublish: (String) -> Void
+    let onViewConversation: (HandoffReadyItem) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -261,7 +414,7 @@ private struct ReadyItemsTable: View {
             Text("消息").frame(width: 50, alignment: .leading).font(.caption.bold())
             Text("关联学生").frame(minWidth: 120, alignment: .leading).font(.caption.bold())
             Text("判定理由").frame(maxWidth: .infinity, alignment: .leading).font(.caption.bold())
-            Text("操作").frame(width: 80, alignment: .trailing).font(.caption.bold())
+            Text("操作").frame(width: 160, alignment: .trailing).font(.caption.bold())
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -291,15 +444,20 @@ private struct ReadyItemsTable: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button {
-                onPublish(item.id)
-            } label: {
-                Text(publishingId == item.id ? "发布中…" : "发布")
+            HStack(spacing: 6) {
+                Button("详情") { onViewConversation(item) }
                     .font(.caption)
+                    .buttonStyle(.bordered)
+                Button {
+                    onPublish(item.id)
+                } label: {
+                    Text(publishingId == item.id ? "发布中…" : "发布")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .disabled(publishing || publishingId != nil)
             }
-            .buttonStyle(.bordered)
-            .disabled(publishing || publishingId != nil)
-            .frame(width: 80, alignment: .trailing)
+            .frame(width: 160, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -318,11 +476,21 @@ private struct RevisionTable: View {
     let capabilityReady: Bool
     let publishingId: String?
     let publishing: Bool
+    let selectedIDs: Set<String>
     let onPublish: (HandoffRevisionCandidate) -> Void
+    let onToggleSelection: (String, Bool) -> Void
+    let onViewConversation: (HandoffRevisionCandidate) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            HStack {
+                Text("勾选修订后可批量确认发布；查看对话只读加载本地归档证据")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
             Divider()
             ForEach(items, id: \.packageId) { item in
                 row(item)
@@ -332,50 +500,54 @@ private struct RevisionTable: View {
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.2), in: RoundedRectangle(cornerRadius: 6))
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Text("修订").frame(minWidth: 160, alignment: .leading).font(.caption.bold())
-            Text("来源").frame(width: 120, alignment: .leading).font(.caption.bold())
-            Text("差异摘要").frame(maxWidth: .infinity, alignment: .leading).font(.caption.bold())
-            Text("更新时间").frame(width: 140, alignment: .leading).font(.caption.bold())
-            Text("操作").frame(width: 100, alignment: .trailing).font(.caption.bold())
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-    }
-
     private func row(_ item: HandoffRevisionCandidate) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.packageId).font(.caption.bold()).lineLimit(1)
-                Text("handoff-evidence-v1").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+        HStack(alignment: .top, spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { selectedIDs.contains(item.packageId) },
+                set: { onToggleSelection(item.packageId, $0) }
+            )) {
+                EmptyView()
             }
-            .frame(minWidth: 160, alignment: .leading)
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .frame(width: 22)
 
-            Text(item.parentPackageId ?? "—")
-                .font(.caption2.monospaced())
-                .frame(width: 120, alignment: .leading)
-                .lineLimit(1)
-
-            Text(diffSummary(item))
-                .font(.caption)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(2)
-
-            Text(formatTime(item.updatedAt))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(width: 140, alignment: .leading)
-
-            Button {
-                onPublish(item)
-            } label: {
-                Text(publishingId == item.packageId ? "发布中…" : "确认并发布")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(item.packageId).font(.caption.bold()).lineLimit(1)
+                    if let revision = item.revisionNumber {
+                        Pill(text: "r\(revision)", tone: .blue)
+                    }
+                    Spacer(minLength: 4)
+                    Text(formatTime(item.updatedAt))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text("对话：\(item.conversationTitle ?? "未命名会话")")
                     .font(.caption)
+                    .lineLimit(1)
+                Text("来源：\(item.parentPackageId ?? "—") · \(diffSummary(item))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
-            .buttonStyle(.bordered)
-            .disabled(!capabilityReady || publishing || publishingId != nil)
-            .frame(width: 100, alignment: .trailing)
+
+            Spacer(minLength: 8)
+
+            VStack(alignment: .trailing, spacing: 5) {
+                Button("查看对话") { onViewConversation(item) }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                Button {
+                    onPublish(item)
+                } label: {
+                    Text(publishingId == item.packageId ? "发布中…" : "确认并发布")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!capabilityReady || publishing || publishingId != nil)
+            }
+            .frame(width: 115, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -400,10 +572,115 @@ private struct RevisionTable: View {
     }
 }
 
+// MARK: - 只读会话详情
+
+private struct HandoffConversationDetailView: View {
+    @Environment(AppModel.self) private var appModel
+    let reference: HandoffConversationReference
+
+    @State private var messages: [Message] = []
+    @State private var loading = true
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("只读对话详情").font(.caption).foregroundStyle(.secondary)
+                    Text(reference.title).font(.title3.bold()).lineLimit(2)
+                    Text(reference.context).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Pill(text: "不会发送", tone: .green)
+            }
+
+            Divider()
+
+            if loading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载本地归档证据…").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 180)
+            } else if let errorMessage {
+                EmptyState(title: "无法加载会话证据", body: errorMessage)
+            } else if messages.isEmpty {
+                EmptyState(title: "没有可显示的消息", body: "该会话当前没有已归档的消息证据。")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(messages, id: \.id) { message in
+                            HandoffMessageRow(message: message)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 620, minHeight: 460)
+        .task(id: reference.id) {
+            await loadMessages()
+        }
+    }
+
+    private func loadMessages() async {
+        await MainActor.run {
+            loading = true
+            errorMessage = nil
+            messages = []
+        }
+        do {
+            let result = try await appModel.apiClient.fetchMessages(
+                conversationId: reference.id,
+                limit: 300
+            )
+            await MainActor.run {
+                messages = result
+                loading = false
+            }
+        } catch {
+            await MainActor.run {
+                errorMessage = error.localizedDescription
+                loading = false
+            }
+        }
+    }
+}
+
+private struct HandoffMessageRow: View {
+    let message: Message
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(message.sender ?? "未知发送者").font(.caption.bold())
+                if let direction = message.direction, !direction.isEmpty {
+                    Pill(text: direction == "inbound" ? "收到" : "发出", tone: direction == "inbound" ? .blue : .neutral)
+                }
+                Spacer()
+                Text(message.sentAt ?? message.timeContext ?? "—")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text(message.content ?? "（无正文）")
+                .font(.body)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(message.id)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.tertiary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 // MARK: - 已发布证据包表
 
 private struct PublishedTable: View {
     let packages: [HandoffPackage]
+    let onViewConversation: (HandoffPackage) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -423,6 +700,7 @@ private struct PublishedTable: View {
             Text("消息").frame(width: 50, alignment: .leading).font(.caption.bold())
             Text("ST 回执").frame(width: 120, alignment: .leading).font(.caption.bold())
             Text("发布时间").frame(maxWidth: .infinity, alignment: .leading).font(.caption.bold())
+            Text("操作").frame(width: 70, alignment: .trailing).font(.caption.bold())
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -447,6 +725,11 @@ private struct PublishedTable: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button("详情") { onViewConversation(item) }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .frame(width: 70, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

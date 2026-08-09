@@ -27,6 +27,27 @@ class VersionConsistencyTest(unittest.TestCase):
         ):
             self.assertEqual(__version__, create_app().version)
 
+    def test_python_floor_matches_ruff_and_ci(self):
+        root = Path(__file__).resolve().parents[1]
+        project_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        workflow_text = (root / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+
+        requires_python = re.search(
+            r'(?m)^requires-python = "([^"]+)"$', project_text
+        ).group(1)
+        ruff_target = re.search(
+            r'(?m)^target-version = "([^"]+)"$', project_text
+        ).group(1)
+        ci_python = re.search(
+            r"(?m)^\s+python-version: '([^']+)'$", workflow_text
+        ).group(1)
+
+        self.assertEqual(">=3.9", requires_python)
+        self.assertEqual("py39", ruff_target)
+        self.assertEqual("3.9", ci_python)
+
 
 if __name__ == "__main__":
     unittest.main()

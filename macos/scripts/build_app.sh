@@ -15,6 +15,7 @@ if [[ "$APP_VERSION" =~ \.([0-9]+)$ ]]; then
 fi
 APP_BUILD_VERSION="${WCG_BUILD_VERSION:-$DEFAULT_BUILD_VERSION}"
 PYINSTALLER="${WCG_PYINSTALLER:-$REPO_ROOT/build/venv/bin/pyinstaller}"
+NATIVE_HELPER_BUILD_DIR="$BUILD_ROOT/native-helpers"
 
 if [[ -z "$APP_VERSION" || -z "$MARKETING_VERSION" ]]; then
     echo "could not determine WCG version from pyproject.toml" >&2
@@ -45,6 +46,35 @@ fi
     --specpath "$BUILD_ROOT/pyinstaller-spec" \
     "$REPO_ROOT/src/wecomcatch/backend_main.py"
 
+# Accessibility executables are compiled once into the signed app. Packaged
+# builds must never create replacements in ~/Library/Caches/WCG because TCC
+# tracks the helper's signed identity, not just its filename.
+if [[ -e "$NATIVE_HELPER_BUILD_DIR" ]]; then
+    find "$NATIVE_HELPER_BUILD_DIR" -depth -delete
+fi
+mkdir -p "$NATIVE_HELPER_BUILD_DIR" "$BUILD_ROOT/native-module-cache"
+
+compile_native_helper() {
+    local helper_name="$1"
+    local source_name="$2"
+    clang \
+        -fobjc-arc \
+        -fmodules \
+        -fmodules-cache-path="$BUILD_ROOT/native-module-cache" \
+        -mmacosx-version-min=14.0 \
+        -framework Foundation \
+        -framework AppKit \
+        -framework ApplicationServices \
+        "$REPO_ROOT/native/$source_name" \
+        -o "$NATIVE_HELPER_BUILD_DIR/$helper_name"
+}
+
+compile_native_helper axdump AXDump.m
+compile_native_helper axnavigate AXNavigate.m
+compile_native_helper axscrollmessages AXScrollMessages.m
+compile_native_helper axvisiblemessages AXVisibleMessages.m
+compile_native_helper axdraft AXDraft.m
+
 swift build \
     --package-path "$MACOS_ROOT" \
     --scratch-path "$BUILD_ROOT/swift-build" \
@@ -64,12 +94,16 @@ if [[ -e "$OUTPUT_APP" ]]; then
     fi
     find "$OUTPUT_APP" -depth -delete
 fi
-mkdir -p "$OUTPUT_APP/Contents/MacOS" "$OUTPUT_APP/Contents/Resources"
+mkdir -p \
+    "$OUTPUT_APP/Contents/MacOS" \
+    "$OUTPUT_APP/Contents/Resources" \
+    "$OUTPUT_APP/Contents/Library/Helpers"
 cp "$EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/WCGApp"
 chmod +x "$OUTPUT_APP/Contents/MacOS/WCGApp"
 cp -R "$BUILD_ROOT/backend-dist/WCGBackend" "$OUTPUT_APP/Contents/Resources/Backend"
 cp "$REPO_ROOT/config.example.json" "$OUTPUT_APP/Contents/Resources/config.example.json"
 cp -R "$REPO_ROOT/native" "$OUTPUT_APP/Contents/Resources/native"
+cp "$NATIVE_HELPER_BUILD_DIR"/* "$OUTPUT_APP/Contents/Library/Helpers/"
 
 cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -100,8 +134,41 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign "$IDENTITY" "$OUTPUT_APP"
+for helper in "$OUTPUT_APP"/Contents/Library/Helpers/*; do
+    helper_name="$(basename "$helper")"
+    codesign \
+        --force \
+        --sign "$IDENTITY" \
+        --identifier "local.wecomcatch.wcg.helper.$helper_name" \
+        "$helper"
+done
+
+# Keep the explicit helper identifiers when the outer bundle recursively signs
+# PyInstaller's nested Mach-O files. Stable identifiers plus a stable Developer
+# ID produce stable designated requirements across releases.
+codesign \
+    --force \
+    --deep \
+    --preserve-metadata=identifier,requirements \
+    --sign "$IDENTITY" \
+    "$OUTPUT_APP"
 codesign --verify --deep --strict "$OUTPUT_APP"
+
+for helper_name in axdump axnavigate axscrollmessages axvisiblemessages axdraft; do
+    helper_path="$OUTPUT_APP/Contents/Library/Helpers/$helper_name"
+    if [[ ! -x "$helper_path" ]]; then
+        echo "packaged native helper is missing or not executable: $helper_name" >&2
+        exit 1
+    fi
+    helper_identifier="$(
+        codesign -dvv "$helper_path" 2>&1 | sed -n 's/^Identifier=//p'
+    )"
+    expected_identifier="local.wecomcatch.wcg.helper.$helper_name"
+    if [[ "$helper_identifier" != "$expected_identifier" ]]; then
+        echo "unexpected helper identifier for $helper_name: $helper_identifier" >&2
+        exit 1
+    fi
+done
 
 if [[ "$IDENTITY" == "-" ]]; then
     echo "Built version $APP_VERSION and ad-hoc signed: $OUTPUT_APP"

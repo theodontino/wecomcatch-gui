@@ -49,6 +49,41 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(404, response.status_code)
         self.assertEqual({"detail": "Not Found"}, response.json())
 
+    def test_roster_refresh_returns_structured_actionable_error(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        with patch.object(
+            gui_api,
+            "_refresh_roster",
+            side_effect=RuntimeError("Student Track roster API is not configured"),
+        ):
+            response = self.client.post("/api/v1/directory/refresh", headers=headers)
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual(
+            {
+                "code": "student_track_roster_not_configured",
+                "message": "Student Track 花名册接口尚未启用",
+                "scope": "system",
+                "retryable": False,
+            },
+            response.json()["detail"],
+        )
+
+    def test_triage_endpoint_forwards_bounded_pagination(self):
+        with patch.object(gui_api, "list_triage_segments", return_value=[]) as listing:
+            response = self.client.get(
+                "/api/v1/triage?status=needs_triage&limit=100&offset=200"
+            )
+
+        self.assertEqual(200, response.status_code)
+        listing.assert_called_once_with(status="needs_triage", limit=100, offset=200)
+
+    def test_triage_endpoint_rejects_excessive_page_size(self):
+        response = self.client.get("/api/v1/triage?limit=501")
+
+        self.assertEqual(422, response.status_code)
+
     def test_runtime_identity_is_minimal_and_versioned(self):
         response = self.client.get("/api/v1/runtime/identity")
 
@@ -231,6 +266,48 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
         self.assertEqual(200, reenabled.status_code)
         self.assertTrue(reenabled.json()["draftInsertionEnabled"])
+
+    def test_restore_unread_uses_an_independent_authorization(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+
+        rejected = self.client.post(
+            "/api/v1/settings/operations",
+            headers=headers,
+            json={
+                "enabled": False,
+                "restoreUnreadEnabled": True,
+                "acknowledgeRestoreUnreadBoundary": False,
+            },
+        )
+        self.assertEqual(400, rejected.status_code)
+        self.assertEqual(
+            "restore_unread_authorization_required",
+            rejected.json()["detail"]["code"],
+        )
+
+        enabled = self.client.post(
+            "/api/v1/settings/operations",
+            headers=headers,
+            json={
+                "enabled": False,
+                "restoreUnreadEnabled": True,
+                "acknowledgeRestoreUnreadBoundary": True,
+            },
+        )
+        self.assertEqual(200, enabled.status_code)
+        self.assertTrue(enabled.json()["restoreUnreadEnabled"])
+        self.assertEqual(
+            "restore-unread-v1",
+            enabled.json()["restoreUnreadAuthorizationVersion"],
+        )
+        self.assertFalse(enabled.json()["messageSendingEnabled"])
+
+        with patch.object(gui_api.TASKS, "start_cli_task", return_value={"id": "task"}) as start:
+            response = self.client.post("/api/v1/tasks/sync-start", headers=headers)
+
+        self.assertEqual(200, response.status_code)
+        start.assert_called_once_with("sync-start", restore_unread=True)
 
     def test_draft_endpoint_forwards_text_without_per_action_confirmation(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

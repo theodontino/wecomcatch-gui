@@ -129,6 +129,17 @@ let sampleSummarizeBatchTaskJSON = """
 }
 """
 
+let sampleSummarizeRunningTaskJSON = """
+{
+  "id": "task-sum-running",
+  "command": "summarize-batch",
+  "status": "running",
+  "phase": "正在处理虚构数据",
+  "progress": 40,
+  "startedAt": "2024-01-15T08:00:00Z"
+}
+"""
+
 /// 完整的 TriageSegment（含 students/unmatchedStudentNames/reasonCodes/delivery）
 let sampleTriageSegmentJSON = """
 {
@@ -178,6 +189,7 @@ let sampleHandoffJSON = """
     {
       "id": "seg-test-001",
       "sourceId": "src-test",
+      "conversationId": "conv-test-001",
       "conversationTitle": "虚构家长群",
       "messageCount": 3,
       "decision": "worth_processing",
@@ -192,6 +204,7 @@ let sampleHandoffJSON = """
     {
       "packageId": "pkg-test-001",
       "sourceId": "src-test",
+      "conversationId": "conv-test-001",
       "conversationTitle": "虚构家长群",
       "messageCount": 3,
       "producedAt": "2024-01-15T09:40:00Z",
@@ -217,6 +230,8 @@ let sampleHandoffJSON = """
       "parentPackageId": null,
       "revisionNumber": 1,
       "segmentId": "seg-test-001",
+      "conversationId": "conv-test-001",
+      "conversationTitle": "虚构家长群",
       "fingerprintAlgorithm": "sha256",
       "evidenceFingerprint": "fp-pkg-001",
       "status": "pending",

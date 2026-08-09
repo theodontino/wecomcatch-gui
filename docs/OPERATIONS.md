@@ -13,6 +13,28 @@
    while the decision is `continue_waiting_and_poll`.
 5. Run `make export` after `run_export_next`.
 
+### Sidebar scan modes
+
+The SwiftUI sync page offers **快速增量** and **完整概览**. The quick mode
+reads prefixes of 50, 100, 150 and 200 rows and stops at a stable tail of 25
+rows. It updates only rows observed in the final prefix; it never treats the
+unobserved remainder as missing. If the 200-row limit is reached, the task
+finishes with a visible recommendation to run a full scan.
+
+The full mode keeps the existing guarded all-sidebar traversal and coverage
+checks. A raw observation ratio of at least 90% is enough for the baseline;
+the UI shows the observed/total ratio rather than claiming a literal 100%.
+It is mandatory for the first database baseline. Later full
+recommendations are advisory and can be overridden from the UI. WCG recommends
+a full scan after 24 hours, after 10 quick scans, when the observed total row
+count changes, when identity/filter drift is detected, or when the previous
+archive queue did not converge.
+
+The public `sync-start` CLI command remains a full scan for compatibility. GUI
+requests send {"scanMode":"quick"} or {"scanMode":"full"} to the existing
+task route; the read-only `/api/v1/sync/recommendation` route exposes the
+current aggregate recommendation. Page load does not scroll or inspect WeCom.
+
 ## WCG run
 
 Install local Python and Swift dependencies once, then start the native app:
@@ -29,12 +51,74 @@ bundled backend and stores runtime/configuration under
 `~/Library/Application Support/WCG`, with build cache under `~/Library/Caches/WCG`.
 The frozen WebUI under `legacy/webui/` is not a recovery path and is not rebuilt.
 
+### Accessibility helper identity
+
+The packaged app contains all five native Accessibility executables under
+`Contents/Library/Helpers`. They are compiled during `build_app.sh`, signed as
+nested code with explicit `local.wecomcatch.wcg.helper.*` identifiers, and used
+through the internal `WECOMCATCH_NATIVE_HELPER_DIR` environment variable. A
+packaged backend must not compile replacements into `~/Library/Caches/WCG/build`:
+if a bundled helper is missing or not executable, the operation stops with a
+packaging error.
+
+Grant Accessibility access to the current `WCGApp.app`, then quit WCG completely
+and reopen it before starting a sync. Replacing an ad-hoc signed development app
+may invalidate macOS privacy approval even when System Settings still displays
+an enabled old entry; remove that stale entry and add the newly built app again.
+Do not distribute ad-hoc builds as stable releases. A release intended to keep
+privacy approval across upgrades must use the same Developer ID identity and
+the same helper identifiers on every build.
+
+Source-checkout development remains different by design: without
+`WECOMCATCH_NATIVE_HELPER_DIR`, WCG may compile helpers into the repository
+`build/` directory. In that mode macOS can attribute Accessibility access to the
+launching terminal or development executable. Never use those cache binaries as
+release artifacts, and do not ask end users to authorize `axnavigate`, `axdump`,
+`axdraft`, `axscrollmessages`, or `axvisiblemessages` individually.
+
+To diagnose a packaged build without touching WeCom data:
+
+```bash
+find WCGApp.app/Contents/Library/Helpers -type f -maxdepth 1 -perm -111 -print
+codesign --verify --deep --strict WCGApp.app
+codesign -dvv WCGApp.app/Contents/Library/Helpers/axnavigate
+```
+
+The helper path must remain inside the app bundle and its signing identifier
+must begin with `local.wecomcatch.wcg.helper.`. Old files under
+`~/Library/Caches/WCG/build` are no longer used by packaged builds; leave them in
+place during diagnosis and remove them only after confirming the new package.
+
 The packaged app manages that backend automatically. It reuses a healthy
 compatible instance, gently replaces an orphaned backend only after verifying
 its executable path, and attempts one bounded restart after an unexpected exit.
 If another process owns port 3210, WCG shows its sanitized name and PID and asks
 before sending `SIGTERM`; it never escalates to `SIGKILL` or silently switches
 ports.
+
+The GUI sync task remains `running` after `sync-start` launches the detached
+archive worker. Refreshing the page reads that same job identity and cannot mark
+the task complete until the worker has exited with a complete batch report. A
+backend restart reattaches to a still-running job when its saved job ID matches.
+One conversation failure is saved as a `failed` archive checkpoint and the batch
+continues with the remaining conversations. If every planned item was attempted,
+the GUI reports `partial` as “completed with failures” instead of presenting the
+whole run as failed. Running `sync-start` again still performs the full sidebar
+safety scan, but the archive worker receives only failed, unstarted, newly found,
+or timestamp-advanced targets; already completed conversations are not archived
+again.
+
+Full sidebar discovery and archive execution advance in bounded generations. If
+the previous worker stopped before reaching every target, the next safety scan
+still records newly discovered or changed conversations but starts a worker only
+for the previous generation's observable unstarted targets. Those newly pending
+rows are deferred until that generation is drained. This prevents a deepening
+sidebar history scan from making the active task grow from one retry to the next,
+while preserving every pending row for a later generation.
+Finished task cards are retained for 15 minutes so their result can be read, then
+removed from memory and the privacy-safe task metadata directory. Starting the
+same command again removes its previous finished card immediately, so repeated
+failures do not accumulate in the task list.
 
 The primary processing workspace has three explicit checkpoints:
 
@@ -142,10 +226,23 @@ settings and Keychain entry intact.
 - Locking or sleeping the Mac can remove scrollbars and tables from the
   Accessibility tree. The batch stops after consecutive structural failures.
 - The full scan aborts without persisting when the window/sidebar size changes,
-  visible rows disappear, or raw row coverage falls below 50%.
-- After unlocking, run `sync-start` again. The full scan is repeated and only
-  unfinished targets from the previous sync are resumed.
-- A conversation absent from the latest full sidebar scan is not selected.
+  visible rows disappear, or raw row coverage falls below 90%.
+- A bounded quick scan aborts without persisting when its prefix is not
+  contiguous, the row count changes during the native pass, or the window
+  dimensions change.
+- After unlocking, run sync again. A prior failure may produce a full-scan
+  recommendation, but the GUI must still allow quick scan whenever a successful
+  full baseline exists; only a confirmed missing baseline makes full scan
+  mandatory. Only unfinished targets from the previous sync are resumed.
+- During an active task, normal progress arrives through SSE. If no task field
+  changes for 12 seconds, the GUI reconnects that stream and reads one overview
+  snapshot. The conversation list refreshes after every completed target, task
+  phase/status transition and failure-count change; neither path uses a permanent
+  fixed polling loop.
+- A conversation absent from one scan is not selected or pruned. After five
+  successful scans without observation and 30 days since its last observation,
+  a previously completed conversation is moved to reversible `archived_only`
+  status; seeing it again reactivates it as pending without deleting history.
 
 ## Guarded draft fill; no outbound communication
 
@@ -168,6 +265,28 @@ WeCom finishes loading the conversation pane, but existing composer content is
 checked once and is never retried. Composer discovery hit-tests a bounded region inside the
 normalized chat window, then validates a unique writable and empty AX text area;
 it does not traverse the full message tree.
+
+## Restore unread after archive
+
+Enable **设置与隐私 → 扫描后恢复未读** only after acknowledging the independent
+`restore-unread-v1` capability. The full sidebar scan already records an aggregate unread
+hint for each row. If an originally unread row is actually attempted by the archive batch,
+WCG restores it immediately after that item finishes, including when the item itself fails.
+The native bridge accepts only the exact localized **标为未读 / 设为未读 / Mark as Unread**
+menu action, verifies that an unread badge appears, and reports `communication_action=false`.
+
+The capability is disabled by default, does not inherit `draft-fill-v1`, and is passed only to
+an authorized GUI-started sync worker. A restore failure is recorded with a safe error code and
+makes that task partial; already archived messages are not discarded and the entire batch is not
+restarted. Manual CLI sync remains read-only with respect to unread markers unless it was launched
+by the authorized GUI task path.
+
+The sync page shows the current authorization state before starting. Every new sync task also
+persists and displays whether unread restoration was enabled for that run. If it says disabled,
+the worker intentionally made zero restore attempts; use the page's **前往设置** action, enable
+the capability, acknowledge the separate boundary, and save the operation authorization before
+the next sync. Merely changing the toggle is not enough: the settings card marks that state as an
+unsaved change and states which persisted value the next sync will actually use.
 
 Enable or disable the capability in **设置与隐私 → 草稿填入授权**. Once enabled,
 open **已归档会话**, select a conversation, write the draft and choose

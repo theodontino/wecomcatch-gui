@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -87,6 +88,7 @@ from .gui_database import (
     save_triage_watermark,
     start_pipeline_run,
     triage_incomplete_summary,
+    triage_totals,
     update_pipeline_run,
     valid_source_identity_mapping_count,
     valid_source_identity_student_ids,
@@ -112,8 +114,9 @@ from .openai_compat import authentication_required
 from .paths import (
     DATABASE_PATH,
     EXPORTS_DIR,
-    GUI_DATABASE_PATH,
+    GUI_DATABASE_PATH,  # noqa: F401 - isolated tests and compatibility patches use this seam
 )
+from .scan_policy import scan_recommendation
 from .summary_service import (
     VALID_SUMMARY_SCOPES,
     export_summary_report,
@@ -125,6 +128,11 @@ from .triage import (
     ROSTER_GATE_VERSION,
     exact_name_candidates,
     run_semantic_triage,
+)
+from .unread import (
+    RestoreUnreadError,
+    save_unread_operation_settings,
+    unread_operation_settings,
 )
 
 ALLOWED_ORIGIN = "http://127.0.0.1:3210"
@@ -140,6 +148,28 @@ PROXY_HEADERS = {
 PIPELINE_OPERATION_LOCK = Lock()
 ROSTER_STALE_HOURS = 24
 ROSTER_EXPIRED_HOURS = 24 * 7
+
+
+@contextmanager
+def _connect_archive():
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
+
+
+@contextmanager
+def _connect_gui():
+    connection = sqlite3.connect(GUI_DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def _exclusive_pipeline_operation(function):
@@ -227,6 +257,42 @@ def _pipeline_has_unresolved_work(counts: dict) -> bool:
     )
 
 
+def _scan_recommendation_response(recommendation: dict) -> dict:
+    """Expose only aggregate scan policy state to the SwiftUI client."""
+    return {
+        "recommendedMode": recommendation.get("recommended_mode", "full"),
+        "fullRequired": bool(recommendation.get("full_required")),
+        "reasons": list(recommendation.get("reasons") or []),
+        "lastFullScanAt": recommendation.get("last_full_scan_at"),
+        "quickScansSinceFull": int(recommendation.get("quick_scans_since_full") or 0),
+        "lastObservedRows": recommendation.get("last_observed_rows"),
+        "lastTotalRows": recommendation.get("last_total_rows"),
+        "lastCoverageRatio": recommendation.get("last_coverage_ratio"),
+        "lastScanMode": recommendation.get("last_scan_mode"),
+        "lastScanStatus": recommendation.get("last_scan_status"),
+        "pendingCount": recommendation.get("pending_count"),
+    }
+
+
+def _safe_scan_recommendation() -> dict:
+    try:
+        return scan_recommendation(load_config())
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return {
+            "recommended_mode": "full",
+            "full_required": True,
+            "reasons": ["recommendation_unavailable"],
+            "last_full_scan_at": None,
+            "quick_scans_since_full": 0,
+            "last_observed_rows": None,
+            "last_total_rows": None,
+            "last_coverage_ratio": None,
+            "last_scan_mode": None,
+            "last_scan_status": None,
+            "pending_count": None,
+        }
+
+
 class SettingsRequest(BaseModel):
     cloudModelEnabled: bool = False
     provider: str = "openai-compatible"
@@ -244,6 +310,8 @@ class ApiKeyRequest(BaseModel):
 class DraftOperationSettingsRequest(BaseModel):
     enabled: bool
     acknowledgeNoSendBoundary: bool = False
+    restoreUnreadEnabled: Optional[bool] = None
+    acknowledgeRestoreUnreadBoundary: bool = False
 
 
 class DraftFillRequest(BaseModel):
@@ -368,6 +436,10 @@ class ExceptionSegmentIdsRequest(BaseModel):
     segmentIds: list[str] = Field(min_length=1, max_length=200)
 
 
+class TaskStartRequest(BaseModel):
+    scanMode: Optional[str] = Field(default=None, pattern="^(quick|full)$")
+
+
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
     # `static_directory` remains accepted for source compatibility with older
     # test harnesses. The SwiftUI-era backend is API-only and never mounts it.
@@ -433,6 +505,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def overview():
         archive = archive_status()
         candidates = list_candidates()
+        recommendation = _safe_scan_recommendation()
         return {
             "archive": archive,
             "sync": archive_job_status(),
@@ -456,12 +529,36 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "cloudModelEnabled": bool(
                 load_settings().get("model", {}).get("cloudModelEnabled", False)
             ),
+            "scanRecommendation": _scan_recommendation_response(recommendation),
         }
 
+    @app.get("/api/v1/sync/recommendation")
+    def sync_recommendation():
+        return _scan_recommendation_response(_safe_scan_recommendation())
+
     @app.post("/api/v1/tasks/{command}")
-    def start_task(command: str):
+    def start_task(command: str, payload: Optional[TaskStartRequest] = None):
         try:
-            return TASKS.start_cli_task(command)
+            restore_unread = unread_operation_settings().get("restoreUnreadEnabled", False)
+            kwargs = {"restore_unread": restore_unread}
+            scan_mode = payload.scanMode if payload is not None else None
+            if command == "sync-start" and scan_mode == "quick":
+                recommendation = _safe_scan_recommendation()
+                if recommendation["full_required"]:
+                    raise HTTPException(
+                        409,
+                        {
+                            "code": "full_scan_required",
+                            "scope": "system",
+                            "retryable": False,
+                            "message": "首次建库必须先完成完整概览扫描",
+                        },
+                    )
+            if command == "sync-start" and scan_mode is not None:
+                kwargs["scan_mode"] = scan_mode
+            elif command != "sync-start" and scan_mode is not None:
+                raise HTTPException(400, "scan mode is only valid for sync-start")
+            return TASKS.start_cli_task(command, **kwargs)
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
 
@@ -490,8 +587,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/conversations")
     def conversations(limit: int = 100, offset: int = 0):
         limit = max(1, min(limit, 250))
-        with sqlite3.connect(DATABASE_PATH) as connection:
-            connection.row_factory = sqlite3.Row
+        with _connect_archive() as connection:
             rows = connection.execute(
                 """SELECT id, title, subtitle, archive_status, message_count,
                           last_archived_at, last_seen_at
@@ -505,8 +601,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.get("/api/v1/conversations/{conversation_id}/messages")
     def messages(conversation_id: str, limit: int = 200):
-        with sqlite3.connect(DATABASE_PATH) as connection:
-            connection.row_factory = sqlite3.Row
+        with _connect_archive() as connection:
             rows = connection.execute(
                 """SELECT id, sent_at, time_context, sender, direction, message_type,
                           content, confidence
@@ -682,7 +777,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             return _refresh_roster()
         except (sqlite3.Error, RuntimeError, ValueError) as error:
-            raise HTTPException(409, str(error)) from error
+            raise HTTPException(409, _directory_refresh_error_detail(error)) from error
 
     @app.post("/api/v1/directory/binding-suggestions/{suggestion_id}/accept")
     def accept_binding_suggestion(suggestion_id: str):
@@ -716,8 +811,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(409, "student is no longer in the current roster") from error
 
     @app.get("/api/v1/triage")
-    def triage_segments(status: str = ""):
-        return list_triage_segments(status)
+    def triage_segments(status: str = "", limit: int = 0, offset: int = 0):
+        if limit < 0 or limit > 500 or offset < 0:
+            raise HTTPException(422, "triage pagination is out of range")
+        return list_triage_segments(status=status, limit=limit, offset=offset)
 
     @app.get("/api/v1/handoff")
     def local_handoff_overview():
@@ -815,22 +912,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/triage/progress")
     def triage_progress():
         source_id = source_profile()["id"]
-        segments = list_triage_segments()
-        source_segments = [item for item in segments if item["sourceId"] == source_id]
         gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
         triage_remaining = count_candidate_message_packages(get_triage_watermark(source_id))
-        failures = [
-            item
-            for item in source_segments
-            if any(str(reason).startswith("model_failed") for reason in item["reasonCodes"])
-        ]
+        totals = triage_totals(source_id)
         incomplete = triage_incomplete_summary(source_id)
         return {
             "sourceId": source_id,
             "gatePending": gate_remaining,
             "triageWatermarkRemaining": triage_remaining,
-            "segmentCount": len(source_segments),
-            "failed": len(failures),
+            **totals,
             "unresolvedLlm": incomplete["needsTriage"],
             "quarantinedDelivery": incomplete["deliveryFailed"],
             "baselineSecondsPerItem": 3.0,
@@ -876,8 +966,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
             # Collect candidate conversation IDs
             candidate_ids: set[str] = set()
-            with sqlite3.connect(DATABASE_PATH) as archive_conn:
-                archive_conn.row_factory = sqlite3.Row
+            with _connect_archive() as archive_conn:
                 for name in roster_names:
                     for row in archive_conn.execute(
                         "SELECT id FROM conversation_current_state WHERE title LIKE ?",
@@ -885,16 +974,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     ).fetchall():
                         candidate_ids.add(row["id"])
             # Also add from source_identity_mappings (gui DB)
-            with sqlite3.connect(GUI_DATABASE_PATH) as gui_conn:
-                gui_conn.row_factory = sqlite3.Row
+            with _connect_gui() as gui_conn:
                 mapped_rows = gui_conn.execute(
                     "SELECT DISTINCT conversation_id FROM source_identity_mappings WHERE status='valid'"
                 ).fetchall()
                 candidate_ids.update(row["conversation_id"] for row in mapped_rows)
             # Filter by 3-month activity in archive
             active_ids: list[str] = []
-            with sqlite3.connect(DATABASE_PATH) as archive_conn:
-                archive_conn.row_factory = sqlite3.Row
+            with _connect_archive() as archive_conn:
                 for cid in candidate_ids:
                     row = archive_conn.execute(
                         "SELECT MAX(created_at) AS last_at FROM messages WHERE conversation_id=?",
@@ -975,8 +1062,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             # conversation is no longer in scope (student left roster or inactive).
             stale_archived = 0
             stale_statuses = {"pending_triage", "pending_alignment", "other_review", "needs_triage"}
-            with sqlite3.connect(GUI_DATABASE_PATH) as gui_conn:
-                gui_conn.row_factory = sqlite3.Row
+            with _connect_gui() as gui_conn:
                 placeholders = ",".join("?" for _ in stale_statuses)
                 stale_params = tuple(stale_statuses)
                 for row in gui_conn.execute(
@@ -1054,13 +1140,13 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def roster_gate_progress():
         source_id = source_profile()["id"]
         gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
-        source_segments = [item for item in list_triage_segments() if item["sourceId"] == source_id]
-        pending = sum(1 for item in source_segments if item["status"] == "pending_triage")
+        totals = triage_totals(source_id)
+        incomplete = triage_incomplete_summary(source_id)
         return {
             "sourceId": source_id,
             "gatePending": gate_remaining,
-            "pendingTriage": pending,
-            "totalSegments": len(source_segments),
+            "pendingTriage": incomplete["pendingTriage"],
+            "totalSegments": totals["segmentCount"],
         }
 
     @app.post("/api/v1/triage/archive-policy")
@@ -1832,17 +1918,50 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 "tokenConfigured": ModelKeychain("student-track-integration").exists(),
             },
             "rosterPolicy": _roster_policy(stored),
-            "operations": draft_operation_settings(stored),
+            "operations": {
+                **draft_operation_settings(stored),
+                **unread_operation_settings(stored),
+            },
         }
 
     @app.post("/api/v1/settings/operations")
     def save_operation_settings(request: DraftOperationSettingsRequest):
         try:
-            return save_draft_operation_settings(
+            current_draft = draft_operation_settings()
+            current_unread = unread_operation_settings()
+            if (
+                request.enabled
+                and not current_draft.get("draftAuthorizedAt")
+                and not request.acknowledgeNoSendBoundary
+            ):
+                raise DraftOperationError(
+                    "draft_authorization_required",
+                    "首次启用草稿操作需要确认不会自动发送消息",
+                )
+            if (
+                request.restoreUnreadEnabled is True
+                and not current_unread.get("restoreUnreadAuthorizedAt")
+                and not request.acknowledgeRestoreUnreadBoundary
+            ):
+                raise RestoreUnreadError(
+                    "restore_unread_authorization_required",
+                    "首次启用未读恢复需要确认 WCG 会操作企微的未读标记",
+                )
+            save_draft_operation_settings(
                 request.enabled,
                 acknowledge=request.acknowledgeNoSendBoundary,
             )
-        except DraftOperationError as error:
+            if request.restoreUnreadEnabled is not None:
+                save_unread_operation_settings(
+                    request.restoreUnreadEnabled,
+                    acknowledge=request.acknowledgeRestoreUnreadBoundary,
+                )
+            stored = load_settings()
+            return {
+                **draft_operation_settings(stored),
+                **unread_operation_settings(stored),
+            }
+        except (DraftOperationError, RestoreUnreadError) as error:
             raise HTTPException(
                 400,
                 {
@@ -2055,7 +2174,7 @@ def _retired_identity_eligibility(threshold_months: int) -> list:
                 name, datetime.min.replace(tzinfo=timezone.utc)
             ):
                 last_by_name[name] = parsed
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with _connect_archive() as connection:
         rows = connection.execute(
             """SELECT content, sent_at, created_at
                FROM messages WHERE content IS NOT NULL AND content != ''"""
@@ -2167,7 +2286,7 @@ def _prepare_explicit_draft_mapping(student_id: str, conversation_id: str) -> di
             "student_mapping_conflict",
             "所选企微会话已经映射到其他学生",
         )
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with _connect_archive() as connection:
         row = connection.execute(
             """SELECT title FROM conversation_current_state
                WHERE id=? AND is_filtered=0""",
@@ -2313,7 +2432,7 @@ def _question_answer_preference_recovery_candidates(snapshot: dict) -> list[dict
     if not current_students:
         return []
     by_conversation: dict[str, set[str]] = {}
-    with sqlite3.connect(GUI_DATABASE_PATH) as connection:
+    with _connect_gui() as connection:
         for conversation_id, student_id in connection.execute(
             """SELECT conversation_id, student_id
                FROM source_identity_mappings WHERE status='valid'"""
@@ -2336,8 +2455,7 @@ def _question_answer_preference_recovery_candidates(snapshot: dict) -> list[dict
     for conversation_id, student_ids in by_conversation.items():
         if len(student_ids) != 1:
             continue
-        with sqlite3.connect(DATABASE_PATH) as connection:
-            connection.row_factory = sqlite3.Row
+        with _connect_archive() as connection:
             rows = connection.execute(
                 """SELECT id, direction, content
                    FROM messages WHERE conversation_id=?
@@ -2439,6 +2557,43 @@ def _refresh_roster() -> dict:
             },
         )
         raise
+
+
+def _directory_refresh_error_detail(error: Exception) -> dict:
+    """Return stable, non-sensitive error metadata for the roster UI."""
+    message = str(error).strip()
+    known = {
+        "Student Track roster API is not configured": (
+            "student_track_roster_not_configured",
+            "Student Track 花名册接口尚未启用",
+            False,
+        ),
+        "Student Track roster API token is not configured": (
+            "student_track_token_not_configured",
+            "Student Track 花名册令牌未配置",
+            False,
+        ),
+        "Student Track directory API is unavailable": (
+            "student_track_directory_unavailable",
+            "暂时无法读取 Student Track 花名册",
+            True,
+        ),
+        "macOS Keychain is unavailable": (
+            "macos_keychain_unavailable",
+            "无法访问 macOS 钥匙串",
+            False,
+        ),
+    }
+    code, public_message, retryable = known.get(
+        message,
+        ("student_track_directory_unavailable", "暂时无法读取 Student Track 花名册", True),
+    )
+    return {
+        "code": code,
+        "message": public_message,
+        "scope": "system",
+        "retryable": retryable,
+    }
 
 
 def _reconcile_roster_bindings(
