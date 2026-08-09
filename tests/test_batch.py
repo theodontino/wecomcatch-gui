@@ -318,6 +318,7 @@ class BatchTest(unittest.TestCase):
                 "archive_conversation_row",
                 side_effect=RuntimeError("Conversation row is outside the guarded table"),
             ),
+            patch.object(batch, "set_conversation_status"),
             patch.object(batch, "select_existing_conversation"),
         ):
             report = archive_pending(0, config)
