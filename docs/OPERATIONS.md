@@ -165,7 +165,7 @@ records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
 For stable WCG v0.4.0, the recommended downstream pair is Student Track v1.0.0
-or newer. WCG v0.6.0-beta.1 must pair with Student Track v1.1.0-beta.6 for
+or newer. WCG v0.6.0-beta.2 must pair with Student Track v1.1.0-beta.6 for
 revision publishing. The handoff v1 fields, directory structure and atomic write
 order are stable across these minor releases.
 The neutral relay root defaults to

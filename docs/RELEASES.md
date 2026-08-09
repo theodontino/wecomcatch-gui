@@ -13,7 +13,7 @@ WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只�
 
 | 组件 | 版本 | 联合验证范围 |
 |---|---:|---|
-| WCG | 0.6.0-beta.1 | 原生 SwiftUI 正式取代 WebUI，发布包内置 API-only 后端；保留已批准草稿包、不发送填入与前 50→前 150 安全定位，handoff v1 不变。 |
+| WCG | 0.6.0-beta.2 | SwiftUI 迁移后的稳定性迭代：双档扫描、增量状态刷新、未读状态恢复、后端错误解释与自愈、handoff 详情/批量发布 UI；保留不发送边界与 handoff v1 兼容。 |
 | Student Track | 1.1.0-beta.6 | 覆盖课堂与测评证据的反馈计划草稿、家长偏好复核与更自然的教师提示准则；保留教师删改和 handoff v1 兼容边界。 |
 
 发布顺序固定为先 Student Track beta、刷新新鲜目录快照，再发布 WCG beta。稳定版前
