@@ -149,6 +149,39 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(task.errorCode, "accessibility_permission_required")
     }
 
+    func testTaskOperationalStateDecoding() throws {
+        let task = try decode(
+            """
+            {
+              "id":"task-operational",
+              "command":"sync-start",
+              "status":"failed",
+              "operationalState":{
+                "status":"failed",
+                "phase":"sync",
+                "progress":100,
+                "error":{
+                  "code":"accessibility_permission_required",
+                  "stage":"sync",
+                  "scope":"system",
+                  "recoverable":true,
+                  "retryable":false,
+                  "recommendedAction":"open_accessibility_settings",
+                  "cause":"缺少权限",
+                  "nextStep":"打开系统设置",
+                  "message":"缺少权限"
+                }
+              }
+            }
+            """,
+            as: TaskInfo.self
+        )
+
+        XCTAssertEqual(task.status, "failed")
+        XCTAssertEqual(task.operationalState?.status, "failed")
+        XCTAssertEqual(task.operationalState?.error?.recommendedAction, "open_accessibility_settings")
+    }
+
     func testSummarizeBatchTaskInfoDecoding() throws {
         // 验证 summarize-batch 专属字段
         let task = try decode(sampleSummarizeBatchTaskJSON, as: TaskInfo.self)
@@ -336,7 +369,7 @@ final class ModelDecodingTests: XCTestCase {
         // {detail: "string"} 形式
         let error = APIError.from(statusCode: 400, data: sampleErrorStringJSON.data(using: .utf8)!)
 
-        if case let .httpError(statusCode, message, code, retryable, scope) = error {
+        if case let .httpError(statusCode, message, code, retryable, scope, _) = error {
             XCTAssertEqual(statusCode, 400)
             XCTAssertEqual(message, "请求参数错误")
             XCTAssertNil(code)
@@ -351,7 +384,7 @@ final class ModelDecodingTests: XCTestCase {
         // {detail: {code, scope, retryable, message, runId}} 形式
         let error = APIError.from(statusCode: 409, data: sampleErrorObjectJSON.data(using: .utf8)!)
 
-        if case let .httpError(statusCode, message, code, retryable, scope) = error {
+        if case let .httpError(statusCode, message, code, retryable, scope, _) = error {
             XCTAssertEqual(statusCode, 409)
             XCTAssertEqual(message, "已有任务在运行")
             XCTAssertEqual(code, "pipeline_busy")
@@ -366,7 +399,7 @@ final class ModelDecodingTests: XCTestCase {
         // 无效 JSON body 应返回无 message 的 httpError
         let error = APIError.from(statusCode: 500, data: "not json".data(using: .utf8)!)
 
-        if case let .httpError(statusCode, message, code, retryable, scope) = error {
+        if case let .httpError(statusCode, message, code, retryable, scope, _) = error {
             XCTAssertEqual(statusCode, 500)
             XCTAssertNil(message)
             XCTAssertNil(code)

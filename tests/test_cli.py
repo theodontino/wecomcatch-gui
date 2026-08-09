@@ -3,7 +3,6 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from wecomcatch import cli
@@ -21,36 +20,19 @@ class FakeControlLease:
 
 class CliSyncTest(unittest.TestCase):
     def test_doctor_reports_process_probe_failure(self):
-        process_result = CompletedProcess(
-            args=["pgrep"],
-            returncode=3,
-            stdout="",
-            stderr="process inspection unavailable",
-        )
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(cli, "DIAGNOSTICS_DIR", Path(directory)),
             patch.object(cli, "ensure_layout"),
             patch.object(
                 cli,
-                "load_config",
+                "run_doctor",
                 return_value={
-                    "application_names": ["WeCom"],
-                    "accessibility_max_depth": 1,
-                    "accessibility_max_children": 10,
+                    "overallStatus": "healthy",
+                    "accessibility_trusted": True,
+                    "matched_application": "WeCom",
+                    "process_probe_error": "process inspection unavailable",
                 },
-            ),
-            patch.object(cli.subprocess, "run", return_value=process_result),
-            patch.object(
-                cli,
-                "inspect",
-                return_value=(
-                    "tree.json",
-                    {
-                        "trusted": True,
-                        "application": "WeCom",
-                    },
-                ),
             ),
         ):
             output = StringIO()
@@ -196,12 +178,16 @@ class CliSyncTest(unittest.TestCase):
             patch.object(cli, "conversation_candidates_from_rows", return_value=candidates),
             patch.object(cli, "annotate_candidates", return_value=candidates),
             patch.object(cli, "record_scan", return_value={"new_registration_ids": []}) as record,
-            patch.object(cli, "scan_coverage", return_value={
-                "registry_total": 90,
-                "observed_this_scan": 90,
-                "missing_from_registry": 0,
-                "filtered_count": 0,
-            }),
+            patch.object(
+                cli,
+                "scan_coverage",
+                return_value={
+                    "registry_total": 90,
+                    "observed_this_scan": 90,
+                    "missing_from_registry": 0,
+                    "filtered_count": 0,
+                },
+            ),
             patch.object(cli, "scan_recommendation", return_value={"reasons": []}),
         ):
             result = cli._run_full_sidebar_scan(config)

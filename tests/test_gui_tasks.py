@@ -41,6 +41,7 @@ class GuiSummaryTaskTest(unittest.TestCase):
         self.assertEqual(1, current["completedCount"])
         self.assertEqual(1, current["failedCount"])
         self.assertEqual("chat-fail", current["failures"][0]["conversationId"])
+        self.assertEqual("partial", current["operationalState"]["status"])
 
     def test_summary_batch_is_capped_at_fifty_conversations(self):
         manager = GuiTaskManager()

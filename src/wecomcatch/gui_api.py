@@ -19,10 +19,12 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .config import load_config, save_conversation_filter
 from .database import status as archive_status
+from .diagnostics import run_doctor
 from .directory import StudentTrackApiDirectoryProvider, validate_student_track_base_url
 from .draft_packages import (
     DraftPackageError,
@@ -36,6 +38,7 @@ from .drafting import (
     match_recent_conversations,
     save_draft_operation_settings,
 )
+from .error_catalog import error_detail, normalize_error_detail
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
@@ -56,6 +59,7 @@ from .feedback_triage import (
     feedback_use_from_reason_codes,
     is_grounded_feedback_preference_answer,
 )
+from .gui import api_port
 from .gui_database import (
     align_triage_segment,
     archive_retired_student_identities,
@@ -111,6 +115,7 @@ from .message_packages import (
     source_profile,
 )
 from .openai_compat import authentication_required
+from .operational import operational_state
 from .paths import (
     DATABASE_PATH,
     EXPORTS_DIR,
@@ -447,6 +452,19 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     csrf_token = secrets.token_urlsafe(32)
+    configured_port = api_port()
+    configured_host = f"127.0.0.1:{configured_port}"
+    configured_origin = f"http://127.0.0.1:{configured_port}"
+
+    @app.exception_handler(StarletteHTTPException)
+    async def structured_http_error(_request: Request, error: StarletteHTTPException):
+        if error.status_code == 404 and error.detail == "Not Found":
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return JSONResponse(
+            {"detail": normalize_error_detail(error.detail, error.status_code)},
+            status_code=error.status_code,
+            headers=error.headers,
+        )
 
     @app.middleware("http")
     async def local_security(request: Request, call_next):
@@ -454,18 +472,55 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         if client_host not in {"127.0.0.1", "::1"} and not (
             allow_test_client and client_host == "testclient"
         ):
-            return JSONResponse({"detail": "loopback requests only"}, status_code=403)
-        allowed_host = "testserver" if allow_test_client else ALLOWED_HOST
+            return JSONResponse(
+                {
+                    "detail": error_detail(
+                        "api_request_failed", message="loopback requests only", retryable=False
+                    )
+                },
+                status_code=403,
+            )
+        allowed_host = "testserver" if allow_test_client else configured_host
         if request.headers.get("host") != allowed_host:
-            return JSONResponse({"detail": "host rejected"}, status_code=403)
+            return JSONResponse(
+                {
+                    "detail": error_detail(
+                        "api_request_failed", message="host rejected", retryable=False
+                    )
+                },
+                status_code=403,
+            )
         if any(header in request.headers for header in PROXY_HEADERS):
-            return JSONResponse({"detail": "forwarded requests are not accepted"}, status_code=403)
+            return JSONResponse(
+                {
+                    "detail": error_detail(
+                        "api_request_failed",
+                        message="forwarded requests are not accepted",
+                        retryable=False,
+                    )
+                },
+                status_code=403,
+            )
         origin = request.headers.get("origin")
-        if origin and origin != ALLOWED_ORIGIN:
-            return JSONResponse({"detail": "origin rejected"}, status_code=403)
+        if origin and origin != configured_origin:
+            return JSONResponse(
+                {
+                    "detail": error_detail(
+                        "csrf_rejected", message="origin rejected", retryable=True
+                    )
+                },
+                status_code=403,
+            )
         if request.method in MUTATING_METHODS:
-            if origin != ALLOWED_ORIGIN:
-                return JSONResponse({"detail": "origin required"}, status_code=403)
+            if origin != configured_origin:
+                return JSONResponse(
+                    {
+                        "detail": error_detail(
+                            "csrf_rejected", message="origin required", retryable=True
+                        )
+                    },
+                    status_code=403,
+                )
             cookie_token = request.cookies.get("wcc_csrf")
             header_token = request.headers.get("x-csrf-token")
             if (
@@ -474,7 +529,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 or not header_token
                 or not secrets.compare_digest(header_token, csrf_token)
             ):
-                return JSONResponse({"detail": "CSRF token rejected"}, status_code=403)
+                return JSONResponse(
+                    {
+                        "detail": error_detail(
+                            "csrf_rejected", message="CSRF token rejected", retryable=True
+                        )
+                    },
+                    status_code=403,
+                )
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -500,6 +562,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "appVersion": __version__,
             "pid": os.getpid(),
         }
+
+    @app.post("/api/v1/doctor/run")
+    def doctor():
+        return run_doctor()
 
     @app.get("/api/v1/overview")
     def overview():
@@ -916,7 +982,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         triage_remaining = count_candidate_message_packages(get_triage_watermark(source_id))
         totals = triage_totals(source_id)
         incomplete = triage_incomplete_summary(source_id)
-        return {
+        result = {
             "sourceId": source_id,
             "gatePending": gate_remaining,
             "triageWatermarkRemaining": triage_remaining,
@@ -927,6 +993,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "archiveThresholdMonths": _triage_archive_threshold(),
             **incomplete,
         }
+        pending = sum(
+            int(result.get(key) or 0)
+            for key in ("pendingTriage", "readyDelivery", "needsTriage", "pendingAlignment")
+        )
+        result["operationalState"] = operational_state(
+            {
+                "status": "running" if pending else "idle",
+                "phase": "pipeline",
+                "progress": None,
+            }
+        )
+        return result
 
     @app.post("/api/v1/roster-gate/run")
     @_exclusive_pipeline_operation

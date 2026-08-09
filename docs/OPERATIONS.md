@@ -13,6 +13,13 @@
    while the decision is `continue_waiting_and_poll`.
 5. Run `make export` after `run_export_next`.
 
+The same bounded checks are available in **设置与隐私 → 系统检查**. The GUI
+shows each problem, its cause and a recommended next action. Running Doctor
+does not scan chat content, call a model, publish handoff data or send a message.
+An uninitialized exchange directory is a warning until the first explicit
+handoff publish; missing Accessibility permission, WeCom, protocol snapshots or
+readable data directories are blockers.
+
 ### Sidebar scan modes
 
 The SwiftUI sync page offers **快速增量** and **完整概览**. The quick mode
@@ -49,7 +56,8 @@ it never opens a browser. The compatibility flag `--no-browser` now means
 API-only mode for supervisors and tests. A packaged `WCGApp.app` starts its own
 bundled backend and stores runtime/configuration under
 `~/Library/Application Support/WCG`, with build cache under `~/Library/Caches/WCG`.
-The frozen WebUI under `legacy/webui/` is not a recovery path and is not rebuilt.
+The removed WebUI is available only through Git history and existing tags. It is
+not a recovery path and must not be rebuilt into the current application.
 
 ### Accessibility helper identity
 
@@ -164,10 +172,15 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For stable WCG v0.6.0, the recommended downstream pair is Student Track v1.1.4.
+For the WCG v0.6.1 release candidate, the recommended downstream pair is Student Track v1.1.4.
 The handoff v1 fields, directory structure and atomic write order are stable across
 this release pair; revision publishing still requires a fresh Student Track
 capability directory before WCG publishes a package.
+
+Release sign-off uses [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md). The normal
+developer/user workflow supplies the real-use evidence; no second production
+exercise is required. Record only aggregate counts, safe error codes and manual
+recovery steps in the versioned evidence file.
 The neutral relay root defaults to
 `~/Library/Application Support/WCC Student Track Exchange` and can be changed
 with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCG writes only `v1/packages`; Student Track

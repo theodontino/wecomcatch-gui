@@ -2,24 +2,20 @@
 
 ## Operating modes
 
-### Bootstrap archive
+### Complete overview
 
-Enumerate every conversation currently present in the WeCom conversation
-list. Each conversation becomes a durable task. Scroll its history until the
-client reaches the earliest loadable boundary, extract visible text, and mark
-the result with an explicit completeness state.
+The complete mode traverses the loaded WeCom sidebar from bottom to top in one
+guarded native process. It establishes the initial baseline and remains the
+periodic reconciliation path. Python commits a scan only after structural
+validation and at least 90% raw-row coverage.
 
-### Incremental archive
+### Quick incremental discovery
 
-Scan conversations active during the last two calendar days. Reopen each one,
-locate its latest stored message anchor, and append only unseen messages.
-
-The bootstrap archive is the baseline, not something to repeat every day.
-Incremental discovery should compare a lightweight sidebar activity fingerprint
-(`latest_preview`, visible time, and unread count) with the stored fingerprint.
-Changed conversations are then read from newest to oldest until several stored
-message anchors overlap. A two-day reconciliation window handles delayed or
-reordered messages without rebuilding older history.
+The quick mode inspects bounded prefixes of 50, 100, 150 and 200 rows, stopping
+only after a stable 25-row tail. It compares title identity, visible time,
+preview and unread hints with the stored baseline, and updates only the rows it
+actually observed. Changed conversations are archived by stable local ID; the
+worker merges unseen messages without rebuilding unchanged histories.
 
 ## Pipeline
 
@@ -40,15 +36,28 @@ WCG is a macOS SwiftUI application backed by an API-only FastAPI process on
 `127.0.0.1:3210`. The release `.app` owns and terminates its bundled backend;
 source checkouts can use `./bin/wecomcatch gui`, which launches SwiftUI instead
 of a browser. API routes use the `/api/v1` prefix and task progress uses
-Server-Sent Events. The backend never mounts static web assets. The frozen
-React/Vite beta.5 source remains under `legacy/webui/` for archaeology only and
-is outside CI build/test execution and packaging (the repository-wide privacy gate may still scan it).
+Server-Sent Events. The backend never mounts static web assets. The React/Vite
+WebUI has been removed from the current tree; historical implementations remain
+available through Git history and existing tags only and are outside the
+runtime, CI, packaging and recovery paths.
 
 The SwiftUI client never opens SQLite or project configuration directly. It
 uses versioned loopback APIs, exact Origin/CSRF checks and the existing backend
 state machines. Existing CLI commands remain the orchestration primitives; the
 GUI task manager starts only public CLI commands and records no message body in
 its task log.
+
+The Settings Doctor uses `POST /api/v1/doctor/run`. It performs bounded,
+read-only checks for WeCom, Accessibility, backend identity, data-directory
+access and exchange/protocol availability. It never scans message content,
+calls a model, creates a handoff marker or writes a Student Track receipt.
+
+Task and pipeline responses retain their existing domain `status` and add an
+`operationalState` envelope for the UI lifecycle (`idle`, `running`,
+`succeeded`, `partial`, `failed`, `stopped`, `recovering`, `unavailable`).
+Structured errors share `code`, `stage`, `scope`, `recoverable`, `retryable`,
+`recommendedAction`, `cause` and `nextStep`. Domain states such as
+`ready_delivery` remain separate and are never rewritten as task lifecycle.
 
 The primary integration boundary is deliberately generic:
 

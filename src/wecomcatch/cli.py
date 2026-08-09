@@ -1,15 +1,12 @@
 import argparse
 import json
 import os
-import platform
-import shutil
 import sqlite3
-import subprocess
 import sys
 from datetime import datetime
 
 from . import __version__
-from .accessibility import conversation_candidates_from_rows, inspect, inspect_conversation_scan
+from .accessibility import conversation_candidates_from_rows, inspect_conversation_scan
 from .config import load_config
 from .control import WeComControlLease
 from .database import (
@@ -26,6 +23,7 @@ from .database import (
 from .database import (
     status as database_status,
 )
+from .diagnostics import run_doctor
 from .exporting import export_completed
 from .filtering import annotate_candidates
 from .handoff import replay_publish_delivered
@@ -121,42 +119,12 @@ def command_init() -> int:
 
 def command_doctor() -> int:
     ensure_layout()
-    config = load_config()
-    checks = {
-        "platform": platform.platform(),
-        "python": sys.version.split()[0],
-        "clang": shutil.which("clang"),
-        "osascript": shutil.which("osascript"),
-        "screencapture": shutil.which("screencapture"),
-    }
-    process_result = subprocess.run(
-        ["pgrep", "-fl", "^/Applications/企业微信.app/Contents/MacOS/企业微信$"],
-        text=True,
-        capture_output=True,
-    )
-    checks["wecom_processes"] = process_result.stdout.strip().splitlines()
-    if process_result.returncode not in (0, 1):
-        checks["process_probe_error"] = (
-            process_result.stderr.strip()
-            or f"pgrep failed with exit code {process_result.returncode}"
-        )
-    try:
-        _, payload = inspect(
-            config["application_names"],
-            min(config["accessibility_max_depth"], 1),
-            min(config["accessibility_max_children"], 10),
-        )
-        checks["accessibility_trusted"] = payload.get("trusted", False)
-        checks["matched_application"] = payload.get("application")
-        checks["accessibility_error"] = payload.get("error")
-    except RuntimeError as error:
-        checks["accessibility_trusted"] = False
-        checks["accessibility_error"] = str(error)
+    checks = run_doctor()
     report_path = DIAGNOSTICS_DIR / f"doctor-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
     report_path.write_text(json.dumps(checks, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(checks, ensure_ascii=False, indent=2))
     print(f"Report: {report_path}")
-    return 0 if checks.get("accessibility_trusted") and checks.get("matched_application") else 2
+    return 0 if checks.get("overallStatus") != "blocked" else 2
 
 
 def command_sync_start() -> int:

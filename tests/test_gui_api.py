@@ -60,21 +60,31 @@ class GuiApiSecurityTest(unittest.TestCase):
             response = self.client.post("/api/v1/directory/refresh", headers=headers)
 
         self.assertEqual(409, response.status_code)
-        self.assertEqual(
-            {
-                "code": "student_track_roster_not_configured",
-                "message": "Student Track 花名册接口尚未启用",
-                "scope": "system",
-                "retryable": False,
-            },
-            response.json()["detail"],
-        )
+        detail = response.json()["detail"]
+        self.assertEqual("student_track_roster_not_configured", detail["code"])
+        self.assertEqual("student_track", detail["stage"])
+        self.assertTrue(detail["recoverable"])
+        self.assertEqual("configure_student_track", detail["recommendedAction"])
+        self.assertFalse(detail["retryable"])
+
+    def test_doctor_endpoint_returns_structured_report(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        report = {
+            "overallStatus": "attention",
+            "observedAt": "2026-08-10T00:00:00+00:00",
+            "checks": [{"id": "exchange_protocol", "title": "exchange", "status": "warning"}],
+            "environment": {},
+        }
+        with patch.object(gui_api, "run_doctor", return_value=report):
+            response = self.client.post("/api/v1/doctor/run", headers=headers)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(report, response.json())
 
     def test_triage_endpoint_forwards_bounded_pagination(self):
         with patch.object(gui_api, "list_triage_segments", return_value=[]) as listing:
-            response = self.client.get(
-                "/api/v1/triage?status=needs_triage&limit=100&offset=200"
-            )
+            response = self.client.get("/api/v1/triage?status=needs_triage&limit=100&offset=200")
 
         self.assertEqual(200, response.status_code)
         listing.assert_called_once_with(status="needs_triage", limit=100, offset=200)
@@ -437,7 +447,9 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
 
         self.assertEqual(400, response.status_code)
-        self.assertEqual("confirmation_required", response.json()["detail"])
+        detail = response.json()["detail"]
+        self.assertEqual("api_request_failed", detail["code"])
+        self.assertEqual("confirmation_required", detail["message"])
 
     def test_preference_recovery_reruns_model_and_publishes_review_candidate(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

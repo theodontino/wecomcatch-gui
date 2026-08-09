@@ -382,7 +382,7 @@ private struct HandoffConversationReference: Identifiable {
 
 private func handoffErrorCode(_ error: Error) -> String {
     guard let apiError = error as? APIError else { return "" }
-    if case let .httpError(_, _, code, _, _) = apiError { return code ?? "" }
+    if case let .httpError(_, _, code, _, _, _) = apiError { return code ?? "" }
     return ""
 }
 

@@ -18,8 +18,21 @@ enum ErrorPresentation {
         code: String? = nil,
         rawMessage: String? = nil,
         retryable: Bool? = nil,
-        scope: String? = nil
+        scope: String? = nil,
+        structuredCause: String? = nil,
+        structuredRecovery: String? = nil
     ) -> String {
+        let backendCause = structuredCause?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let backendRecovery = structuredRecovery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !backendCause.isEmpty || !backendRecovery.isEmpty {
+            let summary = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let identifier = code.flatMap { $0.isEmpty ? nil : $0 }.map { "（错误码：\($0)）" } ?? ""
+            return ErrorGuidance(
+                summary: (summary?.isEmpty == false ? summary! : "操作未完成") + identifier,
+                cause: backendCause.isEmpty ? "本机服务没有返回可识别的原因。" : backendCause,
+                recovery: backendRecovery.isEmpty ? "检查当前状态后重试。" : backendRecovery
+            ).message
+        }
         if let guidance = guidance(code: normalizedCode(code, rawMessage: rawMessage)) {
             return guidance.message
         }

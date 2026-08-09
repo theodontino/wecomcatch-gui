@@ -981,13 +981,13 @@ struct PipelineView: View {
 
     private func errorCode(_ error: Error) -> String {
         guard let apiError = error as? APIError else { return "" }
-        if case let .httpError(_, _, code, _, _) = apiError { return code ?? "" }
+        if case let .httpError(_, _, code, _, _, _) = apiError { return code ?? "" }
         return ""
     }
 
     private func errorScope(_ error: Error) -> String {
         guard let apiError = error as? APIError else { return "" }
-        if case let .httpError(_, _, _, _, scope) = apiError { return scope ?? "" }
+        if case let .httpError(_, _, _, _, scope, _) = apiError { return scope ?? "" }
         return ""
     }
 

@@ -4,11 +4,12 @@ WeComCatch 是一个本地优先的 macOS 企业微信文本归档与受控操�
 读取企业微信客户端已经加载的会话和聊天文本，整理为 SQLite、JSONL 和 Markdown；经一次
 能力授权后，也可以把草稿填入已有会话，并由教师在发送前人工核对收件会话。
 
-当前稳定版本为 **0.6.0**；WCG 是 WeComCatch 的唯一开发主线。与 Student Track 1.1.4 的业务交付使用固定的
+当前已发布稳定版本为 **0.6.0**，仓库正在准备 **0.6.1 Stabilization**；WCG 是 WeComCatch 的唯一开发主线。与 Student Track 1.1.4 的业务交付使用固定的
 `wcc.student-track-file.v1` handoff 文件协议。兼容性与发布文档见
-[docs/RELEASES.md](docs/RELEASES.md)。
+[docs/RELEASES.md](docs/RELEASES.md)，当前能力、边界与下一阶段见
+[docs/PROJECT_STATE.md](docs/PROJECT_STATE.md)。
 
-0.6.0 是以原生 SwiftUI 取代 WebUI 的正式版；旧 React/Vite 源码冻结在 `legacy/webui/`，不再构建、打包或维护。
+0.6.1 是 0.6.0 的稳定化候选补丁，不新增核心业务能力。原生 SwiftUI 已完全取代 WebUI；旧 React/Vite 源码已从当前仓库移除，历史只通过 Git 提交与 `v0.6.0` 以前的 tag 查阅，不再构建、打包、测试、运行或作为恢复路径。
 handoff v1 保持不变，并继续支持证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 
@@ -187,7 +188,7 @@ Markdown 和 JSON。
 WCG 文档化的公开指令：
 
 - `init`：初始化目录和数据库结构。
-- `doctor`：检查企业微信进程、依赖和 Accessibility 权限。
+- `doctor`：检查企业微信、Accessibility、本机后端环境、数据目录和 exchange 协议状态；SwiftUI 设置页提供同一套系统检查与恢复指引。
 - `sync-start`：默认执行完整侧栏扫描、绝对时间比较，并后台归档本轮目标；已有任务运行时不会重复启动。快速模式只由 GUI 通过内部任务参数选择。
 - `sync-status`：查看当前任务、预计剩余时间和下一步决策。
 - `export`：导出所有已完成会话的 JSONL 和 Markdown。

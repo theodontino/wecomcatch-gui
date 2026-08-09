@@ -29,7 +29,7 @@ WCG（WeComCatch GUI）是本地优先的 macOS 企业微信文本归档、筛�
 - WCG 是独立仓库，不属于 Student Track 仓库。
 - 不要把 WCG 源码复制进 Student Track。
 - 不要把 `runtime/`、`build/`、`local-backups/`、`config.local.json` 或聊天数据纳入 Git。
-- 版本号需要统一更新 Python 包、FastAPI/应用版本与版本一致性测试；`legacy/webui/` 是冻结历史，不再随版本更新。
+- 版本号需要统一更新 Python 包、FastAPI/应用版本与版本一致性测试；旧 React/Vite WebUI 已从仓库删除，历史只通过 Git 提交与 tag 查阅，不得恢复为活动源码。
 
 ### Student Track 集成
 
@@ -87,7 +87,7 @@ GUI 主链分三层：
 
 ## 开发方式
 
-- 优先沿用现有 CLI、FastAPI、SQLite、SwiftUI 和状态机模式。React/Vite 只保留在 `legacy/webui/`，不得重新接回运行链。
+- 优先沿用现有 CLI、FastAPI、SQLite、SwiftUI 和状态机模式。React/Vite WebUI 已移出当前源码树，不得重新接回运行链。
 - 修改前先用 `rg` 找到现有实现，不要凭记忆新增第二套流程。
 - 不为整理目录而大规模搬文件；只迁移当前任务实际接管的职责。
 - 涉及 WCG 与 ST 的契约时，先更新契约、示例和测试，再改调用方。
@@ -147,7 +147,7 @@ pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 com
 
 - `scripts/check_privacy.py --staged`：拦截敏感路径与敏感内容。
 - `ruff check --fix` + `ruff format`：Python lint 自动修复与格式化。
-- `prettier`：仅作用于当前 markdown；冻结的 `legacy/webui/` 不再自动改写。
+- `prettier`：仅作用于当前 Markdown 文档；已从仓库删除的旧 WebUI 不属于格式化范围。
 - 标准小工具：`check-yaml` / `check-toml` / `check-json` / `end-of-file-fixer` / `trailing-whitespace` / `mixed-line-ending`。
 
 修改约定（无论由谁改，都按此执行）：
@@ -156,6 +156,7 @@ pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 com
 - 新增 `pyproject.toml` 中的 dev 依赖前，在本节追加该依赖的用途；不要悄悄 `pip install` 一个工具就进 commit。
 - `pyproject.toml` 的 `app` extra 只包含 PyInstaller，用于把 API-only FastAPI 后端放入 SwiftUI `.app`；普通运行和测试不依赖它。
 - 新检查先放进 `make ci-local` 验证收益、稳定后再考虑晋升到 CI 或 pre-commit；默认单检查 < 30s。
+- `make release-check` 是发布专用重型闸门：在 `ci-local` 之外运行 Swift tests、一次 `.app` 构建、跨仓协议 conformance，并要求版本化人工使用记录已签收；不得放入日常 CI 或 pre-commit。
 - 修改本节列出的任何文件（CI / pre-commit / Makefile / privacy 脚本）时，同步检查本节是否需要更新；**不允许**文档与代码漂移。
 
 ## 发布前闸门

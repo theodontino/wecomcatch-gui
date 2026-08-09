@@ -7,6 +7,22 @@ from pathlib import Path
 
 from .paths import PROJECT_ROOT
 
+DEFAULT_API_PORT = 3210
+
+
+def api_port() -> int:
+    """Return the loopback port; overrides exist only for isolated local tests."""
+    raw_value = os.environ.get("WECOMCATCH_API_PORT", "").strip()
+    if not raw_value:
+        return DEFAULT_API_PORT
+    try:
+        port = int(raw_value)
+    except ValueError as error:
+        raise RuntimeError("WECOMCATCH_API_PORT must be an integer") from error
+    if port < 1024 or port > 65535:
+        raise RuntimeError("WECOMCATCH_API_PORT must be within 1024..65535")
+    return port
+
 
 def native_app_command() -> list[str]:
     """Return the native app command without invoking a browser or a shell."""
@@ -50,7 +66,7 @@ def run(open_browser: bool = True) -> int:
     uvicorn.run(
         create_app(),
         host="127.0.0.1",
-        port=3210,
+        port=api_port(),
         log_level="info",
         access_log=False,
         server_header=False,

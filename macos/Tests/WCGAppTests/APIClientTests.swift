@@ -27,8 +27,50 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(identity.service, "wecomcatch-gui")
         XCTAssertEqual(identity.apiVersion, "v1")
-        XCTAssertEqual(identity.appVersion, "0.6.0")
+        XCTAssertEqual(identity.appVersion, "0.6.1")
         XCTAssertEqual(identity.pid, 4242)
+    }
+
+    func testRunDoctorDecodesStructuredChecks() async throws {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (
+                    makeResponse(url: request.url!),
+                    #"{"token":"doctor-token"}"#.data(using: .utf8)!
+                )
+            }
+            XCTAssertTrue(path.hasSuffix("/api/v1/doctor/run"))
+            let body = """
+            {
+              "overallStatus":"attention",
+              "observedAt":"2026-08-10T00:00:00Z",
+              "checks":[{
+                "id":"exchange_protocol",
+                "title":"Student Track exchange v1",
+                "status":"warning",
+                "error":{
+                  "code":"exchange_not_initialized",
+                  "stage":"handoff",
+                  "scope":"system",
+                  "recoverable":true,
+                  "retryable":true,
+                  "recommendedAction":"publish_handoff_package",
+                  "cause":"exchange 尚未初始化",
+                  "nextStep":"首次发布后重新检查",
+                  "message":"exchange 尚未初始化"
+                }
+              }]
+            }
+            """.data(using: .utf8)!
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let report = try await APIClient(baseURL: testBaseURL).runDoctor()
+
+        XCTAssertEqual(report.overallStatus, "attention")
+        XCTAssertEqual(report.checks.first?.error?.stage, "handoff")
+        XCTAssertEqual(report.checks.first?.error?.recommendedAction, "publish_handoff_package")
     }
 
     func testSyncStartSendsExplicitScanMode() async throws {
@@ -336,7 +378,7 @@ final class APIClientTests: XCTestCase {
             _ = try await client.fetchOverview()
             XCTFail("应抛出 APIError")
         } catch let error as APIError {
-            if case let .httpError(_, message, code, retryable, scope) = error {
+            if case let .httpError(_, message, code, retryable, scope, _) = error {
                 XCTAssertEqual(message, "请求参数错误")
                 XCTAssertNil(code)
                 XCTAssertNil(retryable)
@@ -361,7 +403,7 @@ final class APIClientTests: XCTestCase {
             _ = try await client.fetchOverview()
             XCTFail("应抛出 APIError")
         } catch let error as APIError {
-            if case let .httpError(_, message, code, retryable, scope) = error {
+            if case let .httpError(_, message, code, retryable, scope, _) = error {
                 XCTAssertEqual(message, "已有任务在运行")
                 XCTAssertEqual(code, "pipeline_busy")
                 XCTAssertEqual(retryable, true)
@@ -374,13 +416,39 @@ final class APIClientTests: XCTestCase {
         }
     }
 
+    func testStructuredBackendGuidanceTakesPrecedence() {
+        let detail = OperationalError(
+            code: "accessibility_permission_required",
+            stage: "sync",
+            scope: "system",
+            recoverable: true,
+            retryable: false,
+            recommendedAction: "open_accessibility_settings",
+            cause: "后端统一原因",
+            nextStep: "后端统一下一步",
+            message: "权限缺失"
+        )
+        let description = APIError.httpError(
+            statusCode: 409,
+            message: "权限缺失",
+            code: detail.code,
+            retryable: detail.retryable,
+            scope: detail.scope,
+            detail: detail
+        ).errorDescription ?? ""
+
+        XCTAssertTrue(description.contains("后端统一原因"))
+        XCTAssertTrue(description.contains("后端统一下一步"))
+    }
+
     func testErrorResponseDescription() {
         let error = APIError.httpError(
             statusCode: 409,
             message: "已有任务在运行",
             code: "pipeline_busy",
             retryable: true,
-            scope: "system"
+            scope: "system",
+            detail: nil
         )
         let desc = error.errorDescription ?? ""
         XCTAssertTrue(desc.contains("已有长任务正在运行"))
@@ -399,7 +467,8 @@ final class APIClientTests: XCTestCase {
             message: "permission not granted for accessibility",
             code: "accessibility_permission_required",
             retryable: false,
-            scope: "system"
+            scope: "system",
+            detail: nil
         ).errorDescription ?? ""
         XCTAssertTrue(permission.contains("缺少 macOS 辅助功能权限"))
         XCTAssertTrue(permission.contains("系统设置 → 隐私与安全性 → 辅助功能"))
@@ -409,7 +478,8 @@ final class APIClientTests: XCTestCase {
             message: "Student Track roster API is not configured",
             code: nil,
             retryable: false,
-            scope: "system"
+            scope: "system",
+            detail: nil
         ).errorDescription ?? ""
         XCTAssertTrue(roster.contains("Student Track 花名册接口尚未启用"))
         XCTAssertTrue(roster.contains("设置 → ST 只读花名册"))
@@ -421,7 +491,8 @@ final class APIClientTests: XCTestCase {
             message: "虚构测试错误",
             code: "fixture_error",
             retryable: false,
-            scope: "item"
+            scope: "item",
+            detail: nil
         ).errorDescription ?? ""
         XCTAssertTrue(description.contains("虚构测试错误"))
         XCTAssertTrue(description.contains("错误码：fixture_error"))

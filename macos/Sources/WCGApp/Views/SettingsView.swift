@@ -1,6 +1,7 @@
 // SettingsView.swift - 设置与隐私页
 // 常用设置优先；主链模型和筛选规则默认收进“高级配置”。
 
+import AppKit
 import SwiftUI
 
 struct SettingsView: View {
@@ -66,6 +67,8 @@ struct SettingsView: View {
     @State private var saving: Bool = false
     @State private var exporting: Bool = false
     @State private var advancedExpanded: Bool = false
+    @State private var doctorReport: DoctorReport?
+    @State private var doctorRunning: Bool = false
 
     private let effortOptions = ["auto", "none", "low", "medium", "high"]
     private let locationOptions = ["cloud", "local"]
@@ -110,6 +113,7 @@ struct SettingsView: View {
                     auxiliaryModelCard
                     studentTrackCard
                     draftOperationsCard
+                    doctorCard
 
                     DisclosureGroup(isExpanded: $advancedExpanded) {
                         VStack(alignment: .leading, spacing: 16) {
@@ -149,6 +153,74 @@ struct SettingsView: View {
     }
 
     // MARK: - 卡片 1：附加工具模型
+
+    private var doctorCard: some View {
+        WCGCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    cardHeader(
+                        icon: "stethoscope",
+                        title: "系统检查",
+                        subtitle: "只检查企微、权限、本机后端、数据目录与 exchange 协议状态"
+                    )
+                    Spacer()
+                    if let report = doctorReport {
+                        Pill(text: doctorOverallLabel(report.overallStatus), tone: doctorOverallTone(report.overallStatus))
+                    }
+                    Button {
+                        Task { await runDoctor() }
+                    } label: {
+                        if doctorRunning {
+                            ProgressView().controlSize(.small)
+                            Text("检查中…")
+                        } else {
+                            Label("运行检查", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(doctorRunning)
+                }
+
+                if let report = doctorReport {
+                    Divider()
+                    ForEach(report.checks) { check in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Image(systemName: doctorStatusIcon(check.status))
+                                    .foregroundStyle(doctorStatusColor(check.status))
+                                Text(check.title).font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(doctorCheckLabel(check.status))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let error = check.error {
+                                if let cause = error.cause, !cause.isEmpty {
+                                    Text("原因：\(cause)").font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let nextStep = error.nextStep, !nextStep.isEmpty {
+                                    Text("下一步：\(nextStep)").font(.caption).foregroundStyle(.secondary)
+                                }
+                                if error.recommendedAction == "open_accessibility_settings" {
+                                    Button("打开辅助功能设置") { openAccessibilitySettings() }
+                                        .buttonStyle(.link)
+                                        .font(.caption)
+                                }
+                            }
+                        }
+                        if check.id != report.checks.last?.id { Divider() }
+                    }
+                    Text("检查不会扫描聊天正文、调用模型、写入 handoff 包或触发发送。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text("尚未运行。本机后端可用后点击“运行检查”获取可恢复问题与下一步操作。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
 
     private var auxiliaryModelCard: some View {
         WCGCard {
@@ -656,6 +728,56 @@ struct SettingsView: View {
         }
     }
 
+    private func doctorOverallLabel(_ value: String) -> String {
+        switch value {
+        case "healthy": "状态正常"
+        case "attention": "需要注意"
+        case "blocked": "存在阻塞"
+        default: value
+        }
+    }
+
+    private func doctorOverallTone(_ value: String) -> PillTone {
+        switch value {
+        case "healthy": .green
+        case "attention": .amber
+        case "blocked": .red
+        default: .neutral
+        }
+    }
+
+    private func doctorCheckLabel(_ value: String) -> String {
+        switch value {
+        case "pass": "通过"
+        case "warning": "注意"
+        case "fail": "阻塞"
+        default: value
+        }
+    }
+
+    private func doctorStatusIcon(_ value: String) -> String {
+        switch value {
+        case "pass": "checkmark.circle.fill"
+        case "warning": "exclamationmark.triangle.fill"
+        default: "xmark.octagon.fill"
+        }
+    }
+
+    private func doctorStatusColor(_ value: String) -> Color {
+        switch value {
+        case "pass": .green
+        case "warning": .orange
+        default: .red
+        }
+    }
+
+    private func openAccessibilitySettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func effortLabel(_ value: String) -> String {
         switch value {
         case "auto": "自动"
@@ -706,6 +828,22 @@ struct SettingsView: View {
         } catch {
             await MainActor.run {
                 loading = false
+                appModel.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    private func runDoctor() async {
+        await MainActor.run { doctorRunning = true }
+        do {
+            let report = try await appModel.apiClient.runDoctor()
+            await MainActor.run {
+                doctorReport = report
+                doctorRunning = false
+            }
+        } catch {
+            await MainActor.run {
+                doctorRunning = false
                 appModel.notify(error.localizedDescription)
             }
         }

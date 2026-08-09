@@ -10,6 +10,38 @@ struct BackendIdentity: Codable, Equatable {
     let pid: Int32
 }
 
+struct OperationalError: Codable, Equatable {
+    let code: String?
+    let stage: String?
+    let scope: String?
+    let recoverable: Bool?
+    let retryable: Bool?
+    let recommendedAction: String?
+    let cause: String?
+    let nextStep: String?
+    let message: String?
+}
+
+struct OperationalState: Codable, Equatable {
+    let status: String
+    let phase: String?
+    let progress: Int?
+    let error: OperationalError?
+}
+
+struct DoctorReport: Codable, Equatable {
+    let overallStatus: String
+    let observedAt: String
+    let checks: [DoctorCheck]
+}
+
+struct DoctorCheck: Codable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let status: String
+    let error: OperationalError?
+}
+
 // MARK: - 概览
 
 struct ScanRecommendation: Codable, Equatable {
@@ -140,6 +172,7 @@ struct TaskInfo: Codable {
     let result: TaskResult?
     let results: [TaskResultItem]?
     let failures: [TaskFailure]?
+    let operationalState: OperationalState?
 }
 
 /// TaskInfo 仅按关键字段判等：用于 onChange 检测任务列表整体状态变化，
@@ -167,6 +200,7 @@ extension TaskInfo: Equatable {
             && lhs.stopReason == rhs.stopReason
             && lhs.fullScanRecommended == rhs.fullScanRecommended
             && lhs.recommendationReasons == rhs.recommendationReasons
+            && lhs.operationalState == rhs.operationalState
     }
 }
 
@@ -581,6 +615,7 @@ struct TriageProgress: Codable {
     let archivedOnly: Int?
     let retiredArchived: Int?
     let delivered: Int?
+    let operationalState: OperationalState?
 }
 
 /// GET /api/v1/triage/incomplete 响应

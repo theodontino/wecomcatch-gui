@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from .operational import public_task
 from .paths import PROJECT_ROOT, RUNS_DIR
 
 _PERSISTED_TASK_FIELDS = (
@@ -82,7 +83,7 @@ class GuiTaskManager:
     def snapshot(self) -> list:
         with self._lock:
             return sorted(
-                [dict(item) for item in self._tasks.values()],
+                [public_task(item) for item in self._tasks.values()],
                 key=lambda item: item["startedAt"],
                 reverse=True,
             )[:20]
@@ -130,7 +131,7 @@ class GuiTaskManager:
             daemon=True,
         )
         thread.start()
-        return dict(task)
+        return public_task(task)
 
     def start_summary_task(
         self,
@@ -181,7 +182,7 @@ class GuiTaskManager:
             daemon=True,
         )
         thread.start()
-        return dict(task)
+        return public_task(task)
 
     def _run_cli_task(
         self,
@@ -702,6 +703,8 @@ class GuiTaskManager:
             self._emit_locked("task-removed", {"id": task_id})
 
     def _emit_locked(self, event_type: str, data: dict) -> None:
+        if event_type == "task":
+            data = public_task(data)
         self._sequence += 1
         self._events.append({"id": self._sequence, "type": event_type, "data": data})
         self._condition.notify_all()

@@ -767,6 +767,11 @@ final class APIClient {
         try await get("api/v1/settings")
     }
 
+    /// POST /api/v1/doctor/run — 只读系统诊断，不扫描聊天或调用外部服务。
+    func runDoctor() async throws -> DoctorReport {
+        try await post("api/v1/doctor/run")
+    }
+
     /// POST /api/v1/settings/operations — 独立版本化的企微受控操作授权。
     func saveDraftOperations(
         enabled: Bool,
@@ -921,21 +926,28 @@ private struct ExceptionSegmentIdsBody: Encodable {
 enum APIError: LocalizedError {
     case invalidResponse
     case draftSendStateViolation
-    case httpError(statusCode: Int, message: String?, code: String?, retryable: Bool?, scope: String?)
+    case httpError(
+        statusCode: Int,
+        message: String?,
+        code: String?,
+        retryable: Bool?,
+        scope: String?,
+        detail: OperationalError?
+    )
     case decodingError(Error)
 
     var code: String? {
-        guard case .httpError(_, _, let code, _, _) = self else { return nil }
+        guard case .httpError(_, _, let code, _, _, _) = self else { return nil }
         return code
     }
 
     var retryable: Bool {
-        guard case .httpError(_, _, _, let retryable, _) = self else { return false }
+        guard case .httpError(_, _, _, let retryable, _, _) = self else { return false }
         return retryable == true
     }
 
     var scope: String? {
-        guard case .httpError(_, _, _, _, let scope) = self else { return nil }
+        guard case .httpError(_, _, _, _, let scope, _) = self else { return nil }
         return scope
     }
 
@@ -953,13 +965,15 @@ enum APIError: LocalizedError {
                 cause: "接口没有明确确认 messageSent=false。",
                 recovery: "不要继续操作该草稿；完全退出并重开 WCG 后再试。"
             ).message
-        case .httpError(let statusCode, let message, let code, let retryable, let scope):
+        case .httpError(let statusCode, let message, let code, let retryable, let scope, let detail):
             return ErrorPresentation.message(
                 statusCode: statusCode,
                 code: code,
                 rawMessage: message,
                 retryable: retryable,
-                scope: scope
+                scope: scope,
+                structuredCause: detail?.cause,
+                structuredRecovery: detail?.nextStep
             )
         case .decodingError(let error):
             return ErrorGuidance(
@@ -973,20 +987,21 @@ enum APIError: LocalizedError {
     /// 从后端响应解析错误：统一处理 `{detail: "string"}` 与 `{detail: {code, ...}}`
     static func from(statusCode: Int, data: Data) -> APIError {
         guard let body = try? JSONDecoder().decode(ErrorBody.self, from: data) else {
-            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil, scope: nil)
+            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil, scope: nil, detail: nil)
         }
         switch body.detail {
         case .none:
-            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil, scope: nil)
+            return .httpError(statusCode: statusCode, message: nil, code: nil, retryable: nil, scope: nil, detail: nil)
         case .string(let message):
-            return .httpError(statusCode: statusCode, message: message, code: nil, retryable: nil, scope: nil)
+            return .httpError(statusCode: statusCode, message: message, code: nil, retryable: nil, scope: nil, detail: nil)
         case .object(let info):
             return .httpError(
                 statusCode: statusCode,
                 message: info.message,
                 code: info.code,
                 retryable: info.retryable,
-                scope: info.scope
+                scope: info.scope,
+                detail: info.operationalError
             )
         }
     }
@@ -1018,5 +1033,24 @@ enum APIError: LocalizedError {
         let retryable: Bool?
         let message: String?
         let runId: String?
+        let stage: String?
+        let recoverable: Bool?
+        let recommendedAction: String?
+        let cause: String?
+        let nextStep: String?
+
+        var operationalError: OperationalError {
+            OperationalError(
+                code: code,
+                stage: stage,
+                scope: scope,
+                recoverable: recoverable,
+                retryable: retryable,
+                recommendedAction: recommendedAction,
+                cause: cause,
+                nextStep: nextStep,
+                message: message
+            )
+        }
     }
 }

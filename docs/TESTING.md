@@ -49,7 +49,7 @@ XCTest 使用 `URLProtocol` 合成响应，不连接本机真实后端。扫描�
 
 ### 3. API-only 边界
 
-FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得重新出现活动 `web/`，`legacy/webui/` 不进入 CI 构建/测试、格式化、运行或打包链；仓库级隐私扫描仍可只读检查它。
+FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得重新出现活动 `web/` 或 `legacy/webui/`；历史 WebUI 只存在于 Git 历史，不进入 CI 构建/测试、格式化、运行或打包链。
 
 ### 4. 打包主流程烟测
 
@@ -112,6 +112,10 @@ CI 固定在项目声明的最低 Python 3.9 上运行 lint/tests/privacy，并�
 `swift test --package-path macos`。最低版本、Ruff `py39` 目标和 CI 解释器由版本一致性测试
 共同约束。发布前再运行打包烟测；不要恢复历史 Playwright 多视口矩阵，也不要连续重复
 相同重型测试。
+
+发布候选使用 `make release-check`，在日常 `ci-local` 之外只构建一次 `.app`、运行 Swift tests、
+调用协议仓库的 snapshot/conformance，并验证版本化实际使用记录已经全部签收。该重型目标不进入
+日常 CI 或 pre-commit；人工记录未完成时它必须在最后一步失败。
 
 ## 真实数据核对
 

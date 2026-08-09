@@ -15,8 +15,6 @@
 #   - ruff 与 markdown prettier 会自动修复，再 `git add` 一次即可
 #   - privacy 钩子只报告不修复
 
-exclude: ^legacy/webui/
-
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
@@ -27,24 +25,29 @@ repos:
         # config.example.json 是单行排版，prettier 不接管它
         exclude: ^config\.example\.json$
       - id: end-of-file-fixer
+        # 协议仓库生成的快照必须保持字节一致，不能由本仓钩子改写。
+        exclude: ^docs/contracts/
       - id: trailing-whitespace
       - id: mixed-line-ending
         args: [--fix=lf]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.9
+    rev: v0.16.0
     hooks:
       - id: ruff
+        files: ^(src|scripts)/.*\.py$
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
+        files: ^(src|scripts)/.*\.py$
 
   - repo: https://github.com/pre-commit/mirrors-prettier
-    rev: v3.3.3
+    # mirrors-prettier 的最后可用 tag；v3.3.3 从未在该镜像发布。
+    rev: v3.0.3
     hooks:
       - id: prettier
-        # WebUI 已冻结；只维护当前文档格式，避免改写历史快照。
+        # 只维护当前文档格式；历史 WebUI 已从源码树移除。
         files: ^(AGENTS\.md|README\.md|docs/.*\.md)$
-        additional_dependencies: []
+        additional_dependencies: [prettier@3.3.3]
 
   - repo: local
     hooks:
