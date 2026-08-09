@@ -16,15 +16,19 @@ struct ConversationsView: View {
         draftInsertionEnabled: false,
         draftAuthorizationVersion: nil,
         draftAuthorizedAt: nil,
-        messageSendingEnabled: false
+        messageSendingEnabled: false,
+        restoreUnreadEnabled: false,
+        restoreUnreadAuthorizationVersion: nil,
+        restoreUnreadAuthorizedAt: nil
     )
     @State private var draft: String = ""
     @State private var draftBusy: Bool = false
     @State private var requiresCurrentSelection: Bool = false
+    @State private var eventRefreshTask: Task<Void, Never>?
 
     private var filtered: [Conversation] {
-        guard !query.isEmpty else { return conversations }
-        let lowered = query.lowercased()
+        let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowered.isEmpty else { return conversations }
         return conversations.filter { item in
             let title = (item.title ?? "").lowercased()
             let subtitle = (item.subtitle ?? "").lowercased()
@@ -39,7 +43,7 @@ struct ConversationsView: View {
                 PageHeader(
                     eyebrow: "证据库",
                     title: "已归档会话",
-                    description: "浏览本机保存的会话与消息证据；正文不会进入运行日志。"
+                    description: "浏览本机保存的会话与消息证据；每完成一个会话或任务进入新状态时自动更新。"
                 )
             }
             .padding(24)
@@ -75,10 +79,13 @@ struct ConversationsView: View {
                     List(selection: Binding(
                         get: { selected },
                         set: { newValue in
+                            guard selected?.id != newValue?.id else { return }
+                            selected = newValue
                             if let conversation = newValue {
                                 Task { await openConversation(conversation) }
+                            } else {
+                                clearSelectionState()
                             }
-                            selected = newValue
                         }
                     )) {
                         ForEach(filtered, id: \.id) { conversation in
@@ -121,12 +128,38 @@ struct ConversationsView: View {
             async let settingsTask: Void = loadOperations()
             _ = await (conversationsTask, settingsTask)
         }
+        .onChange(of: filtered.map(\.id)) { _, visibleIDs in
+            guard ConversationSelectionPolicy.shouldClear(
+                selectedID: selected?.id,
+                visibleIDs: visibleIDs
+            ) else { return }
+            selected = nil
+            clearSelectionState()
+        }
+        .onChange(of: appModel.backgroundTasks) { oldTasks, newTasks in
+            guard ConversationRefreshPolicy.shouldRefreshAfterSync(
+                oldTasks: oldTasks,
+                newTasks: newTasks
+            ) else { return }
+            // 由任务进度事件驱动：每完成一个会话或进入新状态时拉取一次列表。
+            // 没有独立计时器，也不会按固定间隔轮询会话接口。
+            eventRefreshTask?.cancel()
+            eventRefreshTask = Task { await loadConversations() }
+        }
+        .onDisappear { eventRefreshTask?.cancel() }
     }
 
     /// 加载会话列表
     private func loadConversations() async {
         do {
-            conversations = try await appModel.apiClient.fetchConversations(limit: 250, offset: 0)
+            let refreshed = try await appModel.apiClient.fetchConversations(limit: 250, offset: 0)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                conversations = refreshed
+                if let selectedID = selected?.id {
+                    selected = refreshed.first(where: { $0.id == selectedID })
+                }
+            }
         } catch {
             // 静默失败：列表为空已能提示
         }
@@ -143,14 +176,23 @@ struct ConversationsView: View {
         do {
             let result = try await appModel.apiClient.fetchMessages(conversationId: conversation.id, limit: 300)
             await MainActor.run {
+                guard selected?.id == conversation.id else { return }
                 messages = result
                 loadingMessages = false
             }
         } catch {
             await MainActor.run {
+                guard selected?.id == conversation.id else { return }
                 loadingMessages = false
             }
         }
+    }
+
+    private func clearSelectionState() {
+        messages = []
+        draft = ""
+        loadingMessages = false
+        requiresCurrentSelection = false
     }
 
     private func loadOperations() async {
@@ -197,6 +239,33 @@ struct ConversationsView: View {
                 appModel.notify(error.localizedDescription)
             }
         }
+    }
+}
+
+enum ConversationSelectionPolicy {
+    static func shouldClear(selectedID: String?, visibleIDs: [String]) -> Bool {
+        guard let selectedID else { return false }
+        return !visibleIDs.contains(selectedID)
+    }
+}
+
+enum ConversationRefreshPolicy {
+    static func shouldRefreshAfterSync(oldTasks: [TaskInfo], newTasks: [TaskInfo]) -> Bool {
+        for newTask in newTasks where newTask.command == "sync-start" {
+            guard let oldTask = oldTasks.first(where: { $0.id == newTask.id }) else {
+                return true
+            }
+            if newTask.status != oldTask.status || newTask.phase != oldTask.phase {
+                return true
+            }
+            if (newTask.completedCount ?? 0) != (oldTask.completedCount ?? 0) {
+                return true
+            }
+            if (newTask.failedCount ?? 0) != (oldTask.failedCount ?? 0) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -681,7 +750,10 @@ private struct ConversationRow: View {
             }
             Spacer()
             if let status = conversation.archiveStatus {
-                Pill(text: status, tone: .neutral)
+                Pill(
+                    text: pipelineStatusLabels[status] ?? status,
+                    tone: archiveStatusTone(status)
+                )
             }
         }
         .padding(.vertical, 4)
@@ -757,6 +829,8 @@ private struct MessagePane: View {
                     Text("\(draft.count) / 5000 · 已有企微草稿不会被覆盖")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 TextEditor(text: $draft)
                     .frame(minHeight: 64, maxHeight: 96)
@@ -782,11 +856,12 @@ private struct MessagePane: View {
                     )
                 }
 
-                HStack {
+                HStack(alignment: .center, spacing: 12) {
                     Text("只填入空白输入框，最终发送仍由你在企微完成。")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                    Spacer()
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
                     Button {
                         onFill(requiresCurrentSelection)
                     } label: {
@@ -797,6 +872,7 @@ private struct MessagePane: View {
                     .buttonStyle(.borderedProminent)
                     .tint(requiresCurrentSelection ? .orange : .accentColor)
                     .disabled(!draftEnabled || draftBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fixedSize()
                 }
             }
             .padding(12)
@@ -815,7 +891,9 @@ private struct MessageRow: View {
     }
 
     private var timeLabel: String {
-        if let sentAt = message.sentAt, !sentAt.isEmpty { return sentAt }
+        if let sentAt = message.sentAt, !sentAt.isEmpty {
+            return String(sentAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
+        }
         if let timeContext = message.timeContext, !timeContext.isEmpty { return timeContext }
         return "时间未解析"
     }
@@ -828,13 +906,18 @@ private struct MessageRow: View {
                 Text(timeLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             Text(message.content ?? "(无正文)")
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
             Text("证据 ID · \(message.id)")
                 .font(.caption2.monospaced())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(message.id)
         }
         .padding(10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 8))

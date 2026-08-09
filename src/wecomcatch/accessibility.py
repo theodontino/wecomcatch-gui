@@ -5,6 +5,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+from .native_helpers import packaged_native_helper
 from .paths import BUILD_DIR, DIAGNOSTICS_DIR, PROJECT_ROOT, ensure_layout
 
 NATIVE_SOURCE = PROJECT_ROOT / "native" / "AXDump.m"
@@ -12,6 +13,10 @@ NATIVE_BINARY = BUILD_DIR / "axdump"
 
 
 def build_native_tool() -> Path:
+    packaged = packaged_native_helper("axdump")
+    if packaged is not None:
+        return packaged
+
     ensure_layout()
     needs_build = (
         not NATIVE_BINARY.exists() or NATIVE_SOURCE.stat().st_mtime > NATIVE_BINARY.stat().st_mtime
@@ -95,6 +100,7 @@ def inspect_conversation_scan(
     application_names: list,
     settle_seconds: float = 0.08,
     overlap_rows: int = 2,
+    max_rows: int = None,
 ) -> tuple[Path, dict]:
     from .navigation import scan_conversation_rows
 
@@ -103,6 +109,7 @@ def inspect_conversation_scan(
         application_names,
         settle_seconds=settle_seconds,
         overlap_rows=overlap_rows,
+        max_rows=max_rows,
     )
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output_path = DIAGNOSTICS_DIR / f"conversation-scan-{timestamp}.json"

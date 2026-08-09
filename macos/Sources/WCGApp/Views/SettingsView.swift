@@ -1,5 +1,5 @@
 // SettingsView.swift - 设置与隐私页
-// 7 张卡片：附加工具模型 / 主链模型 / 会话黑白名单 / ST 花名册 / ST 白名单 / 草稿授权 / 隐私
+// 常用设置优先；主链模型和筛选规则默认收进“高级配置”。
 
 import SwiftUI
 
@@ -52,6 +52,11 @@ struct SettingsView: View {
     @State private var draftAuthorizationVersion: String = ""
     @State private var draftAuthorizedAt: String = ""
     @State private var acknowledgeNoSendBoundary: Bool = false
+    @State private var restoreUnreadEnabled: Bool = false
+    @State private var savedRestoreUnreadEnabled: Bool = false
+    @State private var restoreUnreadAuthorizationVersion: String = ""
+    @State private var restoreUnreadAuthorizedAt: String = ""
+    @State private var acknowledgeRestoreUnreadBoundary: Bool = false
 
     // 卡片 7：隐私
     @State private var retentionDays: String = ""
@@ -60,6 +65,7 @@ struct SettingsView: View {
 
     @State private var saving: Bool = false
     @State private var exporting: Bool = false
+    @State private var advancedExpanded: Bool = false
 
     private let effortOptions = ["auto", "none", "low", "medium", "high"]
     private let locationOptions = ["cloud", "local"]
@@ -81,7 +87,7 @@ struct SettingsView: View {
                                 ProgressView().controlSize(.small).tint(.white)
                                 Text("保存中…")
                             } else {
-                                Text("保存设置")
+                                Text("保存模型与隐私")
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -97,19 +103,41 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity)
                     .padding(40)
                 } else {
-                    // 卡片 1：附加工具模型
+                    settingsSectionHeader(
+                        title: "常用设置",
+                        subtitle: "附加工具、Student Track 与受控草稿能力"
+                    )
                     auxiliaryModelCard
-                    // 卡片 2：主链模型
-                    mainModelCard
-                    // 卡片 3：会话黑白名单
-                    conversationPolicyCard
-                    // 卡片 4：ST 只读花名册
                     studentTrackCard
-                    // 卡片 5：ST 花名册白名单
-                    rosterPolicyCard
-                    // 卡片 6：受控草稿操作
                     draftOperationsCard
-                    // 卡片 7：隐私
+
+                    DisclosureGroup(isExpanded: $advancedExpanded) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            mainModelCard
+                            conversationPolicyCard
+                            rosterPolicyCard
+                        }
+                        .padding(.top, 14)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "slider.horizontal.3")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("高级配置")
+                                    .font(.headline)
+                                Text("主链模型、会话范围与自动绑定策略")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .glassBackground(cornerRadius: 12)
+
+                    settingsSectionHeader(
+                        title: "数据管理",
+                        subtitle: "保留、导出与删除本机附加数据"
+                    )
                     privacyCard
                 }
             }
@@ -143,7 +171,7 @@ struct SettingsView: View {
                 HStack(spacing: 16) {
                     labeledField("推理力度") {
                         Picker("推理力度", selection: $reasoningEffort) {
-                            ForEach(effortOptions, id: \.self) { Text($0).tag($0) }
+                            ForEach(effortOptions, id: \.self) { Text(effortLabel($0)).tag($0) }
                         }
                         .pickerStyle(.menu)
                     }
@@ -237,13 +265,13 @@ struct SettingsView: View {
                     HStack(spacing: 16) {
                         labeledField("位置") {
                             Picker("位置", selection: $profileLocation) {
-                                ForEach(locationOptions, id: \.self) { Text($0).tag($0) }
+                                ForEach(locationOptions, id: \.self) { Text(locationLabel($0)).tag($0) }
                             }
                             .pickerStyle(.menu)
                         }
                         labeledField("推理力度") {
                             Picker("推理力度", selection: $profileReasoningEffort) {
-                                ForEach(effortOptions, id: \.self) { Text($0).tag($0) }
+                                ForEach(effortOptions, id: \.self) { Text(effortLabel($0)).tag($0) }
                             }
                             .pickerStyle(.menu)
                         }
@@ -276,7 +304,7 @@ struct SettingsView: View {
 
                 labeledField("模式") {
                     Picker("模式", selection: $policyMode) {
-                        ForEach(modeOptions, id: \.self) { Text($0).tag($0) }
+                        ForEach(modeOptions, id: \.self) { Text(modeLabel($0)).tag($0) }
                     }
                     .pickerStyle(.segmented)
                 }
@@ -386,7 +414,7 @@ struct SettingsView: View {
 
                 labeledField("绑定模式") {
                     Picker("绑定模式", selection: $bindingMode) {
-                        ForEach(bindingOptions, id: \.self) { Text($0).tag($0) }
+                        ForEach(bindingOptions, id: \.self) { Text(bindingLabel($0)).tag($0) }
                     }
                     .pickerStyle(.segmented)
                 }
@@ -440,17 +468,6 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button {
-                        Task { await saveDraftOperations() }
-                    } label: {
-                        Text("保存草稿授权")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(
-                        saving || (draftInsertionEnabled
-                            && draftAuthorizationVersion.isEmpty
-                            && !acknowledgeNoSendBoundary)
-                    )
                 }
 
                 if !draftAuthorizedAt.isEmpty {
@@ -458,8 +475,85 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
+
+                Divider().padding(.vertical, 4)
+
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "envelope.badge")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("扫描后恢复未读")
+                            .font(.subheadline.weight(.semibold))
+                        Text("仅对扫描开始时未读、且本次归档实际触碰过的会话恢复未读标记；恢复失败不会重跑整批。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle("启用扫描后未读恢复", isOn: $restoreUnreadEnabled)
+
+                if restoreUnreadAuthorizationVersion.isEmpty && restoreUnreadEnabled {
+                    Toggle(
+                        "我允许 WCG 在企微中调用“标为未读”；此能力不发送消息",
+                        isOn: $acknowledgeRestoreUnreadBoundary
+                    )
+                    .toggleStyle(.checkbox)
+                }
+
+                HStack(spacing: 10) {
+                    Pill(
+                        text: restoreUnreadHasUnsavedChanges
+                            ? "未读恢复更改未保存"
+                            : restoreUnreadEnabled ? "未读恢复已启用" : "未读恢复已关闭",
+                        tone: restoreUnreadHasUnsavedChanges
+                            ? .amber
+                            : restoreUnreadEnabled ? .green : .neutral
+                    )
+                    if !restoreUnreadAuthorizationVersion.isEmpty {
+                        Text("授权版本 \(restoreUnreadAuthorizationVersion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if !restoreUnreadAuthorizedAt.isEmpty {
+                    Text("首次授权时间：\(restoreUnreadAuthorizedAt)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                if restoreUnreadHasUnsavedChanges {
+                    Text(
+                        savedRestoreUnreadEnabled
+                            ? "尚未保存；下一次同步仍会执行未读恢复。"
+                            : "尚未保存；下一次同步仍不会执行未读恢复。"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                }
+
+                Button {
+                    Task { await saveDraftOperations() }
+                } label: {
+                    Text("保存企微操作授权")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    saving
+                        || (draftInsertionEnabled
+                            && draftAuthorizationVersion.isEmpty
+                            && !acknowledgeNoSendBoundary)
+                        || (restoreUnreadEnabled
+                            && restoreUnreadAuthorizationVersion.isEmpty
+                            && !acknowledgeRestoreUnreadBoundary)
+                )
             }
         }
+    }
+
+    private var restoreUnreadHasUnsavedChanges: Bool {
+        restoreUnreadEnabled != savedRestoreUnreadEnabled
     }
 
     // MARK: - 卡片 7：隐私
@@ -497,7 +591,7 @@ struct SettingsView: View {
                         ProgressView().controlSize(.small)
                         Text("导出中…")
                     } else {
-                        Text("导出 WCC 数据")
+                        Text("导出 WCG 数据")
                     }
                 }
                 .buttonStyle(.bordered)
@@ -549,6 +643,51 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label).font(.caption).foregroundStyle(.secondary)
             content()
+        }
+    }
+
+    private func settingsSectionHeader(title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.title3.bold())
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func effortLabel(_ value: String) -> String {
+        switch value {
+        case "auto": "自动"
+        case "none": "不指定"
+        case "low": "低"
+        case "medium": "中"
+        case "high": "高"
+        default: value
+        }
+    }
+
+    private func locationLabel(_ value: String) -> String {
+        switch value {
+        case "cloud": "云端"
+        case "local": "本机"
+        default: value
+        }
+    }
+
+    private func modeLabel(_ value: String) -> String {
+        switch value {
+        case "all_except_denylist": "除排除项外全部"
+        case "allowlist_only": "仅允许列表"
+        default: value
+        }
+    }
+
+    private func bindingLabel(_ value: String) -> String {
+        switch value {
+        case "suggest": "仅建议，由教师确认"
+        case "auto_exact": "仅精确匹配时自动绑定"
+        default: value
         }
     }
 
@@ -611,6 +750,12 @@ struct SettingsView: View {
         draftAuthorizationVersion = response.operations?.draftAuthorizationVersion ?? ""
         draftAuthorizedAt = response.operations?.draftAuthorizedAt ?? ""
         acknowledgeNoSendBoundary = false
+        restoreUnreadEnabled = response.operations?.restoreUnreadEnabled ?? false
+        savedRestoreUnreadEnabled = restoreUnreadEnabled
+        restoreUnreadAuthorizationVersion =
+            response.operations?.restoreUnreadAuthorizationVersion ?? ""
+        restoreUnreadAuthorizedAt = response.operations?.restoreUnreadAuthorizedAt ?? ""
+        acknowledgeRestoreUnreadBoundary = false
         // 卡片 7
         retentionDays = String(response.privacy?.retentionDays ?? 90)
         noticeRead = response.privacy?.noticeRead ?? false
@@ -770,12 +915,15 @@ struct SettingsView: View {
         do {
             _ = try await appModel.apiClient.saveDraftOperations(
                 enabled: draftInsertionEnabled,
-                acknowledgeNoSendBoundary: acknowledgeNoSendBoundary
+                acknowledgeNoSendBoundary: acknowledgeNoSendBoundary,
+                restoreUnreadEnabled: restoreUnreadEnabled,
+                acknowledgeRestoreUnreadBoundary: acknowledgeRestoreUnreadBoundary
             )
             await MainActor.run {
                 saving = false
                 acknowledgeNoSendBoundary = false
-                appModel.notify(draftInsertionEnabled ? "草稿填入已启用；不包含发送能力" : "草稿填入已关闭")
+                acknowledgeRestoreUnreadBoundary = false
+                appModel.notify("企微受控操作设置已保存；所有能力均不包含发送")
             }
             await loadSettings()
         } catch {

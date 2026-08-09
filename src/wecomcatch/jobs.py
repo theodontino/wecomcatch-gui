@@ -134,6 +134,24 @@ def unfinished_target_ids(meta: dict = None) -> list:
     return [conversation_id for conversation_id in target_ids if conversation_id not in completed]
 
 
+def unstarted_target_ids(meta: dict = None) -> list:
+    """Return target ids that the previous worker never reached before stopping."""
+    meta = meta or _read_json(ACTIVE_JOB_PATH)
+    if not meta or meta.get("mode") != "sync" or not meta.get("target_file"):
+        return []
+    target_payload = _read_json(Path(meta["target_file"])) or {}
+    target_ids = target_payload.get("conversation_ids") or []
+    report = _latest_batch_report(meta)
+    if not report:
+        return list(dict.fromkeys(target_ids))
+    attempted = {
+        task.get("conversation_id")
+        for task in report["payload"].get("tasks") or []
+        if task.get("conversation_id")
+    }
+    return [conversation_id for conversation_id in target_ids if conversation_id not in attempted]
+
+
 def _summarize_report(report: dict) -> dict:
     if not report:
         return {

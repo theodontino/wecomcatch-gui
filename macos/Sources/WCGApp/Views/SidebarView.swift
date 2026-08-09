@@ -61,7 +61,7 @@ struct SidebarView: View {
         case .running: .green
         case .stopped: .red
         case .error: .orange
-        case .unknown: .gray
+        case .unknown, .recovering: .gray
         }
     }
 }

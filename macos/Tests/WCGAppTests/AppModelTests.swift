@@ -4,6 +4,36 @@
 import XCTest
 @testable import WCGApp
 
+private final class MockBackendController: BackendProcessControlling, @unchecked Sendable {
+    var unexpectedExitHandler: (@Sendable () -> Void)?
+    var startResult: BackendLaunchResult
+    var conflictResult: BackendLaunchResult
+    private(set) var stopCount = 0
+    private(set) var startCount = 0
+    private(set) var adoptedPIDs: [Int32] = []
+
+    init(
+        startResult: BackendLaunchResult,
+        conflictResult: BackendLaunchResult? = nil
+    ) {
+        self.startResult = startResult
+        self.conflictResult = conflictResult ?? startResult
+    }
+
+    func startBundledBackend() -> BackendLaunchResult {
+        startCount += 1
+        return startResult
+    }
+    func adoptExistingBackend(pid: Int32) -> Bool {
+        adoptedPIDs.append(pid)
+        return true
+    }
+    func terminateConflictAndRestart(_ conflict: BackendConflict) -> BackendLaunchResult {
+        conflictResult
+    }
+    func stop() { stopCount += 1 }
+}
+
 final class AppModelTests: XCTestCase {
 
     func testAPIBaseURLCanUseAlternateLoopbackPortForIsolatedSmokeTests() {
@@ -38,6 +68,10 @@ final class AppModelTests: XCTestCase {
         // 后端在线时 backendStatus = .running，lastOverview 非空
         MockURLProtocol.handler = { request in
             let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/runtime/identity") {
+                let body = sampleBackendIdentityJSON.data(using: .utf8)!
+                return (makeResponse(url: request.url!), body)
+            }
             if path.hasSuffix("/api/v1/overview") {
                 let body = sampleOverviewJSON.data(using: .utf8)!
                 return (makeResponse(url: request.url!), body)
@@ -47,13 +81,19 @@ final class AppModelTests: XCTestCase {
             return (makeResponse(url: request.url!, statusCode: 404), body)
         }
 
-        let appModel = AppModel()
+        let controller = MockBackendController(
+            startResult: .failed(
+                BackendIssue(code: .backendLaunchFailed, message: "不应启动")
+            )
+        )
+        let appModel = AppModel(backendController: controller)
         await appModel.probeBackend()
 
         XCTAssertEqual(appModel.backendStatus, .running, "后端在线时应为 .running")
         XCTAssertNotNil(appModel.lastOverview, "在线时应填充 lastOverview")
         XCTAssertEqual(appModel.lastOverview?.conversations, 17)
         XCTAssertEqual(appModel.lastOverview?.pendingTriage, 3)
+        XCTAssertEqual(controller.adoptedPIDs, [4242])
     }
 
     @MainActor
@@ -91,10 +131,74 @@ final class AppModelTests: XCTestCase {
             return (makeResponse(url: request.url!, statusCode: 500), body)
         }
 
-        let appModel = AppModel()
+        let controller = MockBackendController(
+            startResult: .failed(
+                BackendIssue(code: .backendLaunchFailed, message: "无法启动 WCG 本机服务")
+            )
+        )
+        let appModel = AppModel(backendController: controller)
         await appModel.probeBackend()
 
         XCTAssertEqual(appModel.backendStatus, .error, "500 错误应为 .error")
+    }
+
+    @MainActor
+    func testProbeBackendSurfacesUnknownPortConflict() async {
+        MockURLProtocol.handler = { _ in throw URLError(.cannotConnectToHost) }
+        let conflict = BackendConflict(pid: 4321, processName: "LocalServer", verifiedWCG: false)
+        let controller = MockBackendController(startResult: .conflict(conflict))
+        let appModel = AppModel(backendController: controller)
+
+        await appModel.probeBackend()
+
+        XCTAssertEqual(appModel.backendStatus, .error)
+        XCTAssertEqual(appModel.backendConflict, conflict)
+        XCTAssertNil(appModel.backendIssue)
+    }
+
+    @MainActor
+    func testConflictResolutionClearsStaleConflictWhenRestartFails() async {
+        MockURLProtocol.handler = { _ in throw URLError(.cannotConnectToHost) }
+        let conflict = BackendConflict(pid: 4321, processName: "LocalServer", verifiedWCG: false)
+        let issue = BackendIssue(code: .backendLaunchFailed, message: "无法启动 WCG 本机服务")
+        let controller = MockBackendController(
+            startResult: .conflict(conflict),
+            conflictResult: .failed(issue)
+        )
+        let appModel = AppModel(backendController: controller)
+        await appModel.probeBackend()
+
+        await appModel.resolveBackendConflict()
+
+        XCTAssertNil(appModel.backendConflict)
+        XCTAssertEqual(appModel.backendIssue, issue)
+        XCTAssertEqual(appModel.backendStatus, .error)
+    }
+
+    @MainActor
+    func testUnexpectedExitAttemptsOneAutomaticRecovery() async {
+        let issue = BackendIssue(code: .backendLaunchFailed, message: "无法启动 WCG 本机服务")
+        let controller = MockBackendController(startResult: .failed(issue))
+        let appModel = AppModel(backendController: controller)
+        appModel.backendStatus = .running
+
+        controller.unexpectedExitHandler?()
+        for _ in 0..<20 where appModel.backendStatus != .error {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(controller.startCount, 1)
+        XCTAssertEqual(appModel.backendStatus, .error)
+        XCTAssertEqual(appModel.backendIssue, issue)
+
+        appModel.backendStatus = .running
+        controller.unexpectedExitHandler?()
+        for _ in 0..<20 where appModel.backendStatus != .error {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(controller.startCount, 1, "第二次异常退出不应形成重启循环")
+        XCTAssertEqual(appModel.backendIssue?.code, .backendExited)
     }
 
     // MARK: - notify
@@ -176,6 +280,45 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(appModel.backgroundTasks[0].command, "scan")
         XCTAssertEqual(appModel.backgroundTasks[1].id, "task-fixture-2")
         XCTAssertEqual(appModel.backgroundTasks[1].command, "summarize-batch")
+        XCTAssertFalse(appModel.dashboardSupplementStatus.triageLoaded)
+        XCTAssertFalse(appModel.dashboardSupplementStatus.handoffLoaded)
+        XCTAssertFalse(appModel.dashboardSupplementStatus.exceptionsLoaded)
+    }
+
+    @MainActor
+    func testRefreshDashboardMarksSupplementalMetricsOnlyAfterSuccessfulResponses() async throws {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let body: Data
+            switch path {
+            case let value where value.hasSuffix("/api/v1/overview"):
+                body = sampleOverviewJSON.data(using: .utf8)!
+            case let value where value.hasSuffix("/api/v1/triage/progress"):
+                body = #"{"sourceId":"source-fictional","pendingTriage":5}"#.data(using: .utf8)!
+            case let value where value.hasSuffix("/api/v1/handoff"):
+                body = #"{"root":"/tmp/wcg-fictional-exchange","readyCount":4,"publishedCount":9,"readyItems":[],"packages":[],"revisionCandidates":[]}"#.data(using: .utf8)!
+            case let value where value.hasSuffix("/api/v1/exceptions"):
+                body = #"{"scope":"open","category":null,"counts":{},"total":2,"items":[],"categories":[],"labels":{}}"#.data(using: .utf8)!
+            default:
+                body = #"{"detail":"not found"}"#.data(using: .utf8)!
+                return (makeResponse(url: request.url!, statusCode: 404), body)
+            }
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let appModel = AppModel()
+        try await appModel.refreshDashboard()
+
+        XCTAssertEqual(appModel.lastOverview?.pendingTriage, 5)
+        XCTAssertEqual(appModel.lastOverview?.pendingHandoff, 4)
+        XCTAssertEqual(appModel.lastOverview?.messagePackages, 9)
+        XCTAssertEqual(appModel.lastOverview?.openExceptions, 2)
+        XCTAssertEqual(
+            appModel.dashboardSupplementStatus,
+            DashboardSupplementStatus(triageLoaded: true, handoffLoaded: true, exceptionsLoaded: true)
+        )
+        XCTAssertEqual(appModel.dashboardContext.sourceID, "source-fictional")
+        XCTAssertEqual(appModel.dashboardContext.handoffRoot, "/tmp/wcg-fictional-exchange")
     }
 
     @MainActor
@@ -210,6 +353,62 @@ final class AppModelTests: XCTestCase {
         // 连接失败时应保留原 backgroundTasks
         XCTAssertEqual(appModel.backgroundTasks.count, 1)
         XCTAssertEqual(appModel.backgroundTasks[0].id, "task-test-001")
+    }
+
+    @MainActor
+    func testStalledActiveTaskReconcilesFromOverviewWithoutPermanentPolling() async {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/events") {
+                throw URLError(.networkConnectionLost)
+            }
+            guard path.hasSuffix("/api/v1/overview") else {
+                return (
+                    makeResponse(url: request.url!, statusCode: 404),
+                    #"{"detail":"not found"}"#.data(using: .utf8)!
+                )
+            }
+            let overviewCount = MockURLProtocol.receivedRequests.filter {
+                $0.url?.path.hasSuffix("/api/v1/overview") == true
+            }.count
+            let task = overviewCount == 1
+                ? #"{"id":"task-watchdog","command":"sync-start","status":"running","phase":"归档进行中 5/20","progress":30,"completedCount":5,"failedCount":0}"#
+                : #"{"id":"task-watchdog","command":"sync-start","status":"complete","phase":"complete","progress":100,"completedCount":20,"failedCount":0}"#
+            let body = """
+            {
+              "archive":{"conversations":{},"messages":0},
+              "candidates":{},
+              "sync":{},
+              "tasks":[\(task)]
+            }
+            """.data(using: .utf8)!
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let appModel = AppModel(activeTaskWatchdogDelayNanoseconds: 30_000_000)
+        let initialRefresh = await appModel.refreshBackgroundTasks()
+        XCTAssertTrue(initialRefresh)
+        XCTAssertEqual(appModel.backgroundTasks.first?.status, "running")
+
+        let expectation = XCTestExpectation(description: "静默任务由 watchdog 校准到终态")
+        let checker = Task {
+            for _ in 0..<100 {
+                if appModel.backgroundTasks.first?.status == "complete" {
+                    expectation.fulfill()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        await fulfillment(of: [expectation], timeout: 2)
+        checker.cancel()
+
+        XCTAssertGreaterThanOrEqual(
+            MockURLProtocol.receivedRequests.filter {
+                $0.url?.path.hasSuffix("/api/v1/overview") == true
+            }.count,
+            2
+        )
     }
 
     // MARK: - handleServerEvent
@@ -254,6 +453,45 @@ final class AppModelTests: XCTestCase {
 
         XCTAssertEqual(appModel.backgroundTasks.first?.id, "task-sse-new")
         XCTAssertEqual(appModel.backgroundTasks.first?.command, "scan")
+    }
+
+    @MainActor
+    func testHandleServerEventRemovesExpiredTask() async throws {
+        let initialTask = try JSONDecoder().decode(
+            TaskInfo.self,
+            from: sampleTaskJSON.data(using: .utf8)!
+        )
+        let sseBody = """
+        id: 1
+        event: task-removed
+        data: {"id":"task-test-001"}
+
+        """
+        MockURLProtocol.handler = { request in
+            if request.url?.path.hasSuffix("/api/v1/events") == true {
+                return (makeResponse(url: request.url!), sseBody.data(using: .utf8)!)
+            }
+            throw URLError(.resourceUnavailable)
+        }
+
+        let appModel = AppModel()
+        appModel.backgroundTasks = [initialTask]
+        appModel.startEventListener()
+
+        let expectation = XCTestExpectation(description: "expired task removed")
+        let checker = Task {
+            for _ in 0..<100 {
+                if appModel.backgroundTasks.isEmpty {
+                    expectation.fulfill()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+        await fulfillment(of: [expectation], timeout: 3)
+        checker.cancel()
+
+        XCTAssertTrue(appModel.backgroundTasks.isEmpty)
     }
 
     @MainActor
@@ -475,6 +713,7 @@ final class AppModelTests: XCTestCase {
 
     func testBackendStatusLabels() {
         XCTAssertEqual(BackendStatus.unknown.label, "正在连接…")
+        XCTAssertEqual(BackendStatus.recovering.label, "正在恢复…")
         XCTAssertEqual(BackendStatus.running.label, "已连接")
         XCTAssertEqual(BackendStatus.stopped.label, "未启动")
         XCTAssertEqual(BackendStatus.error.label, "连接异常")
@@ -483,6 +722,7 @@ final class AppModelTests: XCTestCase {
     func testBackendStatusIsOnline() {
         XCTAssertTrue(BackendStatus.running.isOnline)
         XCTAssertFalse(BackendStatus.unknown.isOnline)
+        XCTAssertFalse(BackendStatus.recovering.isOnline)
         XCTAssertFalse(BackendStatus.stopped.isOnline)
         XCTAssertFalse(BackendStatus.error.isOnline)
     }

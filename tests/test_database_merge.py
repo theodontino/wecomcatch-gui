@@ -1,6 +1,7 @@
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -706,6 +707,106 @@ class NewModelTest(unittest.TestCase):
             report = database.detect_and_mark_stale("different-scan")
 
             self.assertEqual(0, report["marked_count"])
+
+    def test_archives_completed_conversation_after_five_missing_scans_and_thirty_days(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            candidate = {
+                "id": "ax-unseen",
+                "title": "Old family",
+                "subtitle": "old",
+                "identity_hint": "old family\\0one",
+                "row_index": 12,
+                "archive_filter": {"excluded": False},
+            }
+            database.record_scan([candidate], "scan-baseline")
+            database.set_conversation_status("ax-unseen", "complete")
+            with database.connect() as connection:
+                connection.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id=?",
+                    ("2026-01-01T00:00:00+00:00", "scan-baseline"),
+                )
+                connection.execute(
+                    "UPDATE conversation_archive_log SET last_archived_at=?, transitioned_at=? "
+                    "WHERE registry_id=? AND archive_status='complete'",
+                    ("2026-01-01T01:00:00+00:00", "2026-01-01T01:00:00+00:00", "ax-unseen"),
+                )
+            for index in range(1, 5):
+                database.record_sidebar_scan(
+                    f"scan-{index}",
+                    "full",
+                    "complete",
+                    started_at=f"2026-01-02T0{index}:00:00+00:00",
+                    finished_at=f"2026-01-02T0{index}:00:01+00:00",
+                    observed_rows=90,
+                    total_rows=100,
+                    coverage_complete=True,
+                )
+
+            result = database.archive_unobserved_conversations(
+                "scan-current",
+                now=datetime.fromisoformat("2026-02-02T00:00:00+00:00"),
+            )
+
+            self.assertEqual(1, result["archived_count"])
+            with database.connect() as connection:
+                current = connection.execute(
+                    "SELECT archive_status FROM conversation_current_state WHERE id=?",
+                    ("ax-unseen",),
+                ).fetchone()
+            self.assertEqual("archived_only", current["archive_status"])
+
+    def test_auto_archived_conversation_reactivates_when_seen_again(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        ):
+            database.initialize()
+            candidate = {
+                "id": "ax-returning",
+                "title": "Returning family",
+                "subtitle": "old",
+                "identity_hint": "returning family\\0one",
+                "row_index": 4,
+                "archive_filter": {"excluded": False},
+            }
+            database.record_scan([candidate], "scan-baseline")
+            database.set_conversation_status("ax-returning", "complete")
+            with database.connect() as connection:
+                connection.execute(
+                    "UPDATE conversation_observations SET observed_at=? WHERE scan_id=?",
+                    ("2026-01-01T00:00:00+00:00", "scan-baseline"),
+                )
+                connection.execute(
+                    "UPDATE conversation_archive_log SET last_archived_at=?, transitioned_at=? "
+                    "WHERE registry_id=? AND archive_status='complete'",
+                    ("2026-01-01T01:00:00+00:00", "2026-01-01T01:00:00+00:00", "ax-returning"),
+                )
+            for index in range(1, 5):
+                database.record_sidebar_scan(
+                    f"return-scan-{index}",
+                    "quick",
+                    "complete",
+                    started_at=f"2026-01-02T0{index}:00:00+00:00",
+                    finished_at=f"2026-01-02T0{index}:00:01+00:00",
+                    observed_rows=50,
+                    total_rows=200,
+                    coverage_complete=False,
+                )
+
+            database.archive_unobserved_conversations(
+                "return-current",
+                now=datetime.fromisoformat("2026-02-02T00:00:00+00:00"),
+            )
+            database.record_scan([{**candidate, "subtitle": "new"}], "returning-now")
+
+            with database.connect() as connection:
+                current = connection.execute(
+                    "SELECT archive_status FROM conversation_current_state WHERE id=?",
+                    ("ax-returning",),
+                ).fetchone()
+            self.assertEqual("pending", current["archive_status"])
 
     def test_repair_time_context_visits_every_batch(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(

@@ -161,6 +161,7 @@ class HandoffTests(unittest.TestCase):
                 "id": "segment-1",
                 "sourceId": "source-1",
                 "conversationId": "conversation-1",
+                "conversationTitle": "合成会话",
                 "status": "ready_delivery",
                 "updatedAt": "2026-07-26T10:00:00Z",
             },
@@ -191,6 +192,8 @@ class HandoffTests(unittest.TestCase):
             result = detect_revision_candidates(Path(directory))
 
         self.assertEqual("segment-1.r2", result[0]["packageId"])
+        self.assertEqual("conversation-1", result[0]["conversationId"])
+        self.assertEqual("合成会话", result[0]["conversationTitle"])
         list_references.assert_called_once()
         build_package.assert_called_once_with("segment-1")
         upsert_candidate.assert_called_once()

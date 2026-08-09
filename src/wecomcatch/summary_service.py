@@ -5,24 +5,48 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .gui_database import (
-    GUI_DATABASE_PATH,
+    GUI_DATABASE_PATH,  # noqa: F401 - retained patch seam for isolated databases
     latest_conversation_summary,
     list_conversation_summaries,
     save_conversation_summary,
     save_summary_report,
 )
 from .model_extraction import run_openai_compatible_summary
-from .paths import DATABASE_PATH, EXPORTS_DIR
+from .paths import DATABASE_PATH, EXPORTS_DIR  # noqa: F401 - DATABASE_PATH is an isolated test seam
 
 SUMMARY_VERSION = "incremental-v1"
 REPORT_TIMEZONE = "Asia/Shanghai"
 MAX_BATCH_CONVERSATIONS = 50
 MAX_MESSAGES_PER_CHUNK = 120
 MAX_CHARACTERS_PER_CHUNK = 24000
+
+
+@contextmanager
+def _connect_archive():
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
+
+
+@contextmanager
+def _connect_gui():
+    connection = sqlite3.connect(GUI_DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
+
 
 # Valid scopes for the "valid message pool" (issue #2). Each maps to a set of
 # triage decisions that count as "valid" for summaries and reports.
@@ -76,8 +100,7 @@ def _summarizable_segment_ids(scope: str, conversation_id: str = "") -> dict[str
     if conversation_id:
         conditions.append("conversation_id=?")
         parameters.append(conversation_id)
-    with sqlite3.connect(GUI_DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
+    with _connect_gui() as connection:
         rows = connection.execute(
             "SELECT conversation_id, decision, updated_at FROM triage_segments "
             f"WHERE {' AND '.join(conditions)}",
@@ -104,8 +127,7 @@ def list_summary_targets(limit: int = 250, scope: str = "feedback_only") -> list
     decisions = _decisions_for_scope(normalized_scope)
     latest_decisions = _summarizable_segment_ids(normalized_scope)
     in_scope_ids = set(latest_decisions.keys())
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
+    with _connect_archive() as connection:
         rows = connection.execute(
             """SELECT state.id, state.title, state.subtitle, state.message_count,
                       state.last_archived_at, last_seen_at,
@@ -330,8 +352,7 @@ def export_summary_report(report: dict) -> dict:
 
 
 def _conversation_messages(conversation_id: str) -> list:
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
+    with _connect_archive() as connection:
         rows = connection.execute(
             """SELECT id, sequence_order, sent_at, created_at, sender, direction, content
                FROM messages WHERE conversation_id=?
@@ -342,7 +363,7 @@ def _conversation_messages(conversation_id: str) -> list:
 
 
 def _conversation_title(conversation_id: str) -> str:
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with _connect_archive() as connection:
         row = connection.execute(
             "SELECT title FROM conversation_current_state WHERE id=?", (conversation_id,)
         ).fetchone()

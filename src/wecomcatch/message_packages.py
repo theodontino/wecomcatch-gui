@@ -9,18 +9,31 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
 
 from .config import load_config
 from .database import initialize as initialize_archive
-from .paths import DATABASE_PATH
+from .paths import DATABASE_PATH  # noqa: F401 - retained patch seam for isolated databases
 
 CONTRACT_VERSION = "wcc.candidate-message-package.v2"
 SEGMENT_GAP_SECONDS = 4 * 60 * 60
 MAX_MESSAGES_PER_SEGMENT = 80
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+@contextmanager
+def _connect_archive():
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
+
 
 _SYSTEM_MARKERS = (
     "以下为新消息",
@@ -70,8 +83,7 @@ def list_candidate_message_packages(
         parameters.append(conversation_id)
     parameters.append(10000)
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
+    with _connect_archive() as connection:
         rows = connection.execute(
             f"""SELECT m.rowid AS source_watermark, m.id, m.conversation_id,
                        m.sent_at, m.time_context, m.sender, m.direction,
@@ -171,8 +183,7 @@ def load_archived_message_package(message_ids: list[str], conversation_id: str) 
     if not normalized_ids:
         raise ValueError("message package has no source messages")
     placeholders = ",".join("?" for _item in normalized_ids)
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
+    with _connect_archive() as connection:
         rows = connection.execute(
             f"""SELECT m.rowid AS source_watermark, m.id, m.conversation_id,
                        m.sent_at, m.time_context, m.sender, m.direction,

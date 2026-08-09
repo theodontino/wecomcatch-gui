@@ -46,9 +46,15 @@ class GuiDatabaseTest(unittest.TestCase):
                     error="evidence_mismatch",
                 )
             counts = gui_database.triage_incomplete_summary("test-source")
+            totals = gui_database.triage_totals("test-source")
+            page = gui_database.list_triage_segments(
+                status="ready_delivery", limit=25, offset=100
+            )
             item = gui_database.get_triage_segment("segment-333")
             self.assertEqual(665, counts["readyDelivery"])
             self.assertEqual(1, counts["deliveryFailed"])
+            self.assertEqual({"segmentCount": 666, "failed": 0}, totals)
+            self.assertEqual(25, len(page))
             self.assertEqual(7, item["delivery"]["attemptCount"])
 
     def test_delivery_status_routes_item_failure_and_preserves_safe_metadata(self):

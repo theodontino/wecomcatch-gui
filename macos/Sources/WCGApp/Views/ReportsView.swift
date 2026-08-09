@@ -38,54 +38,16 @@ struct ReportsView: View {
                 // 顶部控制条
                 WCGCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 16) {
-                            // 周期选择
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("周期类型").font(.caption).foregroundStyle(.secondary)
-                                Picker("周期", selection: $periodType) {
-                                    ForEach(periodLabels.sorted(by: { $0.key < $1.key }), id: \.key) { key, label in
-                                        Text(label).tag(key)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 160)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .bottom, spacing: 16) {
+                                reportFields
+                                Spacer(minLength: 0)
+                                generateButton
                             }
-
-                            // 锚点日期
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("锚点日期").font(.caption).foregroundStyle(.secondary)
-                                DatePicker("", selection: $anchorDate, displayedComponents: .date)
-                                    .labelsHidden()
-                                    .frame(width: 160)
+                            VStack(alignment: .leading, spacing: 12) {
+                                reportFields
+                                generateButton
                             }
-
-                            // 有效消息池范围
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("有效消息池").font(.caption).foregroundStyle(.secondary)
-                                Picker("范围", selection: $scope) {
-                                    ForEach(scopeLabels.sorted(by: { $0.key < $1.key }), id: \.key) { key, label in
-                                        Text(label).tag(key)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .frame(width: 180)
-                            }
-
-                            Spacer()
-
-                            // 生成按钮
-                            Button {
-                                Task { await generate() }
-                            } label: {
-                                if generating {
-                                    ProgressView().controlSize(.small).tint(.white)
-                                    Text("生成中…")
-                                } else {
-                                    Text("生成报表")
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(generating)
                         }
                     }
                 }
@@ -154,6 +116,54 @@ struct ReportsView: View {
         .task {
             await refresh()
         }
+    }
+
+    @ViewBuilder
+    private var reportFields: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("周期类型").font(.caption).foregroundStyle(.secondary)
+            Picker("周期", selection: $periodType) {
+                ForEach(periodLabels.sorted(by: { $0.key < $1.key }), id: \.key) { key, label in
+                    Text(label).tag(key)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 160)
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+            Text("锚点日期").font(.caption).foregroundStyle(.secondary)
+            DatePicker("", selection: $anchorDate, displayedComponents: .date)
+                .labelsHidden()
+                .frame(width: 160)
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+            Text("有效消息池").font(.caption).foregroundStyle(.secondary)
+            Picker("范围", selection: $scope) {
+                ForEach(scopeLabels.sorted(by: { $0.key < $1.key }), id: \.key) { key, label in
+                    Text(label).tag(key)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(width: 180)
+        }
+
+    }
+
+    private var generateButton: some View {
+        Button {
+            Task { await generate() }
+        } label: {
+            if generating {
+                ProgressView().controlSize(.small).tint(.white)
+                Text("生成中…")
+            } else {
+                Text("生成报表")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(generating)
     }
 
     /// 拉取已有报表列表

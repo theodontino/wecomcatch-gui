@@ -8,7 +8,7 @@ struct MainView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView()
-                .navigationSplitViewColumnWidth(240)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 280)
                 .listStyle(.sidebar)
         } detail: {
             DetailContainer()
@@ -22,15 +22,17 @@ struct DetailContainer: View {
 
     var body: some View {
         Group {
-            if appModel.backendStatus == .stopped {
+            if appModel.backendStatus == .unknown || appModel.backendStatus == .recovering {
+                BackendRecoveringView()
+            } else if appModel.backendStatus == .stopped {
                 BackendOfflineView()
             } else if appModel.backendStatus == .error {
                 BackendErrorView()
             } else {
                 VStack(spacing: 0) {
-                    // 全局活动条：点击跳转到处理流水线
-                    GlobalActivityBar(activity: appModel.pipelineActivity) {
-                        appModel.currentPage = .pipeline
+                    // 全局活动条：同步、摘要和流水线任务跨页均可见。
+                    GlobalActivityBar(activity: appModel.globalActivity) {
+                        appModel.currentPage = appModel.globalActivityDestination
                     }
                     pageView
                 }
@@ -47,6 +49,7 @@ struct DetailContainer: View {
             if let toast = appModel.toastMessage {
                 ToastView(message: toast)
                     .padding(.bottom, 24)
+                    .padding(.horizontal, 16)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -85,43 +88,128 @@ struct DetailContainer: View {
     }
 }
 
-/// 后端未启动时的提示
-struct BackendOfflineView: View {
+/// 启动与自动恢复期间的安静占位，不要求用户介入。
+struct BackendRecoveringView: View {
     @Environment(AppModel.self) private var appModel
 
     var body: some View {
         VStack(spacing: 16) {
-            Image(systemName: "bolt.slash")
-                .font(.system(size: 48))
-                .foregroundStyle(.secondary)
-            Text("本机服务未启动")
+            ProgressView()
+                .controlSize(.large)
+            Text(appModel.backendStatus == .recovering ? "正在恢复本机服务" : "正在连接本机服务")
                 .font(.title2.bold())
-            Text("WCG 无法连接内置的本机 API 服务。可重试一次；不会打开浏览器。")
+            Text("WCG 会自动完成检查和恢复，无需手动处理后端。")
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Button("重试启动") {
-                Task { await appModel.probeBackend() }
-            }
-            .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
+/// 后端未启动时的提示
+struct BackendOfflineView: View {
+    @Environment(AppModel.self) private var appModel
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Image(systemName: "bolt.slash")
+                    .font(.system(size: 48))
+                    .foregroundStyle(.secondary)
+                Text("本机服务未启动")
+                    .font(.title2.bold())
+                Text(detailMessage)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 620)
+                Button("重试启动") {
+                    Task { await appModel.probeBackend() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, minHeight: 560)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var detailMessage: String {
+        guard let issue = appModel.backendIssue else {
+            return "WCG 无法连接内置的本机 API 服务。可重试一次；不会打开浏览器。"
+        }
+        return ErrorPresentation.message(code: issue.code.rawValue, rawMessage: issue.message)
+    }
+}
+
 /// 后端连接异常
 struct BackendErrorView: View {
+    @Environment(AppModel.self) private var appModel
+    @State private var confirmingTermination = false
+
     var body: some View {
+        ScrollView {
         VStack(spacing: 16) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 48))
                 .foregroundStyle(.orange)
-            Text("连接异常")
+            Text(appModel.backendConflict == nil ? "本机服务恢复失败" : "本机端口被占用")
                 .font(.title2.bold())
-            Text("后端返回了非预期的响应，请检查 127.0.0.1:3210 是否正常。")
+            Text(detailMessage)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 520)
+            HStack(spacing: 10) {
+                Button("重试") {
+                    Task { await appModel.probeBackend() }
+                }
+                .buttonStyle(.borderedProminent)
+
+                if appModel.backendConflict != nil {
+                    Button("结束冲突进程并重试", role: .destructive) {
+                        confirmingTermination = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            if let issue = appModel.backendIssue {
+                DisclosureGroup("技术详情") {
+                    Text(issue.code.rawValue)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                }
+                .frame(maxWidth: 360)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, minHeight: 560)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .confirmationDialog(
+            "结束这个进程？",
+            isPresented: $confirmingTermination,
+            titleVisibility: .visible
+        ) {
+            Button("结束并重新启动 WCG", role: .destructive) {
+                Task { await appModel.resolveBackendConflict() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if let conflict = appModel.backendConflict {
+                Text("将向 \(conflict.processName)（PID \(conflict.pid)）发送温和终止请求；WCG 不会强制结束它。")
+            }
+        }
+    }
+
+    private var detailMessage: String {
+        if let conflict = appModel.backendConflict {
+            return "\(conflict.processName)（PID \(conflict.pid)）正在使用 WCG 的本机端口。确认后可温和结束该进程并重试。"
+        }
+        guard let issue = appModel.backendIssue else {
+            return "WCG 无法连接内置的本机服务。"
+        }
+        return ErrorPresentation.message(code: issue.code.rawValue, rawMessage: issue.message)
     }
 }
 

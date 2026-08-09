@@ -8,12 +8,16 @@ from wecomcatch import jobs
 
 class JobMonitorTest(unittest.TestCase):
     def test_start_reuses_existing_running_job(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory)), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "active.json"), \
-             patch.object(jobs, "_pid_running", return_value=True), \
-             patch.object(jobs, "archive_job_status", return_value={"job_status": "running"}) as status, \
-             patch.object(jobs.subprocess, "Popen") as popen:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory)),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=True),
+            patch.object(
+                jobs, "archive_job_status", return_value={"job_status": "running"}
+            ) as status,
+            patch.object(jobs.subprocess, "Popen") as popen,
+        ):
             jobs._write_json(jobs.ACTIVE_JOB_PATH, {"job_id": "old", "pid": 123})
 
             result = jobs.start_archive_pending_job(0)
@@ -23,13 +27,25 @@ class JobMonitorTest(unittest.TestCase):
         popen.assert_not_called()
 
     def test_status_recommends_export_after_complete_batch(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
-             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
-             patch.object(jobs, "_pid_running", return_value=False), \
-             patch.object(jobs, "database_status", return_value={"conversations": {"complete": 2}, "messages": 5, "recent_runs": []}), \
-             patch.object(jobs, "load_config", return_value={"job_monitor": {"poll_seconds": 600, "default_seconds_per_conversation": 120}}):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"),
+            patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=False),
+            patch.object(
+                jobs,
+                "database_status",
+                return_value={"conversations": {"complete": 2}, "messages": 5, "recent_runs": []},
+            ),
+            patch.object(
+                jobs,
+                "load_config",
+                return_value={
+                    "job_monitor": {"poll_seconds": 600, "default_seconds_per_conversation": 120}
+                },
+            ),
+        ):
             jobs.RUNS_DIR.mkdir(parents=True)
             report = {
                 "status": "complete",
@@ -56,13 +72,29 @@ class JobMonitorTest(unittest.TestCase):
         self.assertEqual(2, result["batch"]["completed"])
 
     def test_status_recommends_next_archive_when_pending_remains(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
-             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
-             patch.object(jobs, "_pid_running", return_value=False), \
-             patch.object(jobs, "database_status", return_value={"conversations": {"complete": 2, "pending": 3}, "messages": 5, "recent_runs": []}), \
-             patch.object(jobs, "load_config", return_value={"job_monitor": {"poll_seconds": 600, "default_seconds_per_conversation": 120}}):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"),
+            patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=False),
+            patch.object(
+                jobs,
+                "database_status",
+                return_value={
+                    "conversations": {"complete": 2, "pending": 3},
+                    "messages": 5,
+                    "recent_runs": [],
+                },
+            ),
+            patch.object(
+                jobs,
+                "load_config",
+                return_value={
+                    "job_monitor": {"poll_seconds": 600, "default_seconds_per_conversation": 120}
+                },
+            ),
+        ):
             jobs.RUNS_DIR.mkdir(parents=True)
             report = {
                 "status": "complete",
@@ -88,43 +120,66 @@ class JobMonitorTest(unittest.TestCase):
         self.assertEqual(3, result["estimate"]["remaining_conversations"])
 
     def test_targeted_sync_completion_ignores_unrelated_pending_rows(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
-             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
-             patch.object(jobs, "_pid_running", return_value=False), \
-             patch.object(jobs, "database_status", return_value={
-                 "conversations": {"complete": 2, "pending": 99},
-                 "messages": 5,
-                 "recent_runs": [],
-             }), \
-             patch.object(jobs, "load_config", return_value={"job_monitor": {}}):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"),
+            patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=False),
+            patch.object(
+                jobs,
+                "database_status",
+                return_value={
+                    "conversations": {"complete": 2, "pending": 99},
+                    "messages": 5,
+                    "recent_runs": [],
+                },
+            ),
+            patch.object(jobs, "load_config", return_value={"job_monitor": {}}),
+        ):
             jobs.RUNS_DIR.mkdir(parents=True)
             report_path = jobs.RUNS_DIR / "batch-sync.json"
-            jobs._write_json(report_path, {
-                "status": "complete",
-                "task_count": 1,
-                "tasks": [{"conversation_id": "changed", "status": "complete"}],
-            })
-            result = jobs.archive_job_status({
-                "job_id": "sync",
-                "mode": "sync",
-                "pid": 999,
-                "target_count": 1,
-                "started_at": "2026-06-16T00:00:00+00:00",
-                "report_path": str(report_path),
-            })
+            jobs._write_json(
+                report_path,
+                {
+                    "status": "complete",
+                    "task_count": 1,
+                    "tasks": [{"conversation_id": "changed", "status": "complete"}],
+                },
+            )
+            result = jobs.archive_job_status(
+                {
+                    "job_id": "sync",
+                    "mode": "sync",
+                    "pid": 999,
+                    "target_count": 1,
+                    "started_at": "2026-06-16T00:00:00+00:00",
+                    "report_path": str(report_path),
+                }
+            )
 
         self.assertEqual("run_export_next", result["decision"])
 
     def test_status_flags_incomplete_batch_after_process_exit(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
-             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
-             patch.object(jobs, "_pid_running", return_value=False), \
-             patch.object(jobs, "database_status", return_value={"conversations": {"pending": 1}, "messages": 5, "recent_runs": []}), \
-             patch.object(jobs, "load_config", return_value={"job_monitor": {"poll_seconds": 600, "default_seconds_per_conversation": 120}}):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"),
+            patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=False),
+            patch.object(
+                jobs,
+                "database_status",
+                return_value={"conversations": {"pending": 1}, "messages": 5, "recent_runs": []},
+            ),
+            patch.object(
+                jobs,
+                "load_config",
+                return_value={
+                    "job_monitor": {"poll_seconds": 600, "default_seconds_per_conversation": 120}
+                },
+            ),
+        ):
             jobs.RUNS_DIR.mkdir(parents=True)
             report = {
                 "status": "running",
@@ -152,13 +207,15 @@ class JobMonitorTest(unittest.TestCase):
 
     def test_start_creates_background_process_metadata(self):
         process = Mock(pid=456)
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"), \
-             patch.object(jobs, "_pid_running", return_value=False), \
-             patch.object(jobs.subprocess, "Popen", return_value=process), \
-             patch.object(jobs, "update_inherited_lease_owner") as update_owner, \
-             patch.object(jobs, "archive_job_status", return_value={"job_status": "running"}):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=False),
+            patch.object(jobs.subprocess, "Popen", return_value=process),
+            patch.object(jobs, "update_inherited_lease_owner") as update_owner,
+            patch.object(jobs, "archive_job_status", return_value={"job_status": "running"}),
+        ):
             result = jobs.start_archive_pending_job(
                 0,
                 conversation_ids=["ax-a", "ax-b"],
@@ -177,23 +234,28 @@ class JobMonitorTest(unittest.TestCase):
         update_owner.assert_called_once_with(91, 456, jobs.PROJECT_ROOT.name)
 
     def test_unfinished_target_ids_excludes_completed_tasks(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
-             patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"), \
-             patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"),
+            patch.object(jobs, "RUNS_DIR", Path(directory) / "runs"),
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "jobs" / "active.json"),
+        ):
             jobs.JOBS_DIR.mkdir(parents=True)
             jobs.RUNS_DIR.mkdir(parents=True)
             target_path = jobs.JOBS_DIR / "sync-targets.json"
             report_path = jobs.RUNS_DIR / "batch-test.json"
             jobs._write_json(target_path, {"conversation_ids": ["done", "failed", "unstarted"]})
-            jobs._write_json(report_path, {
-                "status": "partial",
-                "task_count": 3,
-                "tasks": [
-                    {"conversation_id": "done", "status": "complete"},
-                    {"conversation_id": "failed", "status": "failed"},
-                ],
-            })
+            jobs._write_json(
+                report_path,
+                {
+                    "status": "partial",
+                    "task_count": 3,
+                    "tasks": [
+                        {"conversation_id": "done", "status": "complete"},
+                        {"conversation_id": "failed", "status": "failed"},
+                    ],
+                },
+            )
             meta = {
                 "mode": "sync",
                 "target_file": str(target_path),
@@ -201,8 +263,10 @@ class JobMonitorTest(unittest.TestCase):
             }
 
             result = jobs.unfinished_target_ids(meta)
+            unstarted = jobs.unstarted_target_ids(meta)
 
         self.assertEqual(["failed", "unstarted"], result)
+        self.assertEqual(["unstarted"], unstarted)
 
 
 if __name__ == "__main__":

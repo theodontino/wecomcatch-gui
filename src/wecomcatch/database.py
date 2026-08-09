@@ -1,15 +1,20 @@
+from __future__ import annotations
+
 import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from typing import Optional
 
 from .paths import DATABASE_PATH, ensure_layout
 
 _INITIALIZATION_LOCK = threading.RLock()
 _INITIALIZED_DATABASES = set()
 _VIEW_SCHEMA_VERSION = "2026-07-22.1"
+UNSEEN_ARCHIVE_AFTER_DAYS = 30
+UNSEEN_ARCHIVE_AFTER_SCAN_COUNT = 5
 
 
 SCHEMA = """
@@ -91,6 +96,27 @@ CREATE TABLE IF NOT EXISTS conversation_archive_log (
 );
 CREATE INDEX IF NOT EXISTS idx_archive_log_registry ON conversation_archive_log(registry_id);
 
+-- Sidebar scan attempts are aggregate-only metadata.  They deliberately do not
+-- duplicate titles, previews, message ids, or any other conversation content.
+CREATE TABLE IF NOT EXISTS sidebar_scans (
+    scan_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('quick', 'full')),
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    observed_rows INTEGER NOT NULL DEFAULT 0,
+    total_rows INTEGER,
+    coverage_complete INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    filter_fingerprint TEXT,
+    pending_count INTEGER,
+    target_count INTEGER NOT NULL DEFAULT 0,
+    full_scan_recommended INTEGER NOT NULL DEFAULT 0,
+    recommendation_reasons_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_sidebar_scans_mode_finished
+ON sidebar_scans(mode, finished_at);
+
 CREATE TABLE IF NOT EXISTS schema_metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -165,10 +191,12 @@ def initialize() -> None:
             # Legacy rows can still be added by repair/import code after process
             # startup, so retain the idempotent data backfill without rerunning DDL.
             with connect() as connection:
+                _ensure_sidebar_scan_schema(connection)
                 _backfill_archive_observation_baselines(connection)
             return
         with connect() as connection:
             connection.executescript(SCHEMA)
+            _ensure_sidebar_scan_schema(connection)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
             if "sequence_order" not in columns:
                 connection.execute("ALTER TABLE messages ADD COLUMN sequence_order REAL")
@@ -220,6 +248,32 @@ def initialize() -> None:
             _backfill_archive_observation_baselines(connection)
         migrate_schema()
         _INITIALIZED_DATABASES.add(database_key)
+
+
+def _ensure_sidebar_scan_schema(connection) -> None:
+    """Install the additive scan metadata table for already-open databases."""
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sidebar_scans (
+            scan_id TEXT PRIMARY KEY,
+            mode TEXT NOT NULL CHECK (mode IN ('quick', 'full')),
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            observed_rows INTEGER NOT NULL DEFAULT 0,
+            total_rows INTEGER,
+            coverage_complete INTEGER NOT NULL DEFAULT 0,
+            stop_reason TEXT,
+            filter_fingerprint TEXT,
+            pending_count INTEGER,
+            target_count INTEGER NOT NULL DEFAULT 0,
+            full_scan_recommended INTEGER NOT NULL DEFAULT 0,
+            recommendation_reasons_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_sidebar_scans_mode_finished
+        ON sidebar_scans(mode, finished_at);
+        """
+    )
 
 
 def _recreate_views(connection) -> None:
@@ -531,11 +585,17 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
                 candidate.get("visible_time"), now
             )
             seen_count += 1
-            existing = connection.execute(
+            existing_row = connection.execute(
                 "SELECT 1 FROM conversation_registry WHERE registry_id = ?",
                 (rid,),
             ).fetchone()
+            existing = existing_row is not None
+            previous_state = None
             if existing:
+                previous_state = connection.execute(
+                    "SELECT archive_status FROM conversation_archive_state WHERE registry_id = ?",
+                    (rid,),
+                ).fetchone()
                 connection.execute(
                     """INSERT INTO conversation_observations
                        (scan_id, registry_id, observed_title, observed_subtitle,
@@ -594,12 +654,226 @@ def record_scan(candidates: list, scan_id: str = None) -> dict:
                 "UPDATE conversation_registry SET is_filtered = ? WHERE registry_id = ?",
                 (1 if filter_result.get("excluded") else 0, rid),
             )
+            # A conversation that was auto-archived because it disappeared from
+            # the sidebar becomes pending again when it is observed later.  The
+            # original messages remain untouched; the next worker run decides
+            # whether any newly available history needs to be merged.
+            if (
+                existing
+                and previous_state is not None
+                and previous_state["archive_status"] == "archived_only"
+                and not filter_result.get("excluded")
+            ):
+                _append_archive_status(connection, rid, "pending", now, 0)
     return {
         "scan_id": scan_id,
         "observed": seen_count,
         "new_registrations": new_count,
         "new_registration_ids": new_registration_ids,
     }
+
+
+def record_sidebar_scan(
+    scan_id: str,
+    mode: str,
+    status: str,
+    *,
+    started_at: str,
+    finished_at: str = None,
+    observed_rows: int = 0,
+    total_rows: int = None,
+    coverage_complete: bool = False,
+    stop_reason: str = None,
+    filter_fingerprint: str = None,
+    pending_count: int = None,
+    target_count: int = 0,
+    full_scan_recommended: bool = False,
+    recommendation_reasons: list = None,
+) -> dict:
+    """Append one immutable aggregate sidebar scan record.
+
+    A scan is finalized once after target selection; callers must not reuse a
+    scan_id to revise history.  This keeps recommendation history auditable
+    and avoids rewriting prior scan metadata.
+    """
+    if mode not in {"quick", "full"}:
+        raise ValueError("sidebar scan mode must be quick or full")
+    if not isinstance(started_at, str) or not started_at:
+        raise ValueError("sidebar scan started_at is required")
+    reasons = recommendation_reasons if isinstance(recommendation_reasons, list) else []
+    initialize()
+    with connect() as connection:
+        connection.execute(
+            """INSERT INTO sidebar_scans (
+                   scan_id, mode, status, started_at, finished_at,
+                   observed_rows, total_rows, coverage_complete, stop_reason,
+                   filter_fingerprint, pending_count, target_count,
+                   full_scan_recommended, recommendation_reasons_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                scan_id,
+                mode,
+                status,
+                started_at,
+                finished_at,
+                max(0, int(observed_rows or 0)),
+                None if total_rows is None else max(0, int(total_rows)),
+                1 if coverage_complete else 0,
+                stop_reason,
+                filter_fingerprint,
+                None if pending_count is None else max(0, int(pending_count)),
+                max(0, int(target_count or 0)),
+                1 if full_scan_recommended else 0,
+                json.dumps(sorted(set(str(reason) for reason in reasons)), ensure_ascii=False),
+            ),
+        )
+    return get_sidebar_scan(scan_id) or {"scan_id": scan_id, "mode": mode, "status": status}
+
+
+def get_sidebar_scan(scan_id: str) -> Optional[dict]:
+    initialize()
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT * FROM sidebar_scans WHERE scan_id = ?", (scan_id,)
+        ).fetchone()
+    return _sidebar_scan_row(row) if row else None
+
+
+def list_sidebar_scans(limit: int = 50, mode: str = None) -> list:
+    initialize()
+    limit = max(1, min(int(limit), 500))
+    query = "SELECT * FROM sidebar_scans"
+    parameters = []
+    if mode is not None:
+        if mode not in {"quick", "full"}:
+            raise ValueError("sidebar scan mode must be quick or full")
+        query += " WHERE mode = ?"
+        parameters.append(mode)
+    query += " ORDER BY COALESCE(finished_at, started_at) DESC, scan_id DESC LIMIT ?"
+    parameters.append(limit)
+    with connect() as connection:
+        rows = connection.execute(query, parameters).fetchall()
+    return [_sidebar_scan_row(row) for row in rows]
+
+
+def latest_sidebar_scan(mode: str = None, status: str = None) -> Optional[dict]:
+    scans = list_sidebar_scans(1, mode=mode)
+    if status is None:
+        return scans[0] if scans else None
+    for scan in list_sidebar_scans(500, mode=mode):
+        if scan["status"] == status:
+            return scan
+    return None
+
+
+def successful_full_scan() -> dict | None:
+    for scan in list_sidebar_scans(500, mode="full"):
+        if scan["status"] == "complete" and scan.get("coverage_complete", False):
+            return scan
+    return None
+
+
+def quick_scans_since_full() -> list:
+    full = successful_full_scan()
+    if not full:
+        return list_sidebar_scans(500, mode="quick")
+    full_finished = full.get("finished_at") or full.get("started_at")
+    scans = []
+    for scan in list_sidebar_scans(500, mode="quick"):
+        started = scan.get("started_at") or ""
+        if started > full_finished and scan.get("status") == "complete":
+            scans.append(scan)
+    return scans
+
+
+def sidebar_pending_count() -> int:
+    initialize()
+    with connect() as connection:
+        row = connection.execute(
+            """SELECT COUNT(*) FROM conversation_current_state
+               WHERE is_filtered = 0
+                 AND (archive_status IS NULL OR archive_status IN ('pending', 'failed', 'partial')
+                      OR (archive_status = 'client_limit' AND NOT EXISTS (
+                          SELECT 1 FROM messages WHERE messages.conversation_id = id
+                      )))"""
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def classify_sidebar_candidates(candidates: list) -> dict:
+    """Compare a bounded sidebar snapshot with the last archived baseline.
+
+    This is read-only.  The result is used to decide whether a quick scan can
+    stop; ``record_scan`` remains the sole writer of observations.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    items = []
+    initialize()
+    with connect() as connection:
+        for candidate in candidates:
+            candidate_id = candidate.get("id")
+            reasons = []
+            row = connection.execute(
+                """SELECT r.registry_id, r.is_filtered,
+                          a.archive_status, a.last_observed_message_at,
+                          a.last_observed_time_precision, a.last_observed_subtitle
+                     FROM conversation_registry r
+                     LEFT JOIN conversation_archive_state a
+                       ON a.registry_id = r.registry_id
+                    WHERE r.registry_id = ?""",
+                (candidate_id,),
+            ).fetchone()
+            excluded = bool((candidate.get("archive_filter") or {}).get("excluded"))
+            if excluded:
+                reasons = []
+            elif candidate.get("identity_ambiguous"):
+                reasons.append("identity_ambiguous")
+                if row is None:
+                    reasons.append("new_identity_detected")
+            elif row is None:
+                reasons.append("new_identity_detected")
+            else:
+                current_message_at, current_precision = _resolve_observed_message_time(
+                    candidate.get("visible_time"), now
+                )
+                comparison = _compare_observed_message_time(
+                    current_message_at,
+                    current_precision,
+                    row["last_observed_message_at"],
+                    row["last_observed_time_precision"],
+                )
+                if comparison > 0:
+                    reasons.append("latest_message_at_advanced")
+                elif current_message_at and not row["last_observed_message_at"]:
+                    reasons.append("absolute_time_baseline_missing")
+                if (candidate.get("subtitle") or "") != (row["last_observed_subtitle"] or ""):
+                    reasons.append("preview_changed")
+                if int(candidate.get("unread_count_hint") or 0) > 0:
+                    reasons.append("unread_messages")
+                if row["archive_status"] in {None, "pending", "failed", "partial"}:
+                    reasons.append("archive_not_complete")
+            items.append(
+                {"id": candidate_id, "row_index": candidate.get("row_index"), "reasons": reasons}
+            )
+    reason_codes = sorted({reason for item in items for reason in item["reasons"]})
+    return {
+        "items": items,
+        "reason_codes": reason_codes,
+        "changed_count": sum(bool(item["reasons"]) for item in items),
+    }
+
+
+def _sidebar_scan_row(row) -> dict:
+    result = dict(row)
+    result["coverage_complete"] = bool(result.get("coverage_complete"))
+    result["full_scan_recommended"] = bool(result.get("full_scan_recommended"))
+    try:
+        reasons = json.loads(result.get("recommendation_reasons_json") or "[]")
+    except (TypeError, ValueError):
+        reasons = []
+    result["recommendation_reasons"] = reasons if isinstance(reasons, list) else []
+    result.pop("recommendation_reasons_json", None)
+    return result
 
 
 def _resolve_observed_message_time(label, observed_at):
@@ -1067,9 +1341,110 @@ def detect_and_mark_stale(scan_id: str = None) -> dict:
                     "reasons": reasons,
                 }
             )
+    auto_archived = (
+        archive_unobserved_conversations(scan_id)
+        if scan_id
+        else {"archived_count": 0, "required_scan_count": UNSEEN_ARCHIVE_AFTER_SCAN_COUNT}
+    )
     return {
         "marked_count": len(marked),
         "stale_conversations": marked,
+        "auto_archived_count": int(auto_archived.get("archived_count") or 0),
+        "auto_archived_required_scans": int(
+            auto_archived.get("required_scan_count") or UNSEEN_ARCHIVE_AFTER_SCAN_COUNT
+        ),
+    }
+
+
+def archive_unobserved_conversations(
+    current_scan_id: str,
+    *,
+    after_days: int = UNSEEN_ARCHIVE_AFTER_DAYS,
+    scan_count: int = UNSEEN_ARCHIVE_AFTER_SCAN_COUNT,
+    now: datetime = None,
+) -> dict:
+    """Archive safely completed conversations missing from the last scans.
+
+    This is deliberately a reversible state transition, not data deletion:
+    messages and observations stay in place, the current archive status becomes
+    ``archived_only``, and ``record_scan`` reactivates the conversation if it
+    later reappears.  Only conversations whose previous archive completed (or
+    hit the client history limit) are eligible, so an unfinished archive is
+    never hidden by this maintenance rule.
+    """
+    if not isinstance(current_scan_id, str) or not current_scan_id:
+        raise ValueError("current scan id is required")
+    after_days = max(1, int(after_days))
+    scan_count = max(1, int(scan_count))
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=after_days)
+    cutoff_text = cutoff.isoformat()
+
+    initialize()
+    with connect() as connection:
+        # The current scan is finalized after target selection, so it may not
+        # have a sidebar_scans row yet.  Include it explicitly, then fill the
+        # remaining window from the latest successful scan metadata.
+        prior_rows = connection.execute(
+            """SELECT scan_id FROM sidebar_scans
+               WHERE status='complete' AND scan_id != ?
+               ORDER BY COALESCE(finished_at, started_at) DESC, scan_id DESC
+               LIMIT ?""",
+            (current_scan_id, scan_count),
+        ).fetchall()
+        scan_ids = [current_scan_id] + [row["scan_id"] for row in prior_rows]
+        scan_ids = list(dict.fromkeys(scan_ids))[:scan_count]
+        if len(scan_ids) < scan_count:
+            return {
+                "archived_count": 0,
+                "required_scan_count": scan_count,
+                "eligible_scan_count": len(scan_ids),
+                "cutoff": cutoff_text,
+            }
+
+        placeholders = ",".join("?" for _ in scan_ids)
+        observed_ids = {
+            row["registry_id"]
+            for row in connection.execute(
+                f"SELECT DISTINCT registry_id FROM conversation_observations WHERE scan_id IN ({placeholders})",
+                scan_ids,
+            ).fetchall()
+        }
+        candidates = connection.execute(
+            """SELECT current_state.id, current_state.last_seen_at,
+                      archive.archive_status, archive.message_count
+               FROM conversation_current_state current_state
+               JOIN conversation_registry registry
+                 ON registry.registry_id = current_state.id
+               JOIN conversation_archive_state archive
+                 ON archive.registry_id = current_state.id
+               WHERE registry.is_filtered = 0
+                 AND archive.archive_status IN ('complete', 'client_limit')
+                 AND current_state.last_seen_at IS NOT NULL
+                 AND current_state.last_seen_at < ?""",
+            (cutoff_text,),
+        ).fetchall()
+        archived_ids = []
+        transitioned_at = now.astimezone(timezone.utc).isoformat()
+        for row in candidates:
+            if row["id"] in observed_ids:
+                continue
+            _append_archive_status(
+                connection,
+                row["id"],
+                "archived_only",
+                transitioned_at,
+                int(row["message_count"] or 0),
+            )
+            archived_ids.append(row["id"])
+
+    return {
+        "archived_count": len(archived_ids),
+        "required_scan_count": scan_count,
+        "eligible_scan_count": len(scan_ids),
+        "cutoff": cutoff_text,
     }
 
 

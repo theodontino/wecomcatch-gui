@@ -4,6 +4,13 @@
 import SwiftUI
 import AppKit
 
+enum WindowLayout {
+    static let minimumWidth: CGFloat = 1120
+    static let minimumHeight: CGFloat = 680
+    static let defaultWidth: CGFloat = 1280
+    static let defaultHeight: CGFloat = 800
+}
+
 final class WCGApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         BackendProcessController.shared.stop()
@@ -20,7 +27,8 @@ struct WCGApp: App {
         WindowGroup {
             MainView()
                 .environment(appModel)
-                .frame(minWidth: 1120, minHeight: 680)
+                .environment(\.locale, Locale(identifier: "zh_CN"))
+                .frame(minWidth: WindowLayout.minimumWidth, minHeight: WindowLayout.minimumHeight)
                 .preferredColorScheme(colorScheme)
                 .task {
                     await appModel.probeBackend()
@@ -28,6 +36,8 @@ struct WCGApp: App {
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
+        .defaultSize(width: WindowLayout.defaultWidth, height: WindowLayout.defaultHeight)
+        .windowResizability(.contentMinSize)
         // Dock 角标：显示待处理分诊项数
         .commands {
             CommandGroup(replacing: .sidebar) {
@@ -63,6 +73,7 @@ struct WCGApp: App {
         MenuBarExtra {
             MenuBarView()
                 .environment(appModel)
+                .environment(\.locale, Locale(identifier: "zh_CN"))
         } label: {
             Label {
                 Text("WCG")

@@ -11,6 +11,7 @@ from .config import load_config
 from .control import WeComControlLease
 from .database import get_conversation_state
 from .gui_database import load_settings, save_setting
+from .native_helpers import packaged_native_helper
 from .navigation import read_conversation_rows, select_existing_conversation
 from .paths import BUILD_DIR, PROJECT_ROOT, ensure_layout
 from .windowing import normalize_wecom_window
@@ -48,6 +49,7 @@ def draft_operation_settings(stored: dict = None) -> dict:
 
 def save_draft_operation_settings(enabled: bool, acknowledge: bool = False) -> dict:
     stored = load_settings()
+    raw = dict(stored.get("operations") or {})
     current = draft_operation_settings(stored)
     acknowledged_at = current.get("draftAuthorizedAt")
     if enabled and not acknowledged_at:
@@ -57,13 +59,15 @@ def save_draft_operation_settings(enabled: bool, acknowledge: bool = False) -> d
                 "首次启用草稿操作需要确认不会自动发送消息",
             )
         acknowledged_at = datetime.now(timezone.utc).isoformat()
-    value = {
-        "draftInsertionEnabled": bool(enabled),
-        "draftAuthorizationVersion": (DRAFT_AUTHORIZATION_VERSION if acknowledged_at else None),
-        "draftAuthorizedAt": acknowledged_at,
-    }
-    save_setting("operations", value)
-    return draft_operation_settings({"operations": value})
+    raw.update(
+        {
+            "draftInsertionEnabled": bool(enabled),
+            "draftAuthorizationVersion": (DRAFT_AUTHORIZATION_VERSION if acknowledged_at else None),
+            "draftAuthorizedAt": acknowledged_at,
+        }
+    )
+    save_setting("operations", raw)
+    return draft_operation_settings({"operations": raw})
 
 
 def fill_conversation_draft(
@@ -402,6 +406,16 @@ def _resolve_current_selection(candidates: list, target: dict) -> dict:
 
 
 def build_draft_tool() -> Path:
+    try:
+        packaged = packaged_native_helper("axdraft")
+    except RuntimeError as error:
+        raise DraftOperationError(
+            "draft_helper_missing",
+            "内置企微草稿操作器缺失或不可执行",
+        ) from error
+    if packaged is not None:
+        return packaged
+
     ensure_layout()
     needs_build = (
         not NATIVE_BINARY.exists() or NATIVE_SOURCE.stat().st_mtime > NATIVE_BINARY.stat().st_mtime

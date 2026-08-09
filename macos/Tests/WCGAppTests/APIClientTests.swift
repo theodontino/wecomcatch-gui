@@ -17,6 +17,68 @@ final class APIClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFetchBackendIdentity() async throws {
+        MockURLProtocol.handler = { request in
+            let body = sampleBackendIdentityJSON.data(using: .utf8)!
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let identity = try await APIClient(baseURL: testBaseURL).fetchBackendIdentity()
+
+        XCTAssertEqual(identity.service, "wecomcatch-gui")
+        XCTAssertEqual(identity.apiVersion, "v1")
+        XCTAssertEqual(identity.appVersion, "0.6.0")
+        XCTAssertEqual(identity.pid, 4242)
+    }
+
+    func testSyncStartSendsExplicitScanMode() async throws {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (
+                    makeResponse(url: request.url!),
+                    #"{"token":"scan-mode-token"}"#.data(using: .utf8)!
+                )
+            }
+            if path.hasSuffix("/api/v1/tasks/sync-start") {
+                let body = extractBody(from: request).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                XCTAssertTrue(body.contains(#""scanMode":"quick""#), "body=\(body)")
+                return (
+                    makeResponse(url: request.url!),
+                    #"{"id":"task-quick","command":"sync-start","status":"running"}"#.data(using: .utf8)!
+                )
+            }
+            throw URLError(.resourceUnavailable)
+        }
+
+        let task = try await APIClient(baseURL: testBaseURL)
+            .startTask(command: "sync-start", scanMode: "quick")
+
+        XCTAssertEqual(task.id, "task-quick")
+        XCTAssertEqual(task.scanMode, nil)
+    }
+
+    func testTriageSegmentsSendBoundedPagination() async throws {
+        MockURLProtocol.handler = { request in
+            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+            let query = Dictionary(
+                uniqueKeysWithValues: (components?.queryItems ?? []).map { ($0.name, $0.value ?? "") }
+            )
+            XCTAssertEqual(query["status"], "needs_triage")
+            XCTAssertEqual(query["limit"], "100")
+            XCTAssertEqual(query["offset"], "200")
+            return (makeResponse(url: request.url!), "[]".data(using: .utf8)!)
+        }
+
+        let result = try await APIClient(baseURL: testBaseURL).fetchTriageSegments(
+            status: "needs_triage",
+            limit: 100,
+            offset: 200
+        )
+
+        XCTAssertTrue(result.isEmpty)
+    }
+
     // MARK: - CSRF 机制
 
     func testCSRFTokenFetchedBeforeWrite() async throws {
@@ -313,16 +375,57 @@ final class APIClientTests: XCTestCase {
     }
 
     func testErrorResponseDescription() {
-        // 验证 errorDescription 拼接格式
-        let error = APIError.httpError(statusCode: 409, message: "已有任务在运行", code: "pipeline_busy", retryable: true, scope: "system")
+        let error = APIError.httpError(
+            statusCode: 409,
+            message: "已有任务在运行",
+            code: "pipeline_busy",
+            retryable: true,
+            scope: "system"
+        )
         let desc = error.errorDescription ?? ""
-        XCTAssertTrue(desc.contains("409"), "描述应含状态码")
-        XCTAssertTrue(desc.contains("pipeline_busy"), "描述应含 code")
-        XCTAssertTrue(desc.contains("已有任务在运行"), "描述应含 message")
-        XCTAssertTrue(desc.contains("可重试"), "可重试时应含「可重试」")
+        XCTAssertTrue(desc.contains("已有长任务正在运行"))
+        XCTAssertTrue(desc.contains("原因："))
+        XCTAssertTrue(desc.contains("解决："))
+        XCTAssertFalse(desc.contains("HTTP 409"))
 
         let error2 = APIError.invalidResponse
-        XCTAssertEqual(error2.errorDescription, "无效响应")
+        XCTAssertTrue(error2.errorDescription?.contains("原因：") == true)
+        XCTAssertTrue(error2.errorDescription?.contains("解决：") == true)
+    }
+
+    func testPermissionAndLegacyRosterErrorsHaveActionableGuidance() {
+        let permission = APIError.httpError(
+            statusCode: 409,
+            message: "permission not granted for accessibility",
+            code: "accessibility_permission_required",
+            retryable: false,
+            scope: "system"
+        ).errorDescription ?? ""
+        XCTAssertTrue(permission.contains("缺少 macOS 辅助功能权限"))
+        XCTAssertTrue(permission.contains("系统设置 → 隐私与安全性 → 辅助功能"))
+
+        let roster = APIError.httpError(
+            statusCode: 409,
+            message: "Student Track roster API is not configured",
+            code: nil,
+            retryable: false,
+            scope: "system"
+        ).errorDescription ?? ""
+        XCTAssertTrue(roster.contains("Student Track 花名册接口尚未启用"))
+        XCTAssertTrue(roster.contains("设置 → ST 只读花名册"))
+    }
+
+    func testUnknownHttpErrorPreservesSafeDetailAndRecovery() {
+        let description = APIError.httpError(
+            statusCode: 422,
+            message: "虚构测试错误",
+            code: "fixture_error",
+            retryable: false,
+            scope: "item"
+        ).errorDescription ?? ""
+        XCTAssertTrue(description.contains("虚构测试错误"))
+        XCTAssertTrue(description.contains("错误码：fixture_error"))
+        XCTAssertTrue(description.contains("解决："))
     }
 
     // MARK: - HTTP 方法
@@ -403,6 +506,33 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(json["send"])
         XCTAssertNil(json["messageSent"])
         XCTAssertEqual(json["confirmStudentMapping"] as? Bool, false)
+    }
+
+    func testUnreadRestoreAuthorizationIsSeparateAndNeverRequestsSend() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (makeResponse(url: request.url!), #"{"token":"operations-token"}"#.data(using: .utf8)!)
+            }
+            capturedRequest = request
+            let response = #"{"draftInsertionEnabled":false,"messageSendingEnabled":false,"restoreUnreadEnabled":true,"restoreUnreadAuthorizationVersion":"restore-unread-v1"}"#
+            return (makeResponse(url: request.url!), response.data(using: .utf8)!)
+        }
+
+        let settings = try await APIClient(baseURL: testBaseURL).saveDraftOperations(
+            enabled: false,
+            restoreUnreadEnabled: true,
+            acknowledgeRestoreUnreadBoundary: true
+        )
+
+        XCTAssertEqual(settings.restoreUnreadAuthorizationVersion, "restore-unread-v1")
+        let body = try XCTUnwrap(capturedRequest.flatMap { extractBody(from: $0) })
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["restoreUnreadEnabled"] as? Bool, true)
+        XCTAssertEqual(json["acknowledgeRestoreUnreadBoundary"] as? Bool, true)
+        XCTAssertNil(json["send"])
+        XCTAssertNil(json["messageSent"])
     }
 
     func testDELETERequestWithBody() async throws {
