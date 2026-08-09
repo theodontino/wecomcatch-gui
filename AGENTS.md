@@ -50,6 +50,13 @@ WCG（WeComCatch GUI）是本地优先的 macOS 企业微信文本归档、筛�
 - Student Track 负责学生匹配、业务筛选、课次绑定、二次 LLM 提取和教师复核。
 - 旧回环 API 只作为兼容回退，不要把它重新变成默认主链。
 
+### 跨仓库协议治理
+
+WCG 与 Student Track 的跨仓库契约以独立的 `student-track-wcg-protocols` 仓库为唯一规范来源。
+涉及跨仓 JSON、HTTP、交换目录、哈希、错误码、能力、授权、no-send 或发布顺序的 Feature，
+必须先在协议仓库建立并接受 Issue/RFC，再在本仓库实现。`docs/contracts/` 中已登记的 Schema
+与示例是生成快照，不得在 WCG 内单独编辑；边界和同步方式见 `docs/contracts/README.md`。
+
 ## 架构与工作流
 
 GUI 主链分三层：
