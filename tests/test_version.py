@@ -16,7 +16,7 @@ class VersionConsistencyTest(unittest.TestCase):
         project_version = re.search(
             r'(?m)^version = "([^"]+)"$', project_text
         ).group(1)
-        self.assertEqual("0.6.0-beta.2", __version__)
+        self.assertEqual("0.6.0", __version__)
         self.assertEqual(__version__, project_version)
         self.assertFalse((root / "web").exists(), "active WebUI tree must not return")
         self.assertTrue((root / "legacy" / "webui" / "ARCHIVED.md").is_file())
