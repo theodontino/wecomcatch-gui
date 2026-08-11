@@ -14,11 +14,23 @@ if [[ "$APP_VERSION" =~ \.([0-9]+)$ ]]; then
     DEFAULT_BUILD_VERSION="${BASH_REMATCH[1]}"
 fi
 APP_BUILD_VERSION="${WCG_BUILD_VERSION:-$DEFAULT_BUILD_VERSION}"
+if [[ -n "${WCG_BUILD_TIME:-}" ]]; then
+    BUILD_TIME="$WCG_BUILD_TIME"
+elif [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    BUILD_TIME="$(date -u -r "$SOURCE_DATE_EPOCH" '+%Y-%m-%dT%H:%M:%SZ')"
+else
+    BUILD_TIME="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+fi
 PYINSTALLER="${WCG_PYINSTALLER:-$REPO_ROOT/build/venv/bin/pyinstaller}"
 NATIVE_HELPER_BUILD_DIR="$BUILD_ROOT/native-helpers"
 
 if [[ -z "$APP_VERSION" || -z "$MARKETING_VERSION" ]]; then
     echo "could not determine WCG version from pyproject.toml" >&2
+    exit 1
+fi
+
+if [[ ! "$BUILD_TIME" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    echo "WCG build time must be an ISO-8601 UTC timestamp, got: $BUILD_TIME" >&2
     exit 1
 fi
 
@@ -126,6 +138,8 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <string>$APP_BUILD_VERSION</string>
     <key>WCGFullVersion</key>
     <string>$APP_VERSION</string>
+    <key>WCGBuildTime</key>
+    <string>$BUILD_TIME</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -171,7 +185,7 @@ for helper_name in axdump axnavigate axscrollmessages axvisiblemessages axdraft;
 done
 
 if [[ "$IDENTITY" == "-" ]]; then
-    echo "Built version $APP_VERSION and ad-hoc signed: $OUTPUT_APP"
+    echo "Built version $APP_VERSION at $BUILD_TIME and ad-hoc signed: $OUTPUT_APP"
     echo "Set CODESIGN_IDENTITY to a Developer ID identity for distribution signing."
 else
     echo "Built and signed with identity '$IDENTITY': $OUTPUT_APP"

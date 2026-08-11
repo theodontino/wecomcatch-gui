@@ -15,6 +15,9 @@ class VersionConsistencyTest(unittest.TestCase):
         project_version = re.search(r'(?m)^version = "([^"]+)"$', project_text).group(1)
         self.assertEqual("0.6.1", __version__)
         self.assertEqual(__version__, project_version)
+        build_script = (root / "macos" / "scripts" / "build_app.sh").read_text(encoding="utf-8")
+        self.assertIn("WCGBuildTime", build_script)
+        self.assertIn("WCG_BUILD_TIME", build_script)
         self.assertFalse((root / "web").exists(), "active WebUI tree must not return")
         self.assertFalse(
             (root / "legacy" / "webui").exists(),

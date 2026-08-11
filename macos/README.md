@@ -31,7 +31,12 @@ codesign --verify --deep --strict build/wcg-app/WCGApp.app
 
 该脚本会在打包阶段编译五个原生 Accessibility helper，复制到
 `WCGApp.app/Contents/Library/Helpers`，为每个 helper 设置固定签名标识，然后再签名外层
-App。发布包运行时不会在 `~/Library/Caches/WCG/build` 重新编译 helper。
+App。版本号写入 `CFBundleShortVersionString`、`CFBundleVersion` 和 `WCGFullVersion`，
+编译时间以 UTC ISO-8601 写入 `WCGBuildTime`，并在“关于”页显示。发布包运行时不会在
+`~/Library/Caches/WCG/build` 重新编译 helper。
+
+需要复现同一份构建元数据时，可显式设置 `WCG_BUILD_TIME=2026-08-11T08:30:00Z`；
+未设置时优先使用 `SOURCE_DATE_EPOCH`，否则记录打包开始时的 UTC 时间。
 
 ad-hoc 签名只适合本机烟测：每次重新打包后，macOS 可能要求删除“辅助功能”中的旧
 WCG 条目并重新添加当前 App。需要让授权在正式升级间稳定，必须始终使用同一个

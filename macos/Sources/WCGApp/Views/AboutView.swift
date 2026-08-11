@@ -4,6 +4,8 @@
 import SwiftUI
 
 struct AboutView: View {
+    private let appMetadata = WCGAppMetadata()
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -28,6 +30,13 @@ struct AboutView: View {
                             Pill(text: "Private · Local-first", tone: .green)
                         }
                         .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("版本 \(appMetadata.versionLabel)")
+                            Text("编译时间 \(appMetadata.buildTimeLabel)")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
                     }
                     Spacer()
                 }

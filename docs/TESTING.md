@@ -70,6 +70,8 @@ FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得�
 - 包内后端设置 `WECOMCATCH_NATIVE_HELPER_DIR` 后只解析上述内置 helper，缺失时明确失败，
   不得回退到 `~/Library/Caches/WCG/build` 动态编译；
 - `.app` 通过 `codesign --verify --deep --strict`。
+- `Contents/Info.plist` 同时包含 `WCGFullVersion`、`CFBundleVersion` 和 UTC 的
+  `WCGBuildTime`；“关于”页显示同一组版本/编译元数据。
 
 烟测结束后停止自己启动的进程并删除临时目录。不要启动真实同步、模型、ST 刷新或草稿填入。
 
