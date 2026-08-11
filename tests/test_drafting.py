@@ -332,14 +332,93 @@ class DraftWorkflowTest(unittest.TestCase):
             patch.object(drafting, "read_conversation_rows", return_value=payload) as read,
             patch.object(drafting, "get_conversation_state", return_value=target),
         ):
-            result = drafting.match_recent_conversations(
-                ["ax-safe"], config=config, row_limit=150
-            )
+            result = drafting.match_recent_conversations(["ax-safe"], config=config, row_limit=150)
 
         read.assert_called_once_with(["WeCom"], visible_only=False, max_rows=150)
         self.assertEqual("extended", result["scope"])
         self.assertEqual(150, result["limit"])
         self.assertEqual(104, result["matches"][0]["rowIndex"])
+
+    def test_expanded_match_reads_only_first_250_rows(self):
+        target = {"id": "ax-safe", "title": "前 250 行家长", "subtitle": None}
+        payload = {
+            "rows": [
+                {
+                    "row_index": 204,
+                    "selected": False,
+                    "fields": [{"role": "AXStaticText", "text": "前 250 行家长"}],
+                }
+            ],
+            "total_row_count": 565,
+        }
+        config = {"application_names": ["WeCom"], "source_profile": {"id": "test-profile"}}
+        with (
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(drafting, "read_conversation_rows", return_value=payload) as read,
+            patch.object(drafting, "get_conversation_state", return_value=target),
+        ):
+            result = drafting.match_recent_conversations(["ax-safe"], config=config, row_limit=250)
+
+        read.assert_called_once_with(["WeCom"], visible_only=False, max_rows=250)
+        self.assertEqual(250, result["limit"])
+        self.assertEqual("expanded", result["scope"])
+        self.assertEqual(204, result["matches"][0]["rowIndex"])
+
+    def test_automatic_fill_retries_recent_extended_and_expanded_ranges(self):
+        target = {
+            "id": "ax-unsafe",
+            "title": "前 250 行家长",
+            "subtitle": None,
+            "is_filtered": False,
+        }
+        empty_payload = {"rows": [], "total_row_count": 565}
+        final_payload = {
+            "rows": [
+                {
+                    "row_index": 204,
+                    "selected": False,
+                    "fields": [{"role": "AXStaticText", "text": "前 250 行家长"}],
+                }
+            ],
+            "total_row_count": 565,
+        }
+        config = {"application_names": ["WeCom"], "conversation_navigation": {}}
+        with (
+            patch.object(
+                drafting,
+                "draft_operation_settings",
+                return_value={"draftInsertionEnabled": True},
+            ),
+            patch.object(drafting, "get_conversation_state", return_value=target),
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(
+                drafting,
+                "read_conversation_rows",
+                side_effect=[empty_payload, empty_payload, final_payload],
+            ) as read,
+            patch.object(drafting, "select_existing_conversation") as select,
+            patch.object(
+                drafting,
+                "_fill_current_composer_when_ready",
+                return_value={"draft_length": 4},
+            ) as fill,
+            patch.object(drafting.time, "sleep"),
+        ):
+            result = drafting.fill_conversation_draft("ax-unsafe", "测试草稿", config=config)
+
+        self.assertEqual(
+            [
+                ((["WeCom"],), {"visible_only": False, "max_rows": 50}),
+                ((["WeCom"],), {"visible_only": False, "max_rows": 150}),
+                ((["WeCom"],), {"visible_only": False, "max_rows": 250}),
+            ],
+            read.call_args_list,
+        )
+        select.assert_called_once_with(
+            204, ["WeCom"], expected_title="前 250 行家长", expected_subtitle=None
+        )
+        fill.assert_called_once_with("测试草稿", "前 250 行家长", ["WeCom"])
+        self.assertFalse(result["messageSent"])
 
     def test_ambiguous_title_can_use_explicit_current_selection(self):
         target = {

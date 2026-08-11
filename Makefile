@@ -1,7 +1,7 @@
 .PHONY: init doctor sync sync-status export status repair-time gui gui-install \
         test clean-build lint format privacy ci-local release-check hooks precommit-run
 
-RELEASE_RECORD ?= docs/release-evidence/0.6.1.md
+RELEASE_RECORD ?= docs/release-evidence/0.6.2-beta.1.md
 PROTOCOL_REPO ?= ../student-track-wcg-protocols
 STUDENT_TRACK_REPO ?= ../student-track
 

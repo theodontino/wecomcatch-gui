@@ -27,7 +27,7 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(identity.service, "wecomcatch-gui")
         XCTAssertEqual(identity.apiVersion, "v1")
-        XCTAssertEqual(identity.appVersion, "0.6.1")
+        XCTAssertEqual(identity.appVersion, "0.6.2-beta.1")
         XCTAssertEqual(identity.pid, 4242)
     }
 
@@ -577,6 +577,31 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(json["send"])
         XCTAssertNil(json["messageSent"])
         XCTAssertEqual(json["confirmStudentMapping"] as? Bool, false)
+    }
+
+    func testDraftLiveMatchCanRequestExpandedScope() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (makeResponse(url: request.url!), #"{"token":"match-token"}"#.data(using: .utf8)!)
+            }
+            capturedRequest = request
+            let response = #"{"scope":"expanded","limit":250,"scannedCount":250,"totalRowCount":300,"matches":[{"conversationId":"synthetic-chat","status":"not_found"}]}"#
+            return (makeResponse(url: request.url!), response.data(using: .utf8)!)
+        }
+
+        let response = try await APIClient(baseURL: testBaseURL).matchLiveDraftConversations(
+            conversationIds: ["synthetic-chat"],
+            scope: "expanded"
+        )
+
+        XCTAssertEqual(response.scope, "expanded")
+        XCTAssertEqual(response.limit, 250)
+        let body = try XCTUnwrap(capturedRequest.flatMap { extractBody(from: $0) })
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["scope"] as? String, "expanded")
+        XCTAssertEqual(json["conversationIds"] as? [String], ["synthetic-chat"])
     }
 
     func testUnreadRestoreAuthorizationIsSeparateAndNeverRequestsSend() async throws {

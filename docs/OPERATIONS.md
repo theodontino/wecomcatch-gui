@@ -172,7 +172,7 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For the WCG v0.6.1 release candidate, the recommended downstream pair is Student Track v1.1.4.
+For the WCG v0.6.2-beta.1 source release, the recommended downstream pair is Student Track v1.1.4.
 The handoff v1 fields, directory structure and atomic write order are stable across
 this release pair; revision publishing still requires a fresh Student Track
 capability directory before WCG publishes a package.
@@ -266,13 +266,15 @@ conversation. The teacher verifies the recipient before sending. The helper
 never presses Send or Return and never overwrites an
 existing draft. Before each draft write WCG reads a fresh snapshot of the first 50
 sidebar conversations and locates only that target. If it is absent (not ambiguous),
-WCG takes one fallback snapshot of the first 150 rows. A later draft never reuses the
+WCG takes fallback snapshots of the first 150 and then 250 rows. A later draft never reuses the
 previous row index. Only a unique live match may be selected automatically.
 Selection revalidates the left-sidebar title and, for duplicate titles, the preview
 before changing the selected row; the draft helper then independently verifies the
 chat-header title. Missing or ambiguous matches require the teacher to open the
-conversation manually and choose either **仅本次使用** or **确认并记住**. Remembering
-the choice replaces the student's other valid conversation mappings for that source.
+conversation manually. Retryable missing/changed matches offer **自动重新匹配并填入**
+as well as the manual current-conversation path; duplicate-title identity remains manual-only.
+The manual choice can be **仅本次使用** or **确认并记住**. Remembering the choice replaces
+the student's other valid conversation mappings for that source.
 WCG retries transient missing or timeout results for a short bounded interval while
 WeCom finishes loading the conversation pane, but existing composer content is
 checked once and is never retried. Composer discovery hit-tests a bounded region inside the
@@ -304,7 +306,9 @@ unsaved change and states which persisted value the next sync will actually use.
 Enable or disable the capability in **设置与隐私 → 草稿填入授权**. Once enabled,
 open **已归档会话**, select a conversation, write the draft and choose
 **填入企微（不发送）**. Keep WeCom open and unlocked. A busy control lease, a
-missing live match after both bounded scans, a missing composer or existing composer
+missing live match after all three bounded scans, a missing composer or existing composer
 content stops the operation without changing the input box. WCG never traverses the full sidebar
 for draft fill; always confirm the recipient in WeCom before manually
-sending.
+sending. Student/contact and target-conversation binding lists use a searchable single-select
+popover; filtering is by student name or conversation title, while duplicate results retain a
+short identifier for explicit disambiguation.

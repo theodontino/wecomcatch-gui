@@ -24,6 +24,7 @@ struct ConversationsView: View {
     @State private var draft: String = ""
     @State private var draftBusy: Bool = false
     @State private var requiresCurrentSelection: Bool = false
+    @State private var draftRetryCode: String?
     @State private var eventRefreshTask: Task<Void, Never>?
 
     private var filtered: [Conversation] {
@@ -108,8 +109,12 @@ struct ConversationsView: View {
                             draftEnabled: operations.draftInsertionEnabled == true,
                             draftBusy: draftBusy,
                             requiresCurrentSelection: requiresCurrentSelection,
+                            retryCode: draftRetryCode,
                             onFill: { useCurrentSelection in
                                 Task { await fillDraft(useCurrentSelection: useCurrentSelection) }
+                            },
+                            onAutomaticRetry: {
+                                Task { await fillDraft(useCurrentSelection: false) }
                             }
                         )
                     } else {
@@ -172,6 +177,7 @@ struct ConversationsView: View {
             messages = []
             draft = ""
             requiresCurrentSelection = false
+            draftRetryCode = nil
         }
         do {
             let result = try await appModel.apiClient.fetchMessages(conversationId: conversation.id, limit: 300)
@@ -193,6 +199,7 @@ struct ConversationsView: View {
         draft = ""
         loadingMessages = false
         requiresCurrentSelection = false
+        draftRetryCode = nil
     }
 
     private func loadOperations() async {
@@ -219,23 +226,20 @@ struct ConversationsView: View {
                 draft = ""
                 draftBusy = false
                 requiresCurrentSelection = false
+                draftRetryCode = nil
                 appModel.notify("草稿已填入「\(selected.title ?? "目标会话")」，共 \(result.draftLength) 个字符；没有发送")
             }
         } catch let error as APIError {
-            let selectionCodes = Set([
-                "conversation_identity_ambiguous",
-                "conversation_not_available",
-                "conversation_changed",
-                "current_conversation_not_target",
-            ])
             await MainActor.run {
                 draftBusy = false
-                requiresCurrentSelection = error.code.map(selectionCodes.contains) ?? false
+                draftRetryCode = error.code
+                requiresCurrentSelection = DraftRetryPolicy.allowsManualSelection(for: error.code)
                 appModel.notify(error.localizedDescription)
             }
         } catch {
             await MainActor.run {
                 draftBusy = false
+                draftRetryCode = nil
                 appModel.notify(error.localizedDescription)
             }
         }
@@ -274,6 +278,38 @@ private enum DraftSafetyViolation: LocalizedError {
 
     var errorDescription: String? {
         "草稿接口返回了未知发送状态，已停止后续操作"
+    }
+}
+
+/// 草稿失败后的安全分流策略：自动重试只处理可重新观测的临时状态，身份歧义仍必须人工确认。
+enum DraftRetryPolicy {
+    static let manualSelectionCodes: Set<String> = [
+        "conversation_identity_ambiguous",
+        "conversation_not_available",
+        "conversation_changed",
+        "current_conversation_not_target",
+        "conversation_mismatch",
+    ]
+
+    static let automaticRetryCodes: Set<String> = [
+        "conversation_not_available",
+        "conversation_changed",
+        "conversation_snapshot_failed",
+        "composer_not_found",
+        "conversation_mismatch",
+        "draft_helper_timeout",
+        "wecom_control_busy",
+        "wecom_window_resize_failed",
+    ]
+
+    static func allowsManualSelection(for code: String?) -> Bool {
+        guard let code else { return false }
+        return manualSelectionCodes.contains(code)
+    }
+
+    static func allowsAutomaticRetry(for code: String?) -> Bool {
+        guard let code else { return false }
+        return automaticRetryCodes.contains(code)
     }
 }
 
@@ -381,13 +417,12 @@ private struct DraftPackageSection: View {
 
             if ["mapping_missing", "mapping_ambiguous"].contains(item.status) {
                 HStack(spacing: 8) {
-                    Picker("目标会话", selection: conversationBinding(for: item.itemId)) {
-                        Text("选择归档会话…").tag("")
-                        ForEach(candidateChoices(for: item), id: \.conversationId) { candidate in
-                            Text(candidate.conversationTitle ?? "未命名会话")
-                                .tag(candidate.conversationId)
-                        }
-                    }
+                    SearchableSingleChoicePicker(
+                        title: "目标会话",
+                        placeholder: "选择归档会话…",
+                        choices: conversationSearchChoices(for: item),
+                        selection: conversationBinding(for: item.itemId)
+                    )
                     .frame(minWidth: 220)
 
                     manualButtons(for: item)
@@ -398,7 +433,7 @@ private struct DraftPackageSection: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    manualButtons(for: item)
+                    retryButtons(for: item)
                 }
             } else if item.status == "ready" {
                 HStack {
@@ -411,22 +446,11 @@ private struct DraftPackageSection: View {
                 }
             } else if item.status == "failed", item.retryable == true {
                 HStack {
-                    Text("重试前会重新读取并校验企微会话位置。")
+                    Text("可以重新匹配企微会话，或手动选中后校验。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(busyItemID == item.itemId ? "正在重新校验…" : "重试填入（不发送）") {
-                        Task {
-                            await fillSingle(
-                                item,
-                                useCurrentSelection: item.useCurrentSelection == true,
-                                mappingDecision: item.mappingDecision ?? "none"
-                            )
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
-                    .disabled(!enabled || batchBusy || busyItemID != nil)
+                    retryButtons(for: item)
                 }
             }
         }
@@ -451,6 +475,26 @@ private struct DraftPackageSection: View {
         .buttonStyle(.bordered)
         .tint(.orange)
         .disabled(!enabled || item.conversationId == nil || batchBusy || busyItemID != nil)
+    }
+
+    @ViewBuilder
+    private func retryButtons(for item: DraftPackagePreviewItem) -> some View {
+        HStack(spacing: 8) {
+            if DraftRetryPolicy.allowsAutomaticRetry(for: item.errorCode) {
+                Button(busyItemID == item.itemId ? "正在重新匹配…" : "自动重新匹配并填入") {
+                    Task {
+                        await fillSingle(item, useCurrentSelection: false, mappingDecision: "none")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .disabled(!enabled || batchBusy || busyItemID != nil)
+            }
+
+            if item.conversationId != nil, item.errorCode != "existing_draft_present" {
+                manualButtons(for: item)
+            }
+        }
     }
 
     private func importPackage(_ result: Result<[URL], Error>) async {
@@ -494,7 +538,8 @@ private struct DraftPackageSection: View {
         let result = await performFill(
             item,
             useCurrentSelection: useCurrentSelection,
-            mappingDecision: mappingDecision
+            mappingDecision: mappingDecision,
+            forceRelocate: !useCurrentSelection
         )
         await MainActor.run {
             busyItemID = nil
@@ -542,9 +587,15 @@ private struct DraftPackageSection: View {
     private func performFill(
         _ original: DraftPackagePreviewItem,
         useCurrentSelection: Bool = false,
-        mappingDecision: String = "none"
+        mappingDecision: String = "none",
+        forceRelocate: Bool = false
     ) async -> DraftFillAttempt {
         var item = currentItem(original.itemId) ?? original
+        if forceRelocate && !useCurrentSelection {
+            // 自动重试必须丢弃旧行号；企微侧栏可能在上一次失败后已经重排。
+            item.liveRowIndex = nil
+            item.liveExpectedSubtitle = ""
+        }
         do {
             if !useCurrentSelection && item.liveRowIndex == nil {
                 item = try await locate(item)
@@ -588,13 +639,7 @@ private struct DraftPackageSection: View {
                 message: response.mappingSaved == true ? "会话映射已记住" : (response.mappingWarning ?? "")
             )
         } catch let error as APIError {
-            let selectionCodes = Set([
-                "conversation_identity_ambiguous",
-                "conversation_not_available",
-                "conversation_changed",
-                "current_conversation_not_target",
-            ])
-            let needsSelection = error.code.map(selectionCodes.contains) ?? false
+            let needsSelection = DraftRetryPolicy.allowsManualSelection(for: error.code)
             item.status = needsSelection ? "needs_current_selection" : "failed"
             item.error = error.localizedDescription
             item.errorCode = error.code
@@ -636,13 +681,17 @@ private struct DraftPackageSection: View {
             return item
         }
 
-        let recent = try await appModel.apiClient.matchLiveDraftConversations(
+        var match = try await appModel.apiClient.matchLiveDraftConversations(
             conversationIds: [conversationId], scope: "recent"
-        )
-        var match = recent.matches.first
+        ).matches.first
         if match?.status == "not_found" {
             match = try await appModel.apiClient.matchLiveDraftConversations(
                 conversationIds: [conversationId], scope: "extended"
+            ).matches.first
+        }
+        if match?.status == "not_found" {
+            match = try await appModel.apiClient.matchLiveDraftConversations(
+                conversationIds: [conversationId], scope: "expanded"
             ).matches.first
         }
 
@@ -651,13 +700,21 @@ private struct DraftPackageSection: View {
             item.liveRowIndex = match?.rowIndex
             item.liveExpectedSubtitle = match?.expectedSubtitle ?? ""
             item.error = nil
+            item.errorCode = nil
+            item.retryable = true
         } else {
             item.status = "needs_current_selection"
             item.liveRowIndex = nil
             item.liveExpectedSubtitle = ""
-            item.error = match?.status == "ambiguous"
-                ? "会话匹配存在歧义，请人工确认"
-                : "企微前 150 个会话均未找到，请人工确认"
+            if match?.status == "ambiguous" {
+                item.error = "会话匹配存在歧义，请人工确认"
+                item.errorCode = "conversation_identity_ambiguous"
+                item.retryable = false
+            } else {
+                item.error = "企微前 250 个会话均未找到，请人工确认"
+                item.errorCode = "conversation_not_available"
+                item.retryable = true
+            }
         }
         return item
     }
@@ -689,6 +746,29 @@ private struct DraftPackageSection: View {
         if !item.conversationCandidates.isEmpty { return item.conversationCandidates }
         return conversations.map {
             DraftConversationCandidate(conversationId: $0.id, conversationTitle: $0.title)
+        }
+    }
+
+    private func conversationSearchChoices(for item: DraftPackagePreviewItem) -> [SearchableChoice] {
+        let candidates = candidateChoices(for: item)
+        var titleCounts: [String: Int] = [:]
+        for candidate in candidates {
+            let title = (candidate.conversationTitle ?? "未命名会话")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            titleCounts[title, default: 0] += 1
+        }
+        return candidates.map { candidate in
+            let title = (candidate.conversationTitle ?? "未命名会话")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let subtitle = titleCounts[title, default: 0] > 1
+                ? "会话标识 · \(String(candidate.conversationId.suffix(8)))"
+                : nil
+            return SearchableChoice(
+                id: candidate.conversationId,
+                title: title,
+                searchText: title,
+                subtitle: subtitle
+            )
         }
     }
 
@@ -780,7 +860,9 @@ private struct MessagePane: View {
     let draftEnabled: Bool
     let draftBusy: Bool
     let requiresCurrentSelection: Bool
+    let retryCode: String?
     let onFill: (Bool) -> Void
+    let onAutomaticRetry: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -851,7 +933,7 @@ private struct MessagePane: View {
                 } else if requiresCurrentSelection {
                     AmberBanner(
                         text: "需要你确认同名会话",
-                        description: "先在企业微信手动打开正确会话并保持选中；WCG 不按姓名猜测。",
+                        description: "可以自动重新匹配；如果仍有歧义，请在企业微信手动打开正确会话并保持选中。",
                         slim: true
                     )
                 }
@@ -862,17 +944,39 @@ private struct MessagePane: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Button {
-                        onFill(requiresCurrentSelection)
-                    } label: {
-                        Text(draftBusy
-                            ? "正在校验…"
-                            : (requiresCurrentSelection ? "校验当前会话并填入" : "填入企微（不发送）"))
+                    if DraftRetryPolicy.allowsAutomaticRetry(for: retryCode) {
+                        Button {
+                            onAutomaticRetry()
+                        } label: {
+                            Text(draftBusy ? "正在重新匹配…" : "自动重新匹配并填入")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .disabled(!draftEnabled || draftBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .fixedSize()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(requiresCurrentSelection ? .orange : .accentColor)
-                    .disabled(!draftEnabled || draftBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .fixedSize()
+
+                    if requiresCurrentSelection {
+                        Button {
+                            onFill(true)
+                        } label: {
+                            Text(draftBusy ? "正在校验…" : "手动选择当前会话并填入")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .disabled(!draftEnabled || draftBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .fixedSize()
+                    } else if retryCode == nil {
+                        Button {
+                            onFill(false)
+                        } label: {
+                            Text(draftBusy ? "正在校验…" : "填入企微（不发送）")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.accentColor)
+                        .disabled(!draftEnabled || draftBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .fixedSize()
+                    }
                 }
             }
             .padding(12)

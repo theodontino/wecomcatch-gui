@@ -23,6 +23,7 @@ DRAFT_READY_RETRY_SECONDS = 0.4
 DRAFT_HELPER_TIMEOUT_SECONDS = 5
 DRAFT_RECENT_CONVERSATION_LIMIT = 50
 DRAFT_EXTENDED_CONVERSATION_LIMIT = 150
+DRAFT_EXPANDED_CONVERSATION_LIMIT = 250
 NATIVE_SOURCE = PROJECT_ROOT / "native" / "AXDraft.m"
 NATIVE_BINARY = BUILD_DIR / "axdraft"
 
@@ -148,32 +149,45 @@ def fill_conversation_draft(
                             "conversation_identity_ambiguous",
                             "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
                         ) from error
-                    try:
-                        payload = read_conversation_rows(
-                            applications,
-                            visible_only=False,
-                            max_rows=DRAFT_EXTENDED_CONVERSATION_LIMIT,
-                        )
-                    except RuntimeError as extended_error:
-                        raise DraftOperationError(
-                            "conversation_snapshot_failed",
-                            "无法读取企微前 150 个会话",
-                            retryable=True,
-                        ) from extended_error
-                    candidates = conversation_candidates_from_rows(payload)
-                    try:
-                        resolved = resolve_conversation_candidate(candidates, target)
-                    except RuntimeError as extended_error:
-                        if _same_title_candidates(candidates, target):
+                    resolved = None
+                    for row_limit in (
+                        DRAFT_EXTENDED_CONVERSATION_LIMIT,
+                        DRAFT_EXPANDED_CONVERSATION_LIMIT,
+                    ):
+                        try:
+                            payload = read_conversation_rows(
+                                applications,
+                                visible_only=False,
+                                max_rows=row_limit,
+                            )
+                        except RuntimeError as expanded_error:
                             raise DraftOperationError(
-                                "conversation_identity_ambiguous",
-                                "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
-                            ) from extended_error
+                                "conversation_snapshot_failed",
+                                f"无法读取企微前 {row_limit} 个会话",
+                                retryable=True,
+                            ) from expanded_error
+                        candidates = conversation_candidates_from_rows(payload)
+                        try:
+                            resolved = resolve_conversation_candidate(candidates, target)
+                            break
+                        except RuntimeError as expanded_error:
+                            if _same_title_candidates(candidates, target):
+                                raise DraftOperationError(
+                                    "conversation_identity_ambiguous",
+                                    "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                                ) from expanded_error
+                            if row_limit == DRAFT_EXPANDED_CONVERSATION_LIMIT:
+                                raise DraftOperationError(
+                                    "conversation_not_available",
+                                    "当前前 250 个会话中仍未找到该会话；请在企微中手动打开后重试",
+                                    retryable=True,
+                                ) from expanded_error
+                    if resolved is None:
                         raise DraftOperationError(
                             "conversation_not_available",
-                            "当前前 150 个会话中仍未找到该会话；请在企微中手动打开后重试",
+                            "当前前 250 个会话中仍未找到该会话；请在企微中手动打开后重试",
                             retryable=True,
-                        ) from extended_error
+                        ) from None
                 if resolved.get("identity_ambiguous"):
                     raise DraftOperationError(
                         "conversation_identity_ambiguous",
@@ -182,10 +196,10 @@ def fill_conversation_draft(
                 live_row_index = int(resolved["row_index"])
                 live_expected_subtitle = resolved.get("subtitle")
         if not use_current_selection:
-            if not 0 <= int(live_row_index) < DRAFT_EXTENDED_CONVERSATION_LIMIT:
+            if not 0 <= int(live_row_index) < DRAFT_EXPANDED_CONVERSATION_LIMIT:
                 raise DraftOperationError(
                     "conversation_not_available",
-                    "会话位置超出当前前 150 个会话范围；请重新定位或手动打开",
+                    "会话位置超出当前前 250 个会话范围；请重新定位或手动打开",
                     retryable=True,
                 )
             try:
@@ -196,11 +210,11 @@ def fill_conversation_draft(
                     expected_subtitle=live_expected_subtitle,
                 )
             except RuntimeError as error:
-                live_scope_limit = (
-                    DRAFT_EXTENDED_CONVERSATION_LIMIT
-                    if int(live_row_index) >= DRAFT_RECENT_CONVERSATION_LIMIT
-                    else DRAFT_RECENT_CONVERSATION_LIMIT
-                )
+                live_scope_limit = DRAFT_RECENT_CONVERSATION_LIMIT
+                if int(live_row_index) >= DRAFT_EXTENDED_CONVERSATION_LIMIT:
+                    live_scope_limit = DRAFT_EXPANDED_CONVERSATION_LIMIT
+                elif int(live_row_index) >= DRAFT_RECENT_CONVERSATION_LIMIT:
+                    live_scope_limit = DRAFT_EXTENDED_CONVERSATION_LIMIT
                 raise DraftOperationError(
                     "conversation_changed",
                     f"当前前 {live_scope_limit} 个会话已发生变化；请重新定位或手动打开后重试",
@@ -248,12 +262,17 @@ def match_recent_conversations(
         if bounded_limit not in {
             DRAFT_RECENT_CONVERSATION_LIMIT,
             DRAFT_EXTENDED_CONVERSATION_LIMIT,
+            DRAFT_EXPANDED_CONVERSATION_LIMIT,
         }:
             raise DraftOperationError(
                 "draft_batch_invalid",
-                "企微会话扫描范围只能是前 50 行或前 150 行",
+                "企微会话扫描范围只能是前 50、150 或 250 行",
             )
-        scope = "recent" if bounded_limit == DRAFT_RECENT_CONVERSATION_LIMIT else "extended"
+        scope = {
+            DRAFT_RECENT_CONVERSATION_LIMIT: "recent",
+            DRAFT_EXTENDED_CONVERSATION_LIMIT: "extended",
+            DRAFT_EXPANDED_CONVERSATION_LIMIT: "expanded",
+        }[bounded_limit]
     profile = (config.get("source_profile") or {}).get("id") or PROJECT_ROOT.name
     try:
         lease = WeComControlLease.acquire(f"{profile}:draft-match")

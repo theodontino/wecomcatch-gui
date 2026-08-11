@@ -125,9 +125,43 @@ static NSString *ConversationRowFingerprint(NSDictionary *summary) {
     return [parts componentsJoinedByString:@"\x1e"];
 }
 
-static NSInteger ConversationRowIndex(AXUIElementRef table, AXUIElementRef row, NSInteger fallback) {
+// Some WeCom AX trees expose a non-conversation child at source index 0, which
+// makes AXIndexForChildUIElement one-based for actual conversation rows. Keep
+// synthetic NSTableView fixtures and other 0-based tables working by deriving
+// the offset from the minimum valid row index instead of assuming one base.
+static NSInteger ConversationRowIndexOffset(AXUIElementRef table, NSArray *fallbackRows) {
+    id indexedRows = AXAttribute(table, kAXRowsAttribute);
+    NSArray *rows = [indexedRows isKindOfClass:[NSArray class]] && [(NSArray *)indexedRows count] > 0
+        ? indexedRows
+        : fallbackRows;
+    if (![rows isKindOfClass:[NSArray class]]) return 0;
+    NSInteger minimumIndex = NSIntegerMax;
+    for (id rowObject in rows) {
+        AXUIElementRef row = (__bridge AXUIElementRef)rowObject;
+        CGSize size = AXSize(row);
+        NSString *role = AXRole(row);
+        BOOL validRow = [role isEqualToString:(__bridge NSString *)kAXRowRole]
+            && size.width >= 180 && size.width <= 400
+            && ((size.height >= 50 && size.height <= 90) || size.height == 0);
+        if (!validRow) continue;
+        NSNumber *sourceIndex = AXChildIndex(table, row);
+        if (!sourceIndex) continue;
+        NSInteger index = [sourceIndex integerValue];
+        if (index >= 0) minimumIndex = MIN(minimumIndex, index);
+    }
+    return minimumIndex == NSIntegerMax ? 0 : minimumIndex;
+}
+
+static NSInteger ConversationRowIndex(
+    AXUIElementRef table,
+    AXUIElementRef row,
+    NSInteger fallback,
+    NSInteger indexOffset
+) {
     NSNumber *sourceIndex = AXChildIndex(table, row);
-    return sourceIndex ? [sourceIndex integerValue] : fallback;
+    if (!sourceIndex) return fallback;
+    NSInteger normalized = [sourceIndex integerValue] - indexOffset;
+    return normalized >= 0 ? normalized : fallback;
 }
 
 static NSArray *StaticTexts(NSDictionary *summary) {
@@ -277,6 +311,7 @@ static AXUIElementRef FindConversationScrollBar(AXUIElementRef element, NSIntege
 }
 
 static AXUIElementRef RowForGlobalIndex(AXUIElementRef table, NSArray *tableChildren, NSInteger requestedRow) {
+    NSInteger indexOffset = ConversationRowIndexOffset(table, tableChildren);
     for (NSInteger index = 0; index < (NSInteger)tableChildren.count; index++) {
         AXUIElementRef child = (__bridge AXUIElementRef)tableChildren[index];
         CGSize size = AXSize(child);
@@ -284,7 +319,7 @@ static AXUIElementRef RowForGlobalIndex(AXUIElementRef table, NSArray *tableChil
             && size.width >= 180 && size.width <= 400
             && size.height >= 50 && size.height <= 90;
         if (!validRow) continue;
-        if (ConversationRowIndex(table, child, index) == requestedRow) return child;
+        if (ConversationRowIndex(table, child, index, indexOffset) == requestedRow) return child;
     }
     NSArray *visibleRows = VisibleConversationRows(table);
     for (NSInteger index = 0; index < (NSInteger)visibleRows.count; index++) {
@@ -294,7 +329,7 @@ static AXUIElementRef RowForGlobalIndex(AXUIElementRef table, NSArray *tableChil
             && size.width >= 180 && size.width <= 400
             && size.height >= 50 && size.height <= 90;
         if (!validRow) continue;
-        if (ConversationRowIndex(table, child, index) == requestedRow) return child;
+        if (ConversationRowIndex(table, child, index, indexOffset) == requestedRow) return child;
     }
     if (requestedRow >= 0 && requestedRow < (NSInteger)tableChildren.count) {
         AXUIElementRef child = (__bridge AXUIElementRef)tableChildren[requestedRow];
@@ -587,9 +622,16 @@ int main(int argc, const char *argv[]) {
             if (![allRows isKindOfClass:[NSArray class]]) {
                 allRows = AXAttribute(conversationTable, kAXChildrenAttribute);
             }
-            NSUInteger totalRowCount = [allRows isKindOfClass:[NSArray class]]
+            NSUInteger rawTotalRowCount = [allRows isKindOfClass:[NSArray class]]
                 ? [allRows count]
                 : [StrictVisibleConversationRows(conversationTable) count];
+            NSArray *indexRows = [allRows isKindOfClass:[NSArray class]]
+                ? allRows
+                : StrictVisibleConversationRows(conversationTable);
+            NSInteger indexOffset = ConversationRowIndexOffset(conversationTable, indexRows);
+            NSUInteger totalRowCount = rawTotalRowCount >= (NSUInteger)indexOffset
+                ? rawTotalRowCount - (NSUInteger)indexOffset
+                : rawTotalRowCount;
             NSMutableDictionary<NSString *, NSDictionary *> *rowsByIndex = [NSMutableDictionary dictionary];
             NSMutableDictionary<NSString *, NSString *> *fingerprintsByIndex = [NSMutableDictionary dictionary];
             NSInteger rounds = 0;
@@ -634,7 +676,8 @@ int main(int argc, const char *argv[]) {
                         liveRows = AXAttribute(conversationTable, kAXChildrenAttribute);
                     }
                     if ([liveRows isKindOfClass:[NSArray class]]
-                        && [liveRows count] != totalRowCount) {
+                        && ([liveRows count] < (NSUInteger)indexOffset
+                            || [liveRows count] - (NSUInteger)indexOffset != totalRowCount)) {
                         scanError = @"Conversation row count changed during bounded sidebar scan";
                         break;
                     }
@@ -652,7 +695,9 @@ int main(int argc, const char *argv[]) {
                         && size.width >= 180 && size.width <= 400
                         && size.height >= 50 && size.height <= 90;
                     if (!validRow) continue;
-                    NSInteger rowIndex = ConversationRowIndex(conversationTable, row, index);
+                    NSInteger rowIndex = ConversationRowIndex(
+                        conversationTable, row, index, indexOffset
+                    );
                     if (boundedPrefix && (rowIndex < 0 || rowIndex >= requestedRowLimit)) continue;
                     NSString *key = [NSString stringWithFormat:@"%ld", (long)rowIndex];
                     NSDictionary *summary = ConversationRowSummary(row, rowIndex);
@@ -750,12 +795,21 @@ int main(int argc, const char *argv[]) {
                     ? AXAttribute(conversationTable, kAXChildrenAttribute)
                     : nil;
             }
-            NSUInteger totalRowCount = [allRows isKindOfClass:[NSArray class]]
+            NSUInteger rawTotalRowCount = [allRows isKindOfClass:[NSArray class]]
                 ? [allRows count]
                 : [visibleRows count];
+            NSArray *indexRows = [allRows isKindOfClass:[NSArray class]] ? allRows : visibleRows;
+            NSInteger indexOffset = ConversationRowIndexOffset(conversationTable, indexRows);
+            NSUInteger totalRowCount = rawTotalRowCount >= (NSUInteger)indexOffset
+                ? rawTotalRowCount - (NSUInteger)indexOffset
+                : rawTotalRowCount;
             NSArray *rowsToSummarize = listVisibleConversations ? visibleRows : allRows;
             NSInteger rowLimit = (NSInteger)rowsToSummarize.count;
-            if (maxConversationRows > 0) rowLimit = MIN(rowLimit, maxConversationRows);
+            if (maxConversationRows > 0) {
+                NSInteger rawLimit = maxConversationRows
+                    + (listVisibleConversations ? 0 : indexOffset);
+                rowLimit = MIN(rowLimit, rawLimit);
+            }
             for (NSInteger index = 0; index < rowLimit; index++) {
                 AXUIElementRef row = (__bridge AXUIElementRef)rowsToSummarize[index];
                 CGSize size = AXSize(row);
@@ -763,7 +817,12 @@ int main(int argc, const char *argv[]) {
                     && size.width >= 180 && size.width <= 400
                     && size.height >= 50 && size.height <= 90;
                 if (validRow) {
-                    NSInteger rowIndex = ConversationRowIndex(conversationTable, row, index);
+                    NSInteger rowIndex = ConversationRowIndex(
+                        conversationTable,
+                        row,
+                        listVisibleConversations ? index : MAX(index - indexOffset, 0),
+                        indexOffset
+                    );
                     [summaries addObject:ConversationRowSummary(row, rowIndex)];
                 }
             }

@@ -28,6 +28,7 @@ final class AppModel {
     var pipelineActivity: PipelineActivityInfo?
     var activePipelineOperation: String?
     var dashboardSupplementStatus = DashboardSupplementStatus()
+    var dashboardExceptionSummary = DashboardExceptionSummary()
     var dashboardContext = DashboardContext()
 
     var globalActivity: PipelineActivityInfo? {
@@ -279,6 +280,7 @@ final class AppModel {
         lastOverview = overview
         backgroundTasks = overview.tasks
         dashboardSupplementStatus = DashboardSupplementStatus()
+        dashboardExceptionSummary = DashboardExceptionSummary()
 
         async let triageTask = apiClient.fetchTriageProgress()
         async let handoffTask = apiClient.fetchHandoff()
@@ -301,7 +303,9 @@ final class AppModel {
             }
         }
         if let exceptions = try? await exceptionsTask {
-            lastOverview?.openExceptions = exceptions.total
+            let summary = DashboardExceptionSummary(counts: exceptions.counts)
+            dashboardExceptionSummary = summary
+            lastOverview?.openExceptions = summary.actionableCount
             dashboardSupplementStatus.exceptionsLoaded = true
         }
     }
@@ -414,6 +418,36 @@ struct DashboardSupplementStatus: Equatable {
     var triageLoaded = false
     var handoffLoaded = false
     var exceptionsLoaded = false
+}
+
+enum DashboardExceptionLevel: Equatable {
+    case none
+    case actionable
+    case blocking
+}
+
+struct DashboardExceptionSummary: Equatable {
+    let needsHuman: Int
+    let retryable: Int
+    let trash: Int
+    let systemBlocking: Int
+
+    init(counts: [String: Int] = [:]) {
+        needsHuman = max(0, counts["needs_human"] ?? 0)
+        retryable = max(0, counts["retryable"] ?? 0)
+        trash = max(0, counts["trash"] ?? 0)
+        systemBlocking = max(0, counts["system_blocking"] ?? 0)
+    }
+
+    var actionableCount: Int {
+        needsHuman + retryable + systemBlocking
+    }
+
+    var level: DashboardExceptionLevel {
+        if systemBlocking > 0 { return .blocking }
+        if actionableCount > 0 { return .actionable }
+        return .none
+    }
 }
 
 struct DashboardContext: Equatable {

@@ -391,6 +391,27 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(150, response.json()["limit"])
         match.assert_called_once_with(["chat-1"], visible_only=True)
 
+    def test_draft_live_match_accepts_expanded_250_scope(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        result = {
+            "scope": "expanded",
+            "limit": 250,
+            "scannedCount": 250,
+            "totalRowCount": 565,
+            "matches": [{"conversationId": "chat-1", "status": "not_found"}],
+        }
+        with patch.object(gui_api, "match_recent_conversations", return_value=result) as match:
+            response = self.client.post(
+                "/api/v1/draft-packages/live-match",
+                headers=headers,
+                json={"conversationIds": ["chat-1"], "scope": "expanded"},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(250, response.json()["limit"])
+        match.assert_called_once_with(["chat-1"], visible_only=False, row_limit=250)
+
     def test_transient_composer_timeout_is_scoped_to_one_item(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}

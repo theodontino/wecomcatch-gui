@@ -151,13 +151,14 @@ summary, report, dashboard or page-load code. The persisted `draft-fill-v1`
 authorization is acknowledged once and can be disabled later. Before each draft
 write WCG reads a fresh bounded snapshot of the first 50 sidebar rows and locates
 that one target. Only when the target is absent (not ambiguous) does it take one
-fallback snapshot of the first 150 rows. The write then uses that live row
+fallback snapshots of the first 150 and then 250 rows. The write then uses that live row
 immediately; a later draft never reuses the previous row index. Each
 automatic selection revalidates the expected left-sidebar title and any
 duplicate-title preview, then the native helper independently verifies the chat
 header title before setting exactly one empty, writable composer. Conversations
-outside both bounded snapshots or without a unique match fall back to
-teacher-selected current-conversation filling. That manual choice can be used once
+outside all three bounded snapshots or without a unique match fall back to
+teacher-selected current-conversation filling. Retryable failures expose both a fresh
+automatic re-match and the manual current-conversation path; that manual choice can be used once
 or explicitly remembered; remembering supersedes the student's other valid
 conversation mappings for the same source. The
 teacher verifies the recipient in WeCom before sending; WCG reports this as an

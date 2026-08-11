@@ -38,6 +38,42 @@ final class UIStateLogicTests: XCTestCase {
         )
     }
 
+    func testDraftRetryPolicyKeepsAmbiguousIdentityManualOnly() {
+        XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_not_available"))
+        XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_snapshot_failed"))
+        XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "conversation_not_available"))
+        XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "conversation_identity_ambiguous"))
+        XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_identity_ambiguous"))
+        XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "existing_draft_present"))
+    }
+
+    func testSearchableChoiceFilteringUsesOnlyConfiguredNameOrTitle() {
+        let choices = [
+            SearchableChoice(
+                id: "student-1",
+                title: "林同学 · UH001",
+                searchText: "林同学",
+                subtitle: "一班"
+            ),
+            SearchableChoice(
+                id: "student-2",
+                title: "周同学 · UH002",
+                searchText: "周同学",
+                subtitle: "二班"
+            ),
+        ]
+
+        XCTAssertEqual(
+            ["student-1"],
+            SearchableChoiceFiltering.filter(choices, query: "林").map(\.id)
+        )
+        XCTAssertTrue(
+            SearchableChoiceFiltering.filter(choices, query: "UH001").isEmpty,
+            "学号只用于展示，不参与名称搜索"
+        )
+        XCTAssertEqual(2, SearchableChoiceFiltering.filter(choices, query: " ").count)
+    }
+
     func testConversationListRefreshesForEveryCompletedConversationAndStateChange() throws {
         let runningFour = try JSONDecoder().decode(
             TaskInfo.self,

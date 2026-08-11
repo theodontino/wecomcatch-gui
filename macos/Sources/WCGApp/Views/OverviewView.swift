@@ -80,13 +80,22 @@ struct OverviewView: View {
                 label: "异常",
                 value: metricValue(overview.openExceptions, available: appModel.dashboardSupplementStatus.exceptionsLoaded),
                 systemImage: "exclamationmark.triangle",
-                accent: appModel.dashboardSupplementStatus.exceptionsLoaded && overview.openExceptions > 0 ? .red : nil
+                accent: exceptionAccent
             )
         }
     }
 
     private func metricValue(_ value: Int, available: Bool) -> String {
         available ? "\(value)" : "—"
+    }
+
+    private var exceptionAccent: Color? {
+        guard appModel.dashboardSupplementStatus.exceptionsLoaded else { return nil }
+        switch appModel.dashboardExceptionSummary.level {
+        case .blocking: return .red
+        case .actionable: return .orange
+        case .none: return nil
+        }
     }
 
     private func coverageValue(_ ratio: Double?) -> String {

@@ -868,13 +868,12 @@ struct PipelineView: View {
         switch item.status {
         case "pending_alignment":
             HStack(spacing: 10) {
-                Picker("学生", selection: alignmentBinding(item.id)) {
-                    Text("选择唯一学生…").tag("")
-                    ForEach(directory?.students ?? [], id: \.id) { student in
-                        Text("\(student.name ?? "—") · \(student.studentId ?? "—")").tag(student.id)
-                    }
-                }
-                .pickerStyle(.menu)
+                SearchableSingleChoicePicker(
+                    title: "学生",
+                    placeholder: "选择唯一学生…",
+                    choices: directoryStudentChoices,
+                    selection: alignmentBinding(item.id)
+                )
                 .frame(width: 240)
 
                 Toggle(isOn: rememberBinding(item.id)) {
@@ -928,6 +927,21 @@ struct PipelineView: View {
 
         default:
             EmptyView()
+        }
+    }
+
+    private var directoryStudentChoices: [SearchableChoice] {
+        (directory?.students ?? []).map { student in
+            let normalizedName = student.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = normalizedName.isEmpty ? "未命名学生" : normalizedName
+            let normalizedIdentifier = student.studentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let identifier = normalizedIdentifier.isEmpty ? student.id : normalizedIdentifier
+            return SearchableChoice(
+                id: student.id,
+                title: "\(name) · \(identifier)",
+                searchText: name,
+                subtitle: student.classId.map { "班级 \($0)" }
+            )
         }
     }
 

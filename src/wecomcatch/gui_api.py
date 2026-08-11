@@ -322,7 +322,7 @@ class DraftOperationSettingsRequest(BaseModel):
 class DraftFillRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
     useCurrentSelection: bool = False
-    liveRowIndex: Optional[int] = Field(default=None, ge=0, lt=150)
+    liveRowIndex: Optional[int] = Field(default=None, ge=0, lt=250)
     liveExpectedSubtitle: str = Field(default="", max_length=512)
     studentId: str = Field(default="", max_length=128)
     confirmStudentMapping: bool = False
@@ -331,7 +331,7 @@ class DraftFillRequest(BaseModel):
 
 class DraftLiveMatchRequest(BaseModel):
     conversationIds: list[str] = Field(min_length=1, max_length=100)
-    scope: str = Field(default="visible", pattern="^(visible|recent|extended)$")
+    scope: str = Field(default="visible", pattern="^(visible|recent|extended|expanded)$")
 
 
 class DeleteDataRequest(BaseModel):
@@ -773,10 +773,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             if request.scope == "visible":
                 return match_recent_conversations(request.conversationIds, visible_only=True)
+            row_limit = {
+                "recent": 50,
+                "extended": 150,
+                "expanded": 250,
+            }[request.scope]
             return match_recent_conversations(
                 request.conversationIds,
                 visible_only=False,
-                row_limit=150 if request.scope == "extended" else 50,
+                row_limit=row_limit,
             )
         except DraftOperationError as error:
             raise HTTPException(

@@ -124,6 +124,130 @@ private struct CardSurfaceModifier: ViewModifier {
     }
 }
 
+// MARK: - Searchable single selection
+
+/// 单选搜索项。searchText 只用于筛选，title/subtitle 用于安全展示和区分同名结果。
+struct SearchableChoice: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let searchText: String
+    let subtitle: String?
+
+    init(id: String, title: String, searchText: String? = nil, subtitle: String? = nil) {
+        self.id = id
+        self.title = title
+        self.searchText = searchText ?? title
+        self.subtitle = subtitle
+    }
+}
+
+enum SearchableChoiceFiltering {
+    static func filter(_ choices: [SearchableChoice], query: String) -> [SearchableChoice] {
+        let needle = normalized(query)
+        guard !needle.isEmpty else { return choices }
+        return choices.filter { normalized($0.searchText).contains(needle) }
+    }
+
+    private static func normalized(_ value: String) -> String {
+        value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+}
+
+/// macOS 原生 Picker 菜单没有稳定的搜索体验；此控件用弹窗提供可搜索的单选列表。
+struct SearchableSingleChoicePicker: View {
+    let title: String
+    let placeholder: String
+    let choices: [SearchableChoice]
+    @Binding var selection: String
+
+    @State private var presented = false
+    @State private var query = ""
+
+    private var selectedChoice: SearchableChoice? {
+        choices.first { $0.id == selection }
+    }
+
+    private var filteredChoices: [SearchableChoice] {
+        SearchableChoiceFiltering.filter(choices, query: query)
+    }
+
+    var body: some View {
+        Button {
+            query = ""
+            presented = true
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedChoice?.title ?? placeholder)
+                        .lineLimit(1)
+                    if let subtitle = selectedChoice?.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minWidth: 180, alignment: .leading)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(title)
+        .popover(isPresented: $presented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title)
+                    .font(.headline)
+
+                TextField("搜索\\(title)", text: $query)
+                    .textFieldStyle(.roundedBorder)
+
+                if !selection.isEmpty {
+                    Button("清除当前选择") {
+                        selection = ""
+                        presented = false
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                }
+
+                if filteredChoices.isEmpty {
+                    ContentUnavailableView("没有匹配结果", systemImage: "magnifyingglass")
+                        .frame(width: 300, height: 100)
+                } else {
+                    List(filteredChoices) { choice in
+                        Button {
+                            selection = choice.id
+                            presented = false
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(choice.title)
+                                    .lineLimit(1)
+                                if let subtitle = choice.subtitle, !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.plain)
+                    .frame(width: 300, height: 240)
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
 /// Liquid Glass 卡片（设计规范 3.1/3.2）
 struct GlassCard<Content: View>: View {
     var tint: Color? = nil

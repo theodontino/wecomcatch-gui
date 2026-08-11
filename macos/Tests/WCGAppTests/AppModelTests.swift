@@ -36,6 +36,31 @@ private final class MockBackendController: BackendProcessControlling, @unchecked
 
 final class AppModelTests: XCTestCase {
 
+    func testDashboardExceptionSummaryDefaultsMissingCategoriesToZero() {
+        let summary = DashboardExceptionSummary(counts: ["trash": 128])
+
+        XCTAssertEqual(summary.needsHuman, 0)
+        XCTAssertEqual(summary.retryable, 0)
+        XCTAssertEqual(summary.trash, 128)
+        XCTAssertEqual(summary.systemBlocking, 0)
+        XCTAssertEqual(summary.actionableCount, 0)
+        XCTAssertEqual(summary.level, .none)
+    }
+
+    func testDashboardExceptionSummaryUsesBlockingLevelOnlyForSystemBlocking() {
+        let actionable = DashboardExceptionSummary(
+            counts: ["needs_human": 1, "retryable": 2, "trash": 128]
+        )
+        let blocking = DashboardExceptionSummary(
+            counts: ["needs_human": 1, "system_blocking": 1, "trash": 128]
+        )
+
+        XCTAssertEqual(actionable.actionableCount, 3)
+        XCTAssertEqual(actionable.level, .actionable)
+        XCTAssertEqual(blocking.actionableCount, 2)
+        XCTAssertEqual(blocking.level, .blocking)
+    }
+
     func testAPIBaseURLCanUseAlternateLoopbackPortForIsolatedSmokeTests() {
         let url = AppModel.resolveAPIBaseURL(
             environment: ["WCG_API_BASE_URL": "http://127.0.0.1:3211"]
@@ -298,7 +323,7 @@ final class AppModelTests: XCTestCase {
             case let value where value.hasSuffix("/api/v1/handoff"):
                 body = #"{"root":"/tmp/wcg-fictional-exchange","readyCount":4,"publishedCount":9,"readyItems":[],"packages":[],"revisionCandidates":[]}"#.data(using: .utf8)!
             case let value where value.hasSuffix("/api/v1/exceptions"):
-                body = #"{"scope":"open","category":null,"counts":{},"total":2,"items":[],"categories":[],"labels":{}}"#.data(using: .utf8)!
+                body = #"{"scope":"active","category":null,"counts":{"needs_human":1,"retryable":1,"trash":128,"system_blocking":0},"total":130,"items":[],"categories":[],"labels":{}}"#.data(using: .utf8)!
             default:
                 body = #"{"detail":"not found"}"#.data(using: .utf8)!
                 return (makeResponse(url: request.url!, statusCode: 404), body)
@@ -313,12 +338,72 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(appModel.lastOverview?.pendingHandoff, 4)
         XCTAssertEqual(appModel.lastOverview?.messagePackages, 9)
         XCTAssertEqual(appModel.lastOverview?.openExceptions, 2)
+        XCTAssertEqual(appModel.dashboardExceptionSummary.trash, 128)
+        XCTAssertEqual(appModel.dashboardExceptionSummary.actionableCount, 2)
+        XCTAssertEqual(appModel.dashboardExceptionSummary.level, .actionable)
         XCTAssertEqual(
             appModel.dashboardSupplementStatus,
             DashboardSupplementStatus(triageLoaded: true, handoffLoaded: true, exceptionsLoaded: true)
         )
         XCTAssertEqual(appModel.dashboardContext.sourceID, "source-fictional")
         XCTAssertEqual(appModel.dashboardContext.handoffRoot, "/tmp/wcg-fictional-exchange")
+    }
+
+    @MainActor
+    func testRefreshDashboardExcludesTrashOnlyItemsFromOverview() async throws {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let body: Data
+            switch path {
+            case let value where value.hasSuffix("/api/v1/overview"):
+                body = sampleOverviewJSON.data(using: .utf8)!
+            case let value where value.hasSuffix("/api/v1/triage/progress"):
+                body = #"{"sourceId":"source-fictional","pendingTriage":0}"#.data(using: .utf8)!
+            case let value where value.hasSuffix("/api/v1/handoff"):
+                body = #"{"root":"/tmp/wcg-fictional-exchange","readyCount":0,"publishedCount":9,"readyItems":[],"packages":[],"revisionCandidates":[]}"#.data(using: .utf8)!
+            case let value where value.hasSuffix("/api/v1/exceptions"):
+                body = #"{"scope":"active","category":null,"counts":{"needs_human":0,"retryable":0,"trash":128,"system_blocking":0},"total":128,"items":[],"categories":[],"labels":{}}"#.data(using: .utf8)!
+            default:
+                body = #"{"detail":"not found"}"#.data(using: .utf8)!
+                return (makeResponse(url: request.url!, statusCode: 404), body)
+            }
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let appModel = AppModel()
+        try await appModel.refreshDashboard()
+
+        XCTAssertEqual(appModel.lastOverview?.openExceptions, 0)
+        XCTAssertEqual(appModel.dashboardExceptionSummary.trash, 128)
+        XCTAssertEqual(appModel.dashboardExceptionSummary.level, .none)
+        XCTAssertTrue(appModel.dashboardSupplementStatus.exceptionsLoaded)
+    }
+
+    @MainActor
+    func testRefreshDashboardDoesNotKeepStaleExceptionSeverityWhenFetchFails() async throws {
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/overview") {
+                return (makeResponse(url: request.url!), sampleOverviewJSON.data(using: .utf8)!)
+            }
+            if path.hasSuffix("/api/v1/exceptions") {
+                let body = #"{"detail":"temporary failure"}"#.data(using: .utf8)!
+                return (makeResponse(url: request.url!, statusCode: 503), body)
+            }
+            let body = #"{"detail":"not found"}"#.data(using: .utf8)!
+            return (makeResponse(url: request.url!, statusCode: 404), body)
+        }
+
+        let appModel = AppModel()
+        appModel.dashboardExceptionSummary = DashboardExceptionSummary(
+            counts: ["system_blocking": 1]
+        )
+
+        try await appModel.refreshDashboard()
+
+        XCTAssertEqual(appModel.lastOverview?.openExceptions, 0)
+        XCTAssertEqual(appModel.dashboardExceptionSummary.level, .none)
+        XCTAssertFalse(appModel.dashboardSupplementStatus.exceptionsLoaded)
     }
 
     @MainActor
