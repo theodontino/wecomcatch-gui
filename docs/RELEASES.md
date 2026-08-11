@@ -42,6 +42,14 @@ WCG 只在用户点击“更新花名册”时访问 Student Track 的认证只�
 WCG 0.6.1 候选提交的 snapshot/conformance 证据。真实日常使用按 release checklist 签收；
 回滚 Student Track 前必须停止 WCG 修订发布。handoff v1 字段、目录、原子写顺序和 receipt v1 均不变。
 
+## GitHub Release 自动化
+
+`.github/workflows/release.yml` 监听 `v*` 版本 tag。以后推送版本 tag 后，GitHub Actions
+会自动创建同名 Release，并用 tag 判断是否标记为 prerelease；已经存在的 Release 会安全跳过。
+如果 tag 先于 workflow 推送，可在 Actions 中手动运行该 workflow，输入已有 tag 补建 Release，
+不需要删除或重打 tag。该流程只创建 GitHub Release 元数据，不代表 `.app` 制品、签名或真实使用
+签收已经完成；这些仍以版本化 release evidence 和 release checklist 为准。
+
 ## 发布时的文档检查
 
 每次发布至少同步检查：

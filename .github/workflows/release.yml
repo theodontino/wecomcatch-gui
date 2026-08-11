@@ -1,0 +1,58 @@
+name: Create GitHub Release
+
+# 版本 tag 是唯一的发布入口。该 workflow 只创建 GitHub Release 元数据，
+# 不构建或上传 .app；制品和实际使用签收仍由 release evidence 控制。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要创建 Release 的已有版本 tag，例如 v0.6.2-beta.1'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create release from tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$TAG_NAME" != v[0-9]* ]]; then
+            echo "拒绝非版本 tag: $TAG_NAME" >&2
+            exit 1
+          fi
+
+          if gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release 已存在，跳过: $TAG_NAME"
+            exit 0
+          fi
+
+          release_args=(
+            "$TAG_NAME"
+            --repo "$GH_REPO"
+            --verify-tag
+            --generate-notes
+            --title "WCG ${TAG_NAME#v}"
+          )
+          if [[ "$TAG_NAME" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+
+          gh release create "${release_args[@]}"
