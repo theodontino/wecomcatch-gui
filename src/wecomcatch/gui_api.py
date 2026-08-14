@@ -488,6 +488,9 @@ class DirectionRepairRequest(BaseModel):
     conversationIds: list[str] = Field(default_factory=list, max_length=250)
 
 
+DIRECTION_REPAIR_BATCH_SIZE = 250
+
+
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
     # `static_directory` remains accepted for source compatibility with older
     # test harnesses. The SwiftUI-era backend is API-only and never mounts it.
@@ -708,9 +711,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/directions/repair")
     def start_direction_repair(request: DirectionRepairRequest):
         preview = direction_repair_preview()
-        ids = list(dict.fromkeys(request.conversationIds)) or [
-            item["conversationId"] for item in preview["items"]
-        ]
+        requested_ids = list(dict.fromkeys(request.conversationIds))
+        automatic_batch = not requested_ids
+        ids = requested_ids or [item["conversationId"] for item in preview["items"]]
+        if automatic_batch:
+            ids = ids[:DIRECTION_REPAIR_BATCH_SIZE]
         if not ids:
             return {"status": "complete", "conversationCount": 0, "unknownTextMessages": 0}
         try:
@@ -719,11 +724,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             target_by_id = {item["id"]: item for item in targets}
             if any(conversation_id not in target_by_id for conversation_id in ids):
                 raise ValueError("direction repair target is no longer available")
-            return TASKS.start_direction_task(
+            task = TASKS.start_direction_task(
                 [target_by_id[conversation_id] for conversation_id in ids],
                 load_config(),
                 embedding_profile,
             )
+            if automatic_batch:
+                return {
+                    **task,
+                    "batchConversationCount": len(ids),
+                    "remainingConversationCount": max(0, len(preview["items"]) - len(ids)),
+                }
+            return task
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
 

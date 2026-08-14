@@ -601,6 +601,38 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual("task-local-summary", response.json()["id"])
 
+    def test_direction_repair_defaults_to_one_api_batch_when_preview_exceeds_limit(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        targets = [
+            {"id": f"chat-{index}", "row_index": index, "title": f"会话 {index}"}
+            for index in range(251)
+        ]
+        with (
+            patch.object(gui_api, "direction_repair_targets", return_value=targets),
+            patch.object(
+                gui_api,
+                "direction_coverage",
+                return_value={"text_unknown": 1, "text_total": 1},
+            ),
+            patch.object(gui_api, "load_settings", return_value={}),
+            patch.object(gui_api, "load_config", return_value={}),
+            patch.object(gui_api, "_assigned_model_profile", return_value=None),
+            patch.object(
+                gui_api.TASKS,
+                "start_direction_task",
+                return_value={"id": "direction-task", "status": "running"},
+            ) as start_task,
+        ):
+            response = self.client.post("/api/v1/directions/repair", headers=headers, json={})
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(250, response.json()["batchConversationCount"])
+        self.assertEqual(1, response.json()["remainingConversationCount"])
+        selected = start_task.call_args.args[0]
+        self.assertEqual(250, len(selected))
+        self.assertEqual("chat-0", selected[0]["id"])
+
     def test_triage_run_accepts_limit_and_uses_pending_gate_queue(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
