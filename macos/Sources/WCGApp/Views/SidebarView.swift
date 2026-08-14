@@ -23,7 +23,6 @@ struct SidebarView: View {
             Section("处理") {
                 navItem(.exceptions)
                 navItem(.summaries)
-                navItem(.reports)
             }
             Section("系统") {
                 navItem(.settings)

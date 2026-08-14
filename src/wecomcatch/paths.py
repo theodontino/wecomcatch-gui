@@ -35,6 +35,9 @@ CONVERSATIONS_DIR = RUNTIME_DIR / "conversations"
 EXPORTS_DIR = RUNTIME_DIR / "exports"
 DATABASE_PATH = RUNTIME_DIR / "archive.sqlite3"
 GUI_DATABASE_PATH = _path_from_env("WECOMCATCH_GUI_DATABASE_PATH", RUNTIME_DIR / "gui.sqlite3")
+SEMANTIC_DATABASE_PATH = _path_from_env(
+    "WECOMCATCH_SEMANTIC_DATABASE_PATH", RUNTIME_DIR / "semantic.sqlite3"
+)
 CONFIG_PATH = _path_from_env("WECOMCATCH_CONFIG_PATH", PROJECT_ROOT / "config.local.json")
 EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
 STUDENT_TRACK_EXCHANGE_ROOT = _path_from_env(
@@ -52,5 +55,6 @@ def ensure_layout() -> None:
         JOBS_DIR,
         CONVERSATIONS_DIR,
         EXPORTS_DIR,
+        SEMANTIC_DATABASE_PATH.parent,
     ):
         path.mkdir(parents=True, exist_ok=True)

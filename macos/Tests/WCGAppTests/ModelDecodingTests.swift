@@ -518,7 +518,7 @@ final class ModelDecodingTests: XCTestCase {
         let summary = try decode(json, as: ConversationSummary.self)
         XCTAssertEqual(summary.id, "sum-001")
         XCTAssertEqual(summary.sourceMessageIds, [])
-        XCTAssertEqual(summary.evidence, [:])
+        XCTAssertEqual(summary.evidence, [])
     }
 
     // MARK: - DirectoryResponse 解码

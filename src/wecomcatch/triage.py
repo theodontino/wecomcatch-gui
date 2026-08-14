@@ -159,6 +159,7 @@ def run_semantic_triage(
             "id": reference,
             "sender": messages_by_id[message_id].get("sender"),
             "sentAt": messages_by_id[message_id].get("sentAt"),
+            "direction": messages_by_id[message_id].get("direction") or "unknown",
             "content": messages_by_id[message_id].get("content"),
         }
         for reference, message_id in references.items()

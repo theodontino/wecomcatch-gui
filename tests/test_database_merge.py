@@ -35,8 +35,9 @@ def message(
 
 class DatabaseMergeTest(unittest.TestCase):
     def test_aligns_overlapping_snapshot_without_duplicates(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             first = [message("a", "one"), message("b", "two"), message("c", "three")]
@@ -44,7 +45,9 @@ class DatabaseMergeTest(unittest.TestCase):
             database.merge_messages(first)
             result = database.merge_messages(second)
             with database.connect() as connection:
-                rows = connection.execute("SELECT * FROM messages ORDER BY sequence_order").fetchall()
+                rows = connection.execute(
+                    "SELECT * FROM messages ORDER BY sequence_order"
+                ).fetchall()
 
             self.assertEqual(3, len(rows))
             self.assertEqual(0, result["inserted"])
@@ -52,19 +55,25 @@ class DatabaseMergeTest(unittest.TestCase):
             self.assertEqual("incoming", rows[1]["direction"])
 
     def test_updates_multiple_messages_from_the_same_source_row(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.merge_messages([
-                message("a", "quoted text", source_row=5),
-                message("b", "reply text", source_row=5),
-            ])
+            database.merge_messages(
+                [
+                    message("a", "quoted text", source_row=5),
+                    message("b", "reply text", source_row=5),
+                ]
+            )
 
-            result = database.merge_messages([
-                message("x", "quoted text", "incoming", 0.9, source_row=5),
-                message("y", "reply text", "incoming", 0.9, source_row=5),
-            ], canonical_order=False)
+            result = database.merge_messages(
+                [
+                    message("x", "quoted text", "incoming", 0.9, source_row=5),
+                    message("y", "reply text", "incoming", 0.9, source_row=5),
+                ],
+                canonical_order=False,
+            )
 
             with database.connect() as connection:
                 rows = connection.execute(
@@ -73,31 +82,114 @@ class DatabaseMergeTest(unittest.TestCase):
             self.assertEqual(2, result["matched"])
             self.assertEqual(["incoming", "incoming"], [row["direction"] for row in rows])
 
+    def test_unknown_direction_never_overwrites_known_direction(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
+        ):
+            database.initialize()
+            database.merge_messages([message("a", "same", "incoming", 0.9, source_row=5)])
+            result = database.merge_messages(
+                [message("b", "same", "unknown", 0.99, source_row=5)], canonical_order=False
+            )
+            with database.connect() as connection:
+                direction = connection.execute("SELECT direction FROM messages").fetchone()[0]
+            self.assertEqual(0, result["updated"])
+            self.assertEqual("incoming", direction)
+
+    def test_conflicting_known_direction_requires_exact_row_and_higher_confidence(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
+        ):
+            database.initialize()
+            database.merge_messages([message("a", "same", "incoming", 0.85, source_row=5)])
+            database.merge_messages(
+                [message("b", "same", "outgoing", 0.86, source_row=6)], canonical_order=False
+            )
+            with database.connect() as connection:
+                direction = connection.execute("SELECT direction FROM messages").fetchone()[0]
+            self.assertEqual("incoming", direction)
+
+    def test_same_row_and_body_with_conflicting_time_is_not_a_match(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
+        ):
+            database.initialize()
+            database.merge_messages(
+                [message("old", "好的", source_row=1, sent_at="2026-06-18T09:00:00+08:00")]
+            )
+            result = database.merge_messages(
+                [
+                    message(
+                        "visible",
+                        "好的",
+                        "outgoing",
+                        0.9,
+                        source_row=1,
+                        sent_at="2026-06-18T10:00:00+08:00",
+                    )
+                ],
+                canonical_order=False,
+            )
+            with database.connect() as connection:
+                stored = connection.execute("SELECT direction, sent_at FROM messages").fetchone()
+            self.assertEqual(0, result["updated"])
+            self.assertEqual("unknown", stored["direction"])
+            self.assertEqual("2026-06-18T09:00:00+08:00", stored["sent_at"])
+
+    def test_missing_visible_time_does_not_guess_between_duplicate_bodies(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
+        ):
+            database.initialize()
+            database.merge_messages(
+                [
+                    message("first", "好的", "incoming", 0.8, 1, "2026-06-18T09:00:00+08:00"),
+                    message("second", "好的", "unknown", 0.6, 2, "2026-06-18T10:00:00+08:00"),
+                ]
+            )
+            result = database.merge_messages(
+                [message("visible", "好的", "outgoing", 0.9, 1)],
+                canonical_order=False,
+            )
+            with database.connect() as connection:
+                rows = connection.execute(
+                    "SELECT id, direction FROM messages ORDER BY sequence_order"
+                ).fetchall()
+
+            self.assertEqual(0, result["updated"])
+            self.assertEqual(["incoming", "unknown"], [row["direction"] for row in rows])
+
     def test_matching_message_backfills_absolute_timestamp(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             database.merge_messages([message("a", "one")])
-            database.merge_messages([
-                message(
-                    "b",
-                    "one",
-                    sent_at="2026-06-18T10:30:00+08:00",
-                    time_context="2026-06-18 10:30",
-                )
-            ])
+            database.merge_messages(
+                [
+                    message(
+                        "b",
+                        "one",
+                        sent_at="2026-06-18T10:30:00+08:00",
+                        time_context="2026-06-18 10:30",
+                    )
+                ]
+            )
             with database.connect() as connection:
-                row = connection.execute(
-                    "SELECT sent_at, time_context FROM messages"
-                ).fetchone()
+                row = connection.execute("SELECT sent_at, time_context FROM messages").fetchone()
 
             self.assertEqual("2026-06-18T10:30:00+08:00", row["sent_at"])
             self.assertEqual("2026-06-18 10:30", row["time_context"])
 
     def test_rediscovered_conversation_with_messages_is_not_requeued(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -120,8 +212,9 @@ class DatabaseMergeTest(unittest.TestCase):
             self.assertEqual("complete", status)
 
     def test_partial_scan_does_not_prune_pending_conversations(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidates = [
@@ -146,18 +239,23 @@ class DatabaseMergeTest(unittest.TestCase):
             self.assertEqual(3, count)
 
     def test_clean_database_does_not_create_legacy_conversations_table(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.replace_discovered_conversations([{
-                "id": "ax-legacy",
-                "title": "Legacy Backup",
-                "subtitle": "preview",
-                "identity_hint": "legacy\\0one",
-                "source_role": "AXRow",
-                "row_index": 1,
-            }])
+            database.replace_discovered_conversations(
+                [
+                    {
+                        "id": "ax-legacy",
+                        "title": "Legacy Backup",
+                        "subtitle": "preview",
+                        "identity_hint": "legacy\\0one",
+                        "source_role": "AXRow",
+                        "row_index": 1,
+                    }
+                ]
+            )
 
             with database.connect() as connection:
                 legacy_table = connection.execute(
@@ -170,8 +268,9 @@ class DatabaseMergeTest(unittest.TestCase):
             self.assertEqual(1, new_count)
 
     def test_direction_coverage_counts_text_only_as_actionable_unknown(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             messages = [
@@ -192,19 +291,27 @@ class DatabaseMergeTest(unittest.TestCase):
 
 class NewModelTest(unittest.TestCase):
     def test_view_schema_replacement_is_invisible_to_concurrent_readers(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([{
-                "id": "ax-concurrent", "title": "Concurrent", "subtitle": "preview",
-                "identity_hint": "concurrent", "row_index": 1,
-                "archive_filter": {"excluded": False},
-            }], "scan-concurrent")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-concurrent",
+                        "title": "Concurrent",
+                        "subtitle": "preview",
+                        "identity_hint": "concurrent",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    }
+                ],
+                "scan-concurrent",
+            )
             with database.connect() as connection:
                 connection.execute(
-                    "UPDATE schema_metadata SET value='outdated' "
-                    "WHERE key='view_schema_version'"
+                    "UPDATE schema_metadata SET value='outdated' WHERE key='view_schema_version'"
                 )
             database._INITIALIZED_DATABASES.discard(str(database.DATABASE_PATH.resolve()))
 
@@ -232,8 +339,7 @@ class NewModelTest(unittest.TestCase):
                 try:
                     with database.connect() as connection:
                         row = connection.execute(
-                            "SELECT title FROM conversation_current_state "
-                            "WHERE id='ax-concurrent'"
+                            "SELECT title FROM conversation_current_state WHERE id='ax-concurrent'"
                         ).fetchone()
                     self.assertEqual("Concurrent", row["title"])
                 finally:
@@ -243,22 +349,31 @@ class NewModelTest(unittest.TestCase):
                 self.assertEqual([], worker_errors)
 
     def test_record_scan_creates_registry_and_observation(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidates = [
-                {"id": "ax-test01", "title": "Test Chat", "subtitle": "hello",
-                 "identity_hint": "test chat\\0one", "row_index": 5,
-                 "visible_time": "今天", "unread_count_hint": 2,
-                 "archive_filter": {"excluded": False}},
+                {
+                    "id": "ax-test01",
+                    "title": "Test Chat",
+                    "subtitle": "hello",
+                    "identity_hint": "test chat\\0one",
+                    "row_index": 5,
+                    "visible_time": "今天",
+                    "unread_count_hint": 2,
+                    "archive_filter": {"excluded": False},
+                },
             ]
             result = database.record_scan(candidates, "scan-test")
             self.assertEqual(1, result["observed"])
             self.assertEqual(1, result["new_registrations"])
 
             with database.connect() as conn:
-                reg = conn.execute("SELECT * FROM conversation_registry WHERE registry_id='ax-test01'").fetchone()
+                reg = conn.execute(
+                    "SELECT * FROM conversation_registry WHERE registry_id='ax-test01'"
+                ).fetchone()
                 self.assertIsNotNone(reg)
                 self.assertEqual(0, reg["is_filtered"])
 
@@ -278,29 +393,45 @@ class NewModelTest(unittest.TestCase):
                 self.assertEqual("pending", log["archive_status"])
 
     def test_record_scan_second_run_only_appends_observation(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            candidate = {"id": "ax-test02", "title": "Chat", "identity_hint": "chat\\0one",
-                         "row_index": 1, "archive_filter": {"excluded": False}}
+            candidate = {
+                "id": "ax-test02",
+                "title": "Chat",
+                "identity_hint": "chat\\0one",
+                "row_index": 1,
+                "archive_filter": {"excluded": False},
+            }
             database.record_scan([candidate], "scan-1")
-            database.record_scan([{**candidate, "title": "Chat Renamed", "subtitle": "new preview"}], "scan-2")
+            database.record_scan(
+                [{**candidate, "title": "Chat Renamed", "subtitle": "new preview"}], "scan-2"
+            )
 
             with database.connect() as conn:
                 reg_count = conn.execute("SELECT COUNT(*) FROM conversation_registry").fetchone()[0]
                 self.assertEqual(1, reg_count)
-                obs_count = conn.execute("SELECT COUNT(*) FROM conversation_observations WHERE registry_id='ax-test02'").fetchone()[0]
+                obs_count = conn.execute(
+                    "SELECT COUNT(*) FROM conversation_observations WHERE registry_id='ax-test02'"
+                ).fetchone()[0]
                 self.assertEqual(2, obs_count)
 
     def test_set_conversation_status_writes_last_archived_at(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            candidate = {"id": "ax-test03", "title": "Chat", "identity_hint": "chat\\0one",
-                         "row_index": 1, "visible_time": "下午 2:00",
-                         "archive_filter": {"excluded": False}}
+            candidate = {
+                "id": "ax-test03",
+                "title": "Chat",
+                "identity_hint": "chat\\0one",
+                "row_index": 1,
+                "visible_time": "下午 2:00",
+                "archive_filter": {"excluded": False},
+            }
             database.record_scan([candidate], "scan-1")
             database.set_conversation_status("ax-test03", "complete")
 
@@ -319,16 +450,30 @@ class NewModelTest(unittest.TestCase):
                 self.assertEqual("minute", log["last_observed_time_precision"])
 
     def test_pending_excludes_complete_conversations(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([
-                {"id": "ax-p1", "title": "Pending", "identity_hint": "p\\0one",
-                 "row_index": 1, "archive_filter": {"excluded": False}},
-                {"id": "ax-p2", "title": "Completed", "identity_hint": "p\\0two",
-                 "row_index": 2, "archive_filter": {"excluded": False}},
-            ], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-p1",
+                        "title": "Pending",
+                        "identity_hint": "p\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    },
+                    {
+                        "id": "ax-p2",
+                        "title": "Completed",
+                        "identity_hint": "p\\0two",
+                        "row_index": 2,
+                        "archive_filter": {"excluded": False},
+                    },
+                ],
+                "scan-1",
+            )
             database.set_conversation_status("ax-p2", "complete")
 
             pending = database.pending_conversations(10)
@@ -337,17 +482,23 @@ class NewModelTest(unittest.TestCase):
             self.assertNotIn("ax-p2", pending_ids)
 
     def test_partial_conversation_with_messages_remains_retryable(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([{
-                "id": "conversation",
-                "title": "Retry",
-                "identity_hint": "retry\\0one",
-                "row_index": 1,
-                "archive_filter": {"excluded": False},
-            }], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "conversation",
+                        "title": "Retry",
+                        "identity_hint": "retry\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    }
+                ],
+                "scan-1",
+            )
             database.merge_messages([message("a", "partial content")])
             database.set_conversation_status("conversation", "partial")
 
@@ -356,19 +507,25 @@ class NewModelTest(unittest.TestCase):
             self.assertIn("conversation", pending_ids)
 
     def test_initialize_backfills_absolute_archive_baseline(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([{
-                "id": "ax-backfill",
-                "title": "Backfill",
-                "subtitle": "preview",
-                "identity_hint": "backfill\\0one",
-                "row_index": 1,
-                "visible_time": "下午 2:00",
-                "archive_filter": {"excluded": False},
-            }], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-backfill",
+                        "title": "Backfill",
+                        "subtitle": "preview",
+                        "identity_hint": "backfill\\0one",
+                        "row_index": 1,
+                        "visible_time": "下午 2:00",
+                        "archive_filter": {"excluded": False},
+                    }
+                ],
+                "scan-1",
+            )
             database.set_conversation_status("ax-backfill", "complete")
             with database.connect() as conn:
                 conn.execute(
@@ -394,26 +551,34 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual("preview", baseline["last_observed_subtitle"])
 
     def test_initialize_uses_latest_message_when_old_observation_has_no_time(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([{
-                "id": "conversation",
-                "title": "No sidebar time",
-                "subtitle": "preview",
-                "identity_hint": "no-time\\0one",
-                "row_index": 1,
-                "archive_filter": {"excluded": False},
-            }], "scan-1")
-            database.merge_messages([
-                message(
-                    "latest",
-                    "latest message",
-                    sent_at="2026-06-18T15:30:00+08:00",
-                    time_context="2026-06-18 15:30",
-                )
-            ])
+            database.record_scan(
+                [
+                    {
+                        "id": "conversation",
+                        "title": "No sidebar time",
+                        "subtitle": "preview",
+                        "identity_hint": "no-time\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    }
+                ],
+                "scan-1",
+            )
+            database.merge_messages(
+                [
+                    message(
+                        "latest",
+                        "latest message",
+                        sent_at="2026-06-18T15:30:00+08:00",
+                        time_context="2026-06-18 15:30",
+                    )
+                ]
+            )
             database.set_conversation_status("conversation", "complete")
 
             database.initialize()
@@ -427,38 +592,68 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual("minute", baseline["last_observed_time_precision"])
 
     def test_is_filtered_can_be_unset(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([
-                {"id": "ax-f1", "title": "Excluded", "identity_hint": "f\\0one",
-                 "row_index": 1, "archive_filter": {"excluded": True}},
-            ], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-f1",
+                        "title": "Excluded",
+                        "identity_hint": "f\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": True},
+                    },
+                ],
+                "scan-1",
+            )
 
             with database.connect() as conn:
-                reg = conn.execute("SELECT is_filtered FROM conversation_registry WHERE registry_id='ax-f1'").fetchone()
+                reg = conn.execute(
+                    "SELECT is_filtered FROM conversation_registry WHERE registry_id='ax-f1'"
+                ).fetchone()
                 self.assertEqual(1, reg["is_filtered"])
 
             # Re-scan with filter removed
-            database.record_scan([
-                {"id": "ax-f1", "title": "Excluded", "identity_hint": "f\\0one",
-                 "row_index": 1, "archive_filter": {"excluded": False}},
-            ], "scan-2")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-f1",
+                        "title": "Excluded",
+                        "identity_hint": "f\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    },
+                ],
+                "scan-2",
+            )
 
             with database.connect() as conn:
-                reg = conn.execute("SELECT is_filtered FROM conversation_registry WHERE registry_id='ax-f1'").fetchone()
+                reg = conn.execute(
+                    "SELECT is_filtered FROM conversation_registry WHERE registry_id='ax-f1'"
+                ).fetchone()
                 self.assertEqual(0, reg["is_filtered"])
 
     def test_scan_coverage_reports_missing_from_registry(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([
-                {"id": "ax-c1", "title": "Visible", "identity_hint": "c\\0one",
-                 "row_index": 1, "archive_filter": {"excluded": False}},
-            ], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-c1",
+                        "title": "Visible",
+                        "identity_hint": "c\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    },
+                ],
+                "scan-1",
+            )
 
             coverage = database.scan_coverage("scan-1")
             self.assertEqual(1, coverage["registry_total"])
@@ -486,14 +681,23 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(1, coverage["missing_from_registry"])
 
     def test_update_conversation_row_index_updates_current_registry_state(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([
-                {"id": "ax-row", "title": "Row Chat", "identity_hint": "row\\0one",
-                 "row_index": 1, "archive_filter": {"excluded": False}},
-            ], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-row",
+                        "title": "Row Chat",
+                        "identity_hint": "row\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    },
+                ],
+                "scan-1",
+            )
 
             database.update_conversation_row_index("ax-row", 9)
 
@@ -507,14 +711,23 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(9, latest["observed_row_index"])
 
     def test_status_changes_use_only_registry_model(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.record_scan([
-                {"id": "ax-backup", "title": "Backup", "identity_hint": "backup\\0one",
-                 "row_index": 1, "archive_filter": {"excluded": False}},
-            ], "scan-1")
+            database.record_scan(
+                [
+                    {
+                        "id": "ax-backup",
+                        "title": "Backup",
+                        "identity_hint": "backup\\0one",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    },
+                ],
+                "scan-1",
+            )
 
             database.set_conversation_status("ax-backup", "complete")
             database.update_conversation_row_index("ax-backup", 7)
@@ -531,8 +744,9 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(7, current["row_index"])
 
     def test_incremental_detection_compares_with_archive_baseline(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -574,8 +788,9 @@ class NewModelTest(unittest.TestCase):
             self.assertIn("preview_changed", report["stale_conversations"][0]["reasons"])
 
     def test_incremental_detection_ignores_natural_time_label_aging(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -622,8 +837,9 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(0, report["marked_count"])
 
     def test_incremental_detection_uses_persisted_absolute_timestamp(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -673,8 +889,9 @@ class NewModelTest(unittest.TestCase):
             )
 
     def test_incremental_detection_only_uses_requested_full_scan(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -709,8 +926,9 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(0, report["marked_count"])
 
     def test_archives_completed_conversation_after_five_missing_scans_and_thirty_days(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -759,8 +977,9 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual("archived_only", current["archive_status"])
 
     def test_auto_archived_conversation_reactivates_when_seen_again(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
             candidate = {
@@ -809,18 +1028,21 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual("pending", current["archive_status"])
 
     def test_repair_time_context_visits_every_batch(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
-            database.merge_messages([
-                message(
-                    str(index),
-                    f"message-{index}",
-                    time_context="2026年6月18日 上午 1:00",
-                )
-                for index in range(6)
-            ])
+            database.merge_messages(
+                [
+                    message(
+                        str(index),
+                        f"message-{index}",
+                        time_context="2026年6月18日 上午 1:00",
+                    )
+                    for index in range(6)
+                ]
+            )
 
             report = database.repair_time_context(batch_size=2)
             with database.connect() as conn:
@@ -833,8 +1055,9 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual(0, remaining)
 
     def test_new_schema_foreign_keys_point_to_registry(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            database, "DATABASE_PATH", Path(directory) / "test.sqlite3"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
         ):
             database.initialize()
 

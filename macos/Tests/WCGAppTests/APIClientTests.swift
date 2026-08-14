@@ -27,7 +27,7 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(identity.service, "wecomcatch-gui")
         XCTAssertEqual(identity.apiVersion, "v1")
-        XCTAssertEqual(identity.appVersion, "0.6.2-beta.1")
+        XCTAssertEqual(identity.appVersion, "0.7.0-beta.1")
         XCTAssertEqual(identity.pid, 4242)
     }
 

@@ -161,7 +161,37 @@ SUMMARY_SCHEMA = {
         "summary": {"type": "string"},
         "deltaSummary": {"type": "string"},
         "evidence": EVIDENCE_SCHEMA,
+        "valuableFragments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "messageId": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+                "required": ["messageId", "reason", "quote"],
+                "additionalProperties": False,
+            },
+        },
+        "candidateActions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "dueAt": {"type": ["string", "null"]},
+                    "responsibleParty": {
+                        "type": "string",
+                        "enum": ["teacher", "other", "unclear"],
+                    },
+                    "evidence": EVIDENCE_SCHEMA,
+                },
+                "required": ["action", "dueAt", "responsibleParty", "evidence"],
+                "additionalProperties": False,
+            },
+        },
     },
-    "required": ["summary", "deltaSummary", "evidence"],
+    "required": ["summary", "deltaSummary", "evidence", "valuableFragments", "candidateActions"],
     "additionalProperties": False,
 }

@@ -25,9 +25,13 @@ class GuiSummaryTaskTest(unittest.TestCase):
                 "summary": {"id": f"summary-{conversation_id}"},
             }
 
-        with patch(
-            "wecomcatch.summary_service.summarize_incremental_conversation",
-            side_effect=summarize,
+        with (
+            patch(
+                "wecomcatch.summary_service.summarize_incremental_conversation",
+                side_effect=summarize,
+            ),
+            patch("wecomcatch.gui_database.commit_summary_build") as commit_build,
+            patch("wecomcatch.gui_database.discard_summary_build") as discard_build,
         ):
             task = manager.start_summary_task(["chat-ok", "chat-fail"], {"model": "test"}, True)
             deadline = time.monotonic() + 2
@@ -42,6 +46,8 @@ class GuiSummaryTaskTest(unittest.TestCase):
         self.assertEqual(1, current["failedCount"])
         self.assertEqual("chat-fail", current["failures"][0]["conversationId"])
         self.assertEqual("partial", current["operationalState"]["status"])
+        commit_build.assert_called_once()
+        discard_build.assert_called_once()
 
     def test_summary_batch_is_capped_at_fifty_conversations(self):
         manager = GuiTaskManager()

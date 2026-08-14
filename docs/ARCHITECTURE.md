@@ -133,10 +133,21 @@ reconcile the conversation again.
 Incremental summaries are an optional add-on and never alter candidate message
 packages or their watermarks. They form a separate version chain in the GUI database. Each
 version stores the processed sequence range, chunk and cumulative fingerprints,
-exact evidence and the previous version ID. A cumulative-prefix mismatch or a
-summary-version change resets the plan to a rebuild. Daily and weekly reports are
-deterministic views of day-bounded delta versions, so report creation causes no
-additional model request.
+exact evidence, message-pool scope, direction counts and the previous version ID. The default
+pool is the message-level `feedback_only` union of qualifying triage references; `important`
+widens it and `all` uses policy-allowed archive text without requiring triage. An empty pool is
+strictly empty. A cumulative-prefix, direction, pool or summary-version mismatch resets the
+plan to a rebuild. Daily and weekly reports are deterministic views of day-bounded delta
+versions and aggregate candidate actions with evidence, so report creation causes no additional
+model request.
+
+The summary center owns a disposable local search index at `runtime/semantic.sqlite3`. Every
+archived text row carries its conversation, timestamp, sender, `incoming`/`outgoing`/`unknown`
+direction and stable message ID. FTS5 trigram and a fixed `sqlite-vec==0.1.9` embedding layer
+are fused with reciprocal-rank fusion. LM Studio is discovered and optionally loaded only via
+its loopback management API; an unavailable service leaves an embedding backlog and does not
+block archive sync or FTS retrieval. Search answers receive only short evidence references and
+must return grounded citations; the page never invokes a chat model merely by loading.
 
 Conversation discovery uses a dedicated read-only sidebar index. Batch runs
 reuse that index and refresh it only when guarded selection reports that an

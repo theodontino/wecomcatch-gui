@@ -2,6 +2,7 @@ import json
 import math
 import time
 from datetime import datetime, timezone
+from typing import Optional
 
 from .accessibility import inspect
 from .database import direction_counts, direction_coverage, initialize, merge_messages
@@ -11,22 +12,23 @@ from .paths import RUNS_DIR
 from .visible import normalize_visible_messages
 
 
-def classify_current_directions(config: dict, expected_conversation: dict = None) -> dict:
+def classify_current_directions(
+    config: dict,
+    expected_conversation: dict = None,
+    stop_requested=None,
+) -> dict:
     initialize()
-    if expected_conversation:
-        selected = {
-            "id": expected_conversation["id"],
-            "title": expected_conversation["title"],
-        }
-    else:
-        path, payload = inspect(
-            config["application_names"],
-            config["accessibility_max_depth"],
-            config["accessibility_max_children"],
-            visible_messages_only=True,
-            current_conversation_only=True,
-        )
-        selected = extract_current_conversation(payload, str(path))["conversation"]
+    path, payload = inspect(
+        config["application_names"],
+        config.get("accessibility_max_depth", 30),
+        config.get("accessibility_max_children", 2000),
+        visible_messages_only=True,
+        current_conversation_only=True,
+    )
+    selected = _validated_conversation(
+        extract_current_conversation(payload, str(path))["conversation"],
+        expected_conversation,
+    )
 
     coverage_before = direction_coverage(selected["id"])
 
@@ -68,8 +70,29 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
     covered_rows = set()
     try:
         for page_index, position in enumerate(positions):
+            if stop_requested and stop_requested():
+                report["status"] = "partial"
+                report["error_code"] = "direction_coverage_incomplete"
+                report["stopped_reason"] = "teacher_requested"
+                break
             scroll_message_history(position, config["application_names"])
             time.sleep(float(settings["settle_seconds"]))
+            if expected_conversation:
+                _, verification_payload = inspect(
+                    config["application_names"],
+                    config.get("accessibility_max_depth", 30),
+                    config.get("accessibility_max_children", 2000),
+                    visible_messages_only=True,
+                    current_conversation_only=True,
+                )
+                verified = _validated_conversation(
+                    extract_current_conversation(verification_payload, "direction-verification")[
+                        "conversation"
+                    ],
+                    expected_conversation,
+                )
+                if verified.get("id") != selected.get("id"):
+                    raise RuntimeError("conversation changed during direction scan")
             page = read_visible_messages(config["application_names"])
             messages = normalize_visible_messages(page, selected["id"])
             merge = merge_messages(messages, canonical_order=False)
@@ -98,7 +121,15 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
         report["direction_counts"] = direction_counts(selected["id"])
         report["coverage_after"] = direction_coverage(selected["id"])
         report["covered_source_rows"] = len(covered_rows)
-        report["status"] = "complete"
+        if (
+            report.get("stopped_reason") == "teacher_requested"
+            or report["coverage_after"]["text_unknown"]
+        ):
+            report["status"] = "partial"
+            report["error_code"] = "direction_coverage_incomplete"
+            report.setdefault("stopped_reason", "unknown_text_directions_remain")
+        else:
+            report["status"] = "complete"
     except KeyboardInterrupt:
         report["status"] = "partial"
         report["error"] = "interrupted"
@@ -106,7 +137,7 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
     except Exception as error:
         report["status"] = "partial"
         report["error"] = str(error)
-        raise
+        report["error_code"] = "direction_coverage_incomplete"
     finally:
         try:
             scroll_message_history(original_scroll, config["application_names"])
@@ -116,6 +147,30 @@ def classify_current_directions(config: dict, expected_conversation: dict = None
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
         _persist(report)
     return report
+
+
+def _validated_conversation(selected: dict, expected: Optional[dict]) -> dict:
+    _validate_selected_conversation(selected, expected)
+    if expected and expected.get("id") and selected.get("id") != expected.get("id"):
+        # AX candidate IDs are derived from the visible title occurrence and can
+        # change when duplicate sidebar rows reorder.  Once the guarded title /
+        # subtitle checks pass, archive the scan under the stable registry ID.
+        return {**selected, "id": expected["id"]}
+    return selected
+
+
+def _validate_selected_conversation(selected: dict, expected: Optional[dict]) -> None:
+    if not expected:
+        return
+    expected_id = str(expected.get("id") or "")
+    expected_title = str(expected.get("title") or "")
+    expected_subtitle = expected.get("subtitle")
+    if expected_title and selected.get("title") != expected_title:
+        raise RuntimeError("selected conversation title did not match direction target")
+    if "subtitle" in expected and selected.get("subtitle") != expected_subtitle:
+        raise RuntimeError("selected conversation preview did not match direction target")
+    if expected_id and selected.get("id") != expected_id and expected.get("identity_ambiguous"):
+        raise RuntimeError("selected conversation identity is not uniquely resolvable")
 
 
 def _persist(report):

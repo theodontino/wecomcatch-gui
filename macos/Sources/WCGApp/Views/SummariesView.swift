@@ -15,6 +15,7 @@ struct SummariesView: View {
     @State private var scope: String = "feedback_only"
     @State private var fromDate: String = ""
     @State private var toDate: String = ""
+    @State private var focus: String = ""
     @State private var force: Bool = false
     @State private var ack: Bool = false
     @State private var plan: SummaryPlan?
@@ -51,15 +52,27 @@ struct SummariesView: View {
     }
 
     private var modelEnabled: Bool {
-        settings?.model?.cloudModelEnabled ?? false
+        if let assignment = settings?.modelAssignments?.summaryProfileId,
+           let profile = settings?.modelProfiles?.first(where: { $0.id == assignment }) {
+            return profile.enabled ?? false
+        }
+        return settings?.model?.cloudModelEnabled ?? false
     }
 
     private var keychainReady: Bool {
-        settings?.keychainConfigured ?? false
+        if let assignment = settings?.modelAssignments?.summaryProfileId,
+           let profile = settings?.modelProfiles?.first(where: { $0.id == assignment }) {
+            return profile.keychainConfigured ?? false
+        }
+        return settings?.keychainConfigured ?? false
     }
 
     private var authRequired: Bool {
-        settings?.modelAuthenticationRequired ?? false
+        if let assignment = settings?.modelAssignments?.summaryProfileId,
+           let profile = settings?.modelProfiles?.first(where: { $0.id == assignment }) {
+            return !(profile.baseUrl ?? "").hasPrefix("http://127.0.0.1")
+        }
+        return settings?.modelAuthenticationRequired ?? false
     }
 
     private var canStart: Bool {
@@ -142,6 +155,8 @@ struct SummariesView: View {
                                 dateFilter(title: "起始日期", value: $fromDate)
                                 dateFilter(title: "结束日期", value: $toDate)
                             }
+                            TextField("本批临时关注点（可选）", text: $focus)
+                                .textFieldStyle(.roundedBorder)
 
                             // 批量选择条
                             HStack {
@@ -182,7 +197,13 @@ struct SummariesView: View {
                                             SummaryTargetRow(
                                                 target: target,
                                                 isSelected: target.conversationId.map { selected.contains($0) } ?? false,
-                                                onToggle: { toggle(target.conversationId) }
+                                                onToggle: { toggle(target.conversationId) },
+                                                onOpenEvidence: { messageId in
+                                                    guard let conversationId = target.conversationId else { return }
+                                                    appModel.pendingConversationID = conversationId
+                                                    appModel.pendingMessageID = messageId
+                                                    appModel.currentPage = .conversations
+                                                }
                                             )
                                         }
                                     }
@@ -278,6 +299,10 @@ struct SummariesView: View {
         }
         .onChange(of: appModel.backgroundTasks) { _, tasks in
             syncTask(tasks)
+            if let latest = tasks.first(where: { $0.command == "summarize-batch" }),
+               !["queued", "pending", "running"].contains(latest.status) {
+                Task { await refresh() }
+            }
         }
     }
 
@@ -331,7 +356,10 @@ struct SummariesView: View {
             let result = try await appModel.apiClient.planSummaryBatch(
                 conversationIds: Array(selected),
                 force: force,
-                startDate: fromDate
+                startDate: fromDate,
+                endDate: toDate,
+                scope: scope,
+                focus: focus
             )
             await MainActor.run { plan = result }
         } catch {
@@ -356,7 +384,10 @@ struct SummariesView: View {
                 conversationIds: Array(selected),
                 acknowledgeExternalData: ack,
                 force: force,
-                startDate: fromDate
+                startDate: fromDate,
+                endDate: toDate,
+                scope: scope,
+                focus: focus
             )
             await MainActor.run { task = result }
             notify("已启动 \(selected.count) 个会话的增量摘要")
@@ -447,38 +478,105 @@ private struct SummaryTargetRow: View {
     let target: SummaryTarget
     let isSelected: Bool
     let onToggle: () -> Void
+    let onOpenEvidence: (String) -> Void
+    @State private var expanded = false
 
     var body: some View {
-        Button(action: onToggle) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .foregroundColor(isSelected ? .accentColor : .secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(target.conversationTitle ?? "未命名会话")
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                    Text(target.summary?.summary ?? target.subtitle ?? "尚无摘要")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text("\(target.messageCount ?? 0) 条归档 · 水位 \(target.watermarkSequence ?? 0) · \(target.lastMessageAt ?? "时间未知")\(target.decision.map { " · \($0)" } ?? "")")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: 6) {
+            Button(action: onToggle) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundColor(isSelected ? .accentColor : .secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(target.conversationTitle ?? "未命名会话")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                        Text(target.summary?.summary ?? target.subtitle ?? "尚无摘要")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let summary = target.summary {
+                            if summary.scope == "legacy_all" {
+                                Text("旧版完整会话逻辑（仅供回看）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                            if !summary.candidateActions.isEmpty || !summary.valuableFragments.isEmpty {
+                                Text("候选待办 \(summary.candidateActions.count) · 价值片段 \(summary.valuableFragments.count)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Text("\(target.messageCount ?? 0) 条归档 · 水位 \(target.watermarkSequence ?? 0) · \(target.lastMessageAt ?? "时间未知")\(target.decision.map { " · \($0)" } ?? "")")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Pill(
+                        text: (target.newMessageCount ?? 0) > 0 ? "\(target.newMessageCount ?? 0) 条新增" : "已追平",
+                        tone: (target.newMessageCount ?? 0) > 0 ? .amber : .green
+                    )
                 }
-                Spacer()
-                Pill(
-                    text: (target.newMessageCount ?? 0) > 0 ? "\(target.newMessageCount ?? 0) 条新增" : "已追平",
-                    tone: (target.newMessageCount ?? 0) > 0 ? .amber : .green
-                )
+                .contentShape(Rectangle())
             }
-            .padding(8)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
-            )
+            .buttonStyle(.plain)
+
+            if let summary = target.summary,
+               !summary.evidence.isEmpty || !summary.valuableFragments.isEmpty || !summary.candidateActions.isEmpty {
+                DisclosureGroup("查看价值片段、候选待办和证据", isExpanded: $expanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !summary.valuableFragments.isEmpty {
+                            Text("有价值片段").font(.caption.bold())
+                            ForEach(summary.valuableFragments, id: \.self) { fragment in
+                                evidenceLine(label: fragment.reason, quote: fragment.quote, messageId: fragment.messageId)
+                            }
+                        }
+                        if !summary.candidateActions.isEmpty {
+                            Text("候选待办").font(.caption.bold())
+                            ForEach(summary.candidateActions, id: \.self) { action in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(action.action).font(.caption)
+                                    Text("责任：\(action.responsibleParty)\(action.dueAt.map { " · 期限：\($0)" } ?? "")")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    ForEach(action.evidence, id: \.self) { evidence in
+                                        evidenceLine(label: "证据", quote: evidence.quote, messageId: evidence.messageId)
+                                    }
+                                }
+                            }
+                        }
+                        if !summary.evidence.isEmpty {
+                            Text("摘要证据").font(.caption.bold())
+                            ForEach(summary.evidence, id: \.self) { evidence in
+                                evidenceLine(label: "事实", quote: evidence.quote, messageId: evidence.messageId)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption2)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(8)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.08) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+    }
+
+    @ViewBuilder
+    private func evidenceLine(label: String, quote: String, messageId: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption2.bold())
+                Text("“\(quote)”").font(.caption2).foregroundStyle(.secondary)
+                Text(messageId).font(.caption2.monospaced()).foregroundStyle(.tertiary)
+            }
+            Spacer()
+            Button("查看原消息") { onOpenEvidence(messageId) }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+        }
     }
 }
 

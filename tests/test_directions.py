@@ -7,6 +7,18 @@ from wecomcatch import directions
 
 
 class DirectionScanTest(unittest.TestCase):
+    def test_reordered_ambiguous_ax_candidate_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "not uniquely resolvable"):
+            directions._validated_conversation(
+                {"id": "ax-new-occurrence", "title": "A", "subtitle": "最新"},
+                {
+                    "id": "archive-stable-id",
+                    "title": "A",
+                    "subtitle": "最新",
+                    "identity_ambiguous": True,
+                },
+            )
+
     def test_skips_ui_scan_when_all_text_directions_are_known(self):
         coverage = {
             "text_total": 3,
@@ -14,12 +26,26 @@ class DirectionScanTest(unittest.TestCase):
             "text_unknown": 0,
             "non_text_total": 1,
         }
-        with TemporaryDirectory() as directory, \
-             patch.object(directions, "RUNS_DIR", Path(directory)), \
-             patch.object(directions, "initialize"), \
-             patch.object(directions, "direction_coverage", return_value=coverage), \
-             patch.object(directions, "direction_counts", return_value={"incoming": 2, "outgoing": 1}), \
-             patch.object(directions, "get_message_scroll") as get_scroll:
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(directions, "RUNS_DIR", Path(directory)),
+            patch.object(directions, "initialize"),
+            patch.object(
+                directions, "inspect", return_value=(Path(directory) / "snapshot.json", {})
+            ),
+            patch.object(
+                directions,
+                "extract_current_conversation",
+                return_value={
+                    "conversation": {"id": "conversation", "title": "A", "subtitle": None}
+                },
+            ),
+            patch.object(directions, "direction_coverage", return_value=coverage),
+            patch.object(
+                directions, "direction_counts", return_value={"incoming": 2, "outgoing": 1}
+            ),
+            patch.object(directions, "get_message_scroll") as get_scroll,
+        ):
             report = directions.classify_current_directions(
                 {"application_names": ["WeCom"]},
                 {"id": "conversation", "title": "A"},
@@ -28,6 +54,49 @@ class DirectionScanTest(unittest.TestCase):
         self.assertEqual("complete", report["status"])
         self.assertEqual("no_unknown_text_directions", report["skipped_reason"])
         get_scroll.assert_not_called()
+
+    def test_unknown_residue_is_partial_and_not_complete(self):
+        coverage = {"text_total": 1, "text_known": 0, "text_unknown": 1, "non_text_total": 0}
+        page = {"viewport_height": 100, "table_height": 100}
+        message = {
+            "conversation_id": "conversation",
+            "source_row": 1,
+            "content": "未知方向",
+            "direction": "unknown",
+        }
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(directions, "RUNS_DIR", Path(directory)),
+            patch.object(directions, "initialize"),
+            patch.object(
+                directions, "inspect", return_value=(Path(directory) / "snapshot.json", {})
+            ),
+            patch.object(
+                directions,
+                "extract_current_conversation",
+                return_value={
+                    "conversation": {"id": "conversation", "title": "A", "subtitle": None}
+                },
+            ),
+            patch.object(directions, "direction_coverage", return_value=coverage),
+            patch.object(directions, "direction_counts", return_value={"unknown": 1}),
+            patch.object(directions, "get_message_scroll", return_value=0),
+            patch.object(directions, "read_visible_messages", return_value=page),
+            patch.object(directions, "normalize_visible_messages", return_value=[message]),
+            patch.object(directions, "merge_messages", return_value={"updated": 0}),
+            patch.object(directions, "scroll_message_history"),
+            patch.object(directions.time, "sleep"),
+        ):
+            report = directions.classify_current_directions(
+                {
+                    "application_names": ["WeCom"],
+                    "direction_scan": {"page_overlap": 1, "max_pages": 1, "settle_seconds": 0},
+                },
+                {"id": "conversation", "title": "A"},
+            )
+
+        self.assertEqual("partial", report["status"])
+        self.assertEqual("direction_coverage_incomplete", report["error_code"])
 
 
 if __name__ == "__main__":

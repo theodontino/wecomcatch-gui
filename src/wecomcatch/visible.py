@@ -6,7 +6,13 @@ from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
 
 
 def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
-    center_x = payload.get("table_x", 0) + payload["table_width"] / 2
+    table_width = payload.get("table_width")
+    table_x = payload.get("table_x")
+    center_x = (
+        float(table_x) + float(table_width) / 2
+        if _positive_number(table_width) and _number(table_x)
+        else None
+    )
     messages = []
     now = datetime.now(WECOM_TIMEZONE)
     for row in payload.get("rows", []):
@@ -29,8 +35,18 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
             content = _text(node)
             position = node.get("position") or {}
             size = node.get("size") or {}
-            local_center = position.get("x", 0) + size.get("width", 0) / 2
-            direction = "incoming" if local_center < center_x else "outgoing"
+            x = position.get("x")
+            width = size.get("width")
+            local_center = (
+                float(x) + float(width) / 2 if _number(x) and _positive_number(width) else None
+            )
+            direction = (
+                "incoming"
+                if center_x is not None and local_center is not None and local_center < center_x
+                else "outgoing"
+                if center_x is not None and local_center is not None
+                else "unknown"
+            )
             identity = json.dumps([conversation_id, source_row, content], ensure_ascii=False)
             messages.append(
                 {
@@ -44,7 +60,7 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
                     "content": content,
                     "source_snapshot": "AXVisibleRows",
                     "source_row": source_row,
-                    "confidence": 0.9,
+                    "confidence": 0.9 if direction != "unknown" else 0.65,
                     "extracted_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
@@ -73,3 +89,11 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
 def _text(node):
     value = node.get("value") or node.get("title") or node.get("description")
     return " ".join(value.split()) if isinstance(value, str) else None
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _positive_number(value):
+    return _number(value) and float(value) > 0

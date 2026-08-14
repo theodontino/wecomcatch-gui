@@ -7,7 +7,7 @@
 在相邻目录准备 `student-track-wcg-protocols` 与 `student-track` checkout，然后运行：
 
 ```bash
-make release-check RELEASE_RECORD=docs/release-evidence/0.6.2-beta.1.md
+make release-check RELEASE_RECORD=docs/release-evidence/0.7.0-beta.1.md
 ```
 
 该目标运行 lint、Python tests、privacy、Swift tests、`.app` 构建与签名检查、隔离 API-only backend 烟测、协议 snapshot/conformance，并在最后验证人工记录全部签收。记录尚未完成时，最后一步应失败；这表示版本还不能发布，不表示自动测试失败。烟测使用临时 loopback 端口和 `/private/tmp` 下的临时数据库/exchange 目录，不终止或复用正在运行的 WCG。

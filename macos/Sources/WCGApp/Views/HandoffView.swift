@@ -654,9 +654,11 @@ private struct HandoffMessageRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(message.sender ?? "未知发送者").font(.caption.bold())
-                if let direction = message.direction, !direction.isEmpty {
-                    Pill(text: direction == "inbound" ? "收到" : "发出", tone: direction == "inbound" ? .blue : .neutral)
-                }
+                let direction = MessageDirection(rawValue: message.direction ?? "")
+                Pill(
+                    text: direction == .incoming ? "对方" : direction == .outgoing ? "我方" : "未知",
+                    tone: direction == .incoming ? .blue : direction == .outgoing ? .neutral : .amber
+                )
                 Spacer()
                 Text(message.sentAt ?? message.timeContext ?? "—")
                     .font(.caption2)

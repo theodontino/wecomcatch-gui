@@ -190,9 +190,7 @@ def _select_after_sidebar_scroll(
 
 
 def _expected_subtitle(candidate: dict = None):
-    if candidate and candidate.get("identity_ambiguous"):
-        return candidate.get("subtitle")
-    return None
+    return candidate.get("subtitle") if candidate else None
 
 
 def _should_retry_with_sidebar_scroll(error: Exception) -> bool:

@@ -970,11 +970,18 @@ def status() -> dict:
 
 def merge_messages(messages: list, canonical_order: bool = True) -> dict:
     if not messages:
-        return {"inserted": 0, "updated": 0, "matched": 0, "skipped": 0}
+        return {
+            "inserted": 0,
+            "updated": 0,
+            "matched": 0,
+            "skipped": 0,
+            "updated_message_ids": [],
+        }
     conversation_id = messages[0]["conversation_id"]
     if any(message["conversation_id"] != conversation_id for message in messages):
         raise ValueError("all messages in a snapshot must belong to one conversation")
     inserted = updated = matched = skipped = 0
+    updated_message_ids = []
     with connect() as connection:
         _ensure_registry_row(connection, conversation_id)
         existing = connection.execute(
@@ -996,9 +1003,13 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                     snapshot_to_existing[block.b + offset] = block.a + offset
         else:
             existing_by_row = {}
+            existing_by_content = {}
             for index, row in enumerate(existing):
                 if row["source_row"] is not None:
                     existing_by_row.setdefault(row["source_row"], []).append(index)
+                existing_by_content.setdefault((row["message_type"], row["content"]), []).append(
+                    index
+                )
             consumed = set()
             for index, message in enumerate(messages):
                 row_candidates = existing_by_row.get(message.get("source_row"), [])
@@ -1008,9 +1019,29 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                         for candidate_index in row_candidates
                         if candidate_index not in consumed
                         and existing_keys[candidate_index] == snapshot_keys[index]
+                        and _row_match_time_is_compatible(
+                            existing[candidate_index],
+                            message,
+                            body_is_unique=len(existing_by_content[snapshot_keys[index]]) == 1,
+                        )
                     ),
                     None,
                 )
+                if existing_index is None:
+                    # Direction repair snapshots can have a different row index
+                    # after the client reflows the visible table.  Fall back to
+                    # a conservative one-to-one content/time match; never guess
+                    # when the same content occurs more than once.
+                    fallback_candidates = [
+                        candidate_index
+                        for candidate_index, row in enumerate(existing)
+                        if candidate_index not in consumed
+                        and row["message_type"] == message["message_type"]
+                        and row["content"] == message["content"]
+                        and _same_message_time(row, message)
+                    ]
+                    if len(fallback_candidates) == 1:
+                        existing_index = fallback_candidates[0]
                 if existing_index is not None:
                     snapshot_to_existing[index] = existing_index
                     consumed.add(existing_index)
@@ -1021,8 +1052,30 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
             if existing_index is not None:
                 matched += 1
                 row = existing[existing_index]
-                better = (message.get("confidence") or 0) > (row["confidence"] or 0)
+                old_direction = row["direction"] or "unknown"
+                new_direction = message.get("direction") or "unknown"
+                old_confidence = row["confidence"] or 0
+                new_confidence = message.get("confidence") or 0
+                known_directions = {"incoming", "outgoing"}
+                same_message_identity = (
+                    row["content"] == message.get("content")
+                    and row["source_row"] is not None
+                    and message.get("source_row") is not None
+                    and row["source_row"] == message.get("source_row")
+                    and _times_are_exact(row, message)
+                )
+                if new_direction not in known_directions:
+                    direction_better = False
+                elif old_direction == "unknown":
+                    direction_better = new_confidence >= old_confidence
+                elif new_direction == old_direction:
+                    direction_better = new_confidence > old_confidence
+                else:
+                    direction_better = same_message_identity and new_confidence > old_confidence
+                better = direction_better
                 if better or canonical_order:
+                    stored_direction = new_direction if direction_better else old_direction
+                    stored_confidence = new_confidence if direction_better else old_confidence
                     connection.execute(
                         """
                         UPDATE messages SET direction=?, confidence=?, source_image=?,
@@ -1030,8 +1083,8 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                             sent_at=COALESCE(?, sent_at) WHERE id=?
                         """,
                         (
-                            message.get("direction") if better else row["direction"],
-                            message.get("confidence") if better else row["confidence"],
+                            stored_direction,
+                            stored_confidence,
                             message.get("source_snapshot"),
                             json.dumps({"row": message.get("source_row")}),
                             float(snapshot_index) if canonical_order else row["sequence_order"],
@@ -1042,6 +1095,8 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                         ),
                     )
                     updated += int(better)
+                    if better:
+                        updated_message_ids.append(row["id"])
                 continue
             if not canonical_order:
                 skipped += 1
@@ -1059,7 +1114,7 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                     message["conversation_id"],
                     message.get("sent_at"),
                     message.get("sender"),
-                    message.get("direction"),
+                    message.get("direction") or "unknown",
                     message["message_type"],
                     message.get("time_context"),
                     message["content"],
@@ -1072,7 +1127,36 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                 ),
             )
             inserted += cursor.rowcount
-    return {"inserted": inserted, "updated": updated, "matched": matched, "skipped": skipped}
+    return {
+        "inserted": inserted,
+        "updated": updated,
+        "matched": matched,
+        "skipped": skipped,
+        "updated_message_ids": updated_message_ids,
+    }
+
+
+def _row_match_time_is_compatible(existing, incoming, body_is_unique: bool = False) -> bool:
+    """Accept a row match only with exact time or a unique body candidate."""
+    existing_time = existing["sent_at"] or existing["time_context"]
+    incoming_time = incoming.get("sent_at") or incoming.get("time_context")
+    if existing_time and incoming_time:
+        return existing_time == incoming_time
+    return body_is_unique
+
+
+def _times_are_exact(existing, incoming) -> bool:
+    existing_time = existing["sent_at"] or existing["time_context"]
+    incoming_time = incoming.get("sent_at") or incoming.get("time_context")
+    return bool(existing_time and incoming_time and existing_time == incoming_time)
+
+
+def _same_message_time(existing, incoming) -> bool:
+    existing_time = existing["sent_at"] or existing["time_context"]
+    incoming_time = incoming.get("sent_at") or incoming.get("time_context")
+    # Missing times are not enough to establish identity when a duplicate body
+    # exists.  They are allowed only when the body candidate is already unique.
+    return existing_time == incoming_time
 
 
 def rebuild_messages_from_snapshots(snapshots: list) -> dict:
@@ -1213,6 +1297,61 @@ def get_conversation_state(conversation_id: str) -> dict:
         "unread_count_hint": int(row["unread_count_hint"] or 0),
         "is_filtered": bool(row["is_filtered"]),
     }
+
+
+def direction_repair_targets(conversation_ids: list[str] | None = None) -> list[dict]:
+    """Return stable sidebar metadata for guarded direction repair."""
+    initialize()
+    with connect() as connection:
+        where = [
+            "is_filtered=0",
+            "archive_status IN ('complete', 'client_limit')",
+        ]
+        rows = connection.execute(
+            "SELECT id, title, subtitle, row_index, identity_hint "
+            "FROM conversation_current_state WHERE " + " AND ".join(where) + " "
+            "ORDER BY COALESCE(last_seen_at, first_seen_at) DESC",
+        ).fetchall()
+        identity_rows = connection.execute(
+            "SELECT title, subtitle FROM conversation_current_state"
+        ).fetchall()
+    title_counts: dict[str, int] = {}
+    identity_counts: dict[tuple[str, str], int] = {}
+    for row in identity_rows:
+        title = " ".join(str(row["title"] or "").split()).casefold()
+        title_counts[title] = title_counts.get(title, 0) + 1
+        subtitle = " ".join(str(row["subtitle"] or "").split()).casefold()
+        identity_counts[(title, subtitle)] = identity_counts.get((title, subtitle), 0) + 1
+    requested = set(conversation_ids or [])
+    return [
+        {
+            "id": row["id"],
+            "title": row["title"] or "",
+            "subtitle": row["subtitle"],
+            "row_index": int(row["row_index"]) if row["row_index"] is not None else None,
+            "identity_hint": row["identity_hint"],
+            "identity_ambiguous": title_counts.get(
+                " ".join(str(row["title"] or "").split()).casefold(), 0
+            )
+            > 1,
+            "identity_unresolved": (
+                identity_counts.get(
+                    (
+                        " ".join(str(row["title"] or "").split()).casefold(),
+                        " ".join(str(row["subtitle"] or "").split()).casefold(),
+                    ),
+                    0,
+                )
+                > 1
+                or (
+                    title_counts.get(" ".join(str(row["title"] or "").split()).casefold(), 0) > 1
+                    and not str(row["subtitle"] or "").strip()
+                )
+            ),
+        }
+        for row in rows
+        if not requested or row["id"] in requested
+    ]
 
 
 def update_conversation_row_index(conversation_id: str, row_index: int) -> None:

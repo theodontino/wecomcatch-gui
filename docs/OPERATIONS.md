@@ -172,7 +172,7 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For the WCG v0.6.2-beta.1 source release, the recommended downstream pair is Student Track v1.1.4.
+For the WCG v0.7.0-beta.1 beta, the recommended downstream pair is Student Track v1.1.4.
 The handoff v1 fields, directory structure and atomic write order are stable across
 this release pair; revision publishing still requires a fresh Student Track
 capability directory before WCG publishes a package.

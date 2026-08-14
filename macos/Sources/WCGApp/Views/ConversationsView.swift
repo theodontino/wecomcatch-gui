@@ -26,6 +26,9 @@ struct ConversationsView: View {
     @State private var requiresCurrentSelection: Bool = false
     @State private var draftRetryCode: String?
     @State private var eventRefreshTask: Task<Void, Never>?
+    @State private var directionPreview: DirectionRepairPreview?
+    @State private var directionTask: TaskInfo?
+    @State private var directionStarting = false
 
     private var filtered: [Conversation] {
         let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -55,6 +58,10 @@ struct ConversationsView: View {
             )
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
+
+            directionRepairCard
+                .padding(.horizontal, 24)
+                .padding(.bottom, 16)
 
             // 主从分栏
             HSplitView {
@@ -131,7 +138,8 @@ struct ConversationsView: View {
         .task {
             async let conversationsTask: Void = loadConversations()
             async let settingsTask: Void = loadOperations()
-            _ = await (conversationsTask, settingsTask)
+            async let directionTaskLoad: Void = loadDirectionPreview()
+            _ = await (conversationsTask, settingsTask, directionTaskLoad)
         }
         .onChange(of: filtered.map(\.id)) { _, visibleIDs in
             guard ConversationSelectionPolicy.shouldClear(
@@ -142,6 +150,10 @@ struct ConversationsView: View {
             clearSelectionState()
         }
         .onChange(of: appModel.backgroundTasks) { oldTasks, newTasks in
+            if let latest = newTasks.first(where: { $0.command == "direction-repair" }) {
+                directionTask = latest
+                if latest.status != "running" { eventRefreshTask = Task { await loadDirectionPreview() } }
+            }
             guard ConversationRefreshPolicy.shouldRefreshAfterSync(
                 oldTasks: oldTasks,
                 newTasks: newTasks
@@ -154,6 +166,51 @@ struct ConversationsView: View {
         .onDisappear { eventRefreshTask?.cancel() }
     }
 
+    private var directionRepairCard: some View {
+        WCGCard {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.left.and.right")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("消息方向覆盖").font(.headline)
+                    if let directionPreview {
+                        Text(directionPreview.unknownTextMessages == 0
+                             ? "我方/对方方向已覆盖"
+                             : "仍有 \(directionPreview.unknownTextMessages) 条文本方向未知 · \(directionPreview.conversationCount) 个会话")
+                            .font(.caption)
+                            .foregroundStyle(
+                                directionPreview.unknownTextMessages == 0 ? Color.secondary : Color.orange
+                            )
+                    } else {
+                        Text("正在读取覆盖状态…").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if let directionTask, directionTask.status == "running" {
+                    Text("\(directionTask.progress ?? 0)%").font(.caption.monospacedDigit())
+                } else {
+                    Button("修复历史方向") { Task { await startDirectionRepair() } }
+                        .buttonStyle(.bordered)
+                        .disabled(directionStarting || directionPreview?.unknownTextMessages == 0)
+                }
+            }
+        }
+    }
+
+    private func loadDirectionPreview() async {
+        do { directionPreview = try await appModel.apiClient.fetchDirectionRepairPreview() }
+        catch { }
+    }
+
+    private func startDirectionRepair() async {
+        directionStarting = true
+        do {
+            directionTask = try await appModel.apiClient.startDirectionRepair()
+            appModel.notify("已启动历史方向修复；未知方向会保留为未知")
+        } catch { appModel.notify(error.localizedDescription) }
+        directionStarting = false
+    }
+
     /// 加载会话列表
     private func loadConversations() async {
         do {
@@ -163,6 +220,12 @@ struct ConversationsView: View {
                 conversations = refreshed
                 if let selectedID = selected?.id {
                     selected = refreshed.first(where: { $0.id == selectedID })
+                }
+                if let pendingID = appModel.pendingConversationID,
+                   let pending = refreshed.first(where: { $0.id == pendingID }) {
+                    appModel.pendingConversationID = nil
+                    selected = pending
+                    Task { await openConversation(pending) }
                 }
             }
         } catch {
@@ -853,6 +916,7 @@ private struct ConversationRow: View {
 
 /// 右侧消息流面板
 private struct MessagePane: View {
+    @Environment(AppModel.self) private var appModel
     let conversation: Conversation
     let messages: [Message]
     let loading: Bool
@@ -892,13 +956,20 @@ private struct MessagePane: View {
                 EmptyState(title: "无消息证据", body: "该会话尚未归档消息正文。")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(messages, id: \.id) { message in
-                            MessageRow(message: message)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(messages, id: \.id) { message in
+                                MessageRow(message: message)
+                                    .id(message.id)
+                            }
                         }
+                        .padding(16)
                     }
-                    .padding(16)
+                    .onAppear { scrollToPendingMessage(proxy) }
+                    .onChange(of: messages.map(\.id)) { _, _ in
+                        scrollToPendingMessage(proxy)
+                    }
                 }
             }
 
@@ -982,6 +1053,13 @@ private struct MessagePane: View {
             .padding(12)
         }
     }
+
+    private func scrollToPendingMessage(_ proxy: ScrollViewProxy) {
+        guard let messageId = appModel.pendingMessageID,
+              messages.contains(where: { $0.id == messageId }) else { return }
+        appModel.pendingMessageID = nil
+        withAnimation { proxy.scrollTo(messageId, anchor: .center) }
+    }
 }
 
 /// 单条消息卡片
@@ -989,9 +1067,9 @@ private struct MessageRow: View {
     let message: Message
 
     private var senderLabel: String {
-        if let sender = message.sender, !sender.isEmpty { return sender }
-        if message.direction == "outbound" { return "我方" }
-        return "对方"
+        let direction = messageDirectionLabel(message.direction)
+        if let sender = message.sender, !sender.isEmpty { return "\(direction) · \(sender)" }
+        return direction
     }
 
     private var timeLabel: String {

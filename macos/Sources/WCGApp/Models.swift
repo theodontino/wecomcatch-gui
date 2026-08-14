@@ -337,6 +337,32 @@ struct DraftFillResponse: Codable {
 }
 
 /// GET /api/v1/conversations/{id}/messages 响应数组元素
+enum MessageDirection: String, Codable {
+    case incoming
+    case outgoing
+    case unknown
+
+    init(rawValue: String) {
+        switch rawValue.lowercased() {
+        case "incoming", "inbound": self = .incoming
+        case "outgoing", "outbound": self = .outgoing
+        default: self = .unknown
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .incoming: return "对方"
+        case .outgoing: return "我方"
+        case .unknown: return "未知"
+        }
+    }
+}
+
+func messageDirectionLabel(_ rawValue: String?) -> String {
+    MessageDirection(rawValue: rawValue ?? "").displayName
+}
+
 struct Message: Codable {
     let id: String
     let sentAt: String?
@@ -943,11 +969,30 @@ struct SummaryTarget: Codable {
     let lastArchivedAt: String?
     let watermarkSequence: Int?
     let newMessageCount: Int?
+    let eligibleMessageCount: Int?
     let summary: ConversationSummary?
     let scope: String?
     let inScope: Bool?
     let decision: String?
     let feedbackUse: String?
+}
+
+struct SummaryEvidence: Codable, Hashable {
+    let messageId: String
+    let quote: String
+}
+
+struct ValuableSummaryFragment: Codable, Hashable {
+    let messageId: String
+    let reason: String
+    let quote: String
+}
+
+struct CandidateSummaryAction: Codable, Hashable {
+    let action: String
+    let dueAt: String?
+    let responsibleParty: String
+    let evidence: [SummaryEvidence]
 }
 
 /// GET /api/v1/summaries 响应数组元素
@@ -958,7 +1003,7 @@ struct ConversationSummary: Codable {
     let summary: String?
     let deltaSummary: String?
     let sourceMessageIds: [String]
-    let evidence: [String: String]
+    let evidence: [SummaryEvidence]
     let firstSequence: Int?
     let lastSequence: Int?
     let firstMessageAt: String?
@@ -971,6 +1016,19 @@ struct ConversationSummary: Codable {
     let modelVersion: String?
     let summaryVersion: String?
     let createdAt: String?
+    let scope: String?
+    let focus: String?
+    let valuableFragments: [ValuableSummaryFragment]
+    let candidateActions: [CandidateSummaryAction]
+    let directionCounts: [String: Int]
+
+    enum CodingKeys: String, CodingKey {
+        case id, conversationId, conversationTitle, summary, deltaSummary, sourceMessageIds, evidence
+        case firstSequence, lastSequence, firstMessageAt, lastMessageAt
+        case chunkFingerprint, cumulativeFingerprint, previousSummaryId
+        case modelProvider, modelName, modelVersion, summaryVersion, createdAt
+        case scope, focus, valuableFragments, candidateActions, directionCounts
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -980,8 +1038,13 @@ struct ConversationSummary: Codable {
         summary = try container.decodeIfPresent(String.self, forKey: .summary)
         deltaSummary = try container.decodeIfPresent(String.self, forKey: .deltaSummary)
         sourceMessageIds = try container.decodeIfPresent([String].self, forKey: .sourceMessageIds) ?? []
-        // evidence 结构不确定，尝试解码为 [String: String]，失败则用空字典
-        evidence = (try? container.decode([String: String].self, forKey: .evidence)) ?? [:]
+        if let values = try? container.decode([SummaryEvidence].self, forKey: .evidence) {
+            evidence = values
+        } else if let legacy = try? container.decode([String: String].self, forKey: .evidence) {
+            evidence = legacy.map { SummaryEvidence(messageId: $0.key, quote: $0.value) }
+        } else {
+            evidence = []
+        }
         firstSequence = try container.decodeIfPresent(Int.self, forKey: .firstSequence)
         lastSequence = try container.decodeIfPresent(Int.self, forKey: .lastSequence)
         firstMessageAt = try container.decodeIfPresent(String.self, forKey: .firstMessageAt)
@@ -994,6 +1057,11 @@ struct ConversationSummary: Codable {
         modelVersion = try container.decodeIfPresent(String.self, forKey: .modelVersion)
         summaryVersion = try container.decodeIfPresent(String.self, forKey: .summaryVersion)
         createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        scope = try container.decodeIfPresent(String.self, forKey: .scope)
+        focus = try container.decodeIfPresent(String.self, forKey: .focus)
+        valuableFragments = try container.decodeIfPresent([ValuableSummaryFragment].self, forKey: .valuableFragments) ?? []
+        candidateActions = try container.decodeIfPresent([CandidateSummaryAction].self, forKey: .candidateActions) ?? []
+        directionCounts = try container.decodeIfPresent([String: Int].self, forKey: .directionCounts) ?? [:]
     }
 }
 
@@ -1009,11 +1077,16 @@ struct SummaryPlanItem: Codable {
     let conversationId: String?
     let conversationTitle: String?
     let pendingMessageCount: Int?
+    let eligibleMessageCount: Int?
     let nextChunkMessageCount: Int?
     let remainingMessageCount: Int?
     let estimatedModelCalls: Int?
     let invalidationReason: String?
     let previousSummaryId: String?
+    let scope: String?
+    let endDate: String?
+    let focus: String?
+    let poolFingerprint: String?
 }
 
 // MARK: - 报告
@@ -1037,6 +1110,139 @@ struct SummaryReport: Codable, Hashable {
 struct ReportExportResult: Codable {
     let markdownPath: String?
     let jsonPath: String?
+}
+
+struct SearchIndexStatus: Codable {
+    let state: String
+    let total: Int
+    let ftsCount: Int
+    let vectorCount: Int
+    let pending: Int
+    let embeddingModel: String?
+    let embeddingDimension: Int?
+    let vectorBackend: String?
+    let lastIndexedAt: String?
+    let lastError: String?
+}
+
+struct EmbeddingCheckResponse: Codable {
+    let status: String
+    let modelKey: String?
+    let loaded: Bool
+    let embeddingDimension: Int?
+    let lastError: String?
+}
+
+struct DirectionCoverage: Codable {
+    let textTotal: Int?
+    let textKnown: Int?
+    let textUnknown: Int?
+    let nonTextTotal: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case textTotal = "text_total"
+        case textKnown = "text_known"
+        case textUnknown = "text_unknown"
+        case nonTextTotal = "non_text_total"
+    }
+}
+
+struct DirectionRepairItem: Codable, Identifiable {
+    let conversationId: String
+    let conversationTitle: String
+    let subtitle: String?
+    let rowIndex: Int?
+    let identityAmbiguous: Bool?
+    let identityUnresolved: Bool?
+    let coverage: DirectionCoverage
+    let unknownTextMessages: Int
+    var id: String { conversationId }
+}
+
+struct DirectionRepairPreview: Codable {
+    let conversationCount: Int
+    let unknownTextMessages: Int
+    let estimatedWork: Int
+    let items: [DirectionRepairItem]
+    let status: String
+}
+
+struct SearchHistoryItem: Codable, Hashable {
+    let question: String
+    let answer: String
+}
+
+struct SearchEvidenceItem: Codable, Hashable {
+    let messageId: String
+    let conversationId: String
+    let content: String
+    let sender: String?
+    let direction: String?
+    let sentAt: String?
+    let context: [SearchContextItem]?
+    let isContext: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+        case conversationId = "conversation_id"
+        case content, sender, direction, sentAt = "sent_at", context, isContext
+    }
+}
+
+struct SearchContextItem: Codable, Hashable {
+    let messageId: String
+    let content: String
+    let sender: String?
+    let direction: String?
+    let sentAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+        case content, sender, direction, sentAt = "sent_at"
+    }
+}
+
+struct SearchCitation: Codable, Hashable {
+    let ref: String
+    let messageId: String
+    let quote: String
+}
+
+struct SearchResponse: Codable {
+    let status: String
+    let answer: String?
+    let citations: [SearchCitation]
+    let effectiveFilters: [String: String?]
+    let indexStatus: SearchIndexStatus
+    let retrievalQuery: String?
+    let items: [SearchEvidenceItem]
+    let semanticError: String?
+}
+
+struct SavedSearchAnswer: Codable, Identifiable {
+    let id: String
+    let question: String
+    let retrievalQuery: String
+    let answer: String
+    let status: String
+    let filters: [String: String?]
+    let citations: [SearchCitation]
+    let evidence: [SearchEvidenceItem]
+    let createdAt: String
+}
+
+struct SavedSearchAnswerBody: Encodable {
+    let question: String
+    let retrievalQuery: String
+    let answer: String
+    let status: String
+    let filters: [String: String?]
+    let citations: [SearchCitation]
+    let evidence: [SearchEvidenceItem]
+}
+
+struct DeleteResult: Codable {
+    let deleted: Bool
 }
 
 // MARK: - 设置
@@ -1116,6 +1322,9 @@ struct ModelProfile: Codable {
     let baseUrl: String?
     let model: String?
     let location: String?
+    let capability: String?
+    let autoLoad: Bool?
+    let managementBaseUrl: String?
     let enabled: Bool?
     let timeoutSeconds: Int?
     let reasoningEffort: String?
@@ -1125,6 +1334,8 @@ struct ModelProfile: Codable {
 struct ModelAssignments: Codable {
     let triageProfileId: String?
     let summaryProfileId: String?
+    let embeddingProfileId: String?
+    let searchAnswerProfileId: String?
 }
 
 /// 会话过滤策略
@@ -1222,6 +1433,9 @@ struct ModelProfileRequest: Encodable {
     let baseUrl: String
     let model: String
     let location: String
+    let capability: String
+    let autoLoad: Bool
+    let managementBaseUrl: String?
     let enabled: Bool
     let timeoutSeconds: Int
     let reasoningEffort: String
@@ -1235,6 +1449,8 @@ typealias ModelProfileResponse = ModelProfile
 struct ModelAssignmentsRequest: Encodable {
     let triageProfileId: String?
     let summaryProfileId: String?
+    let embeddingProfileId: String?
+    let searchAnswerProfileId: String?
 }
 
 /// POST /api/v1/settings/conversation-policy 请求体

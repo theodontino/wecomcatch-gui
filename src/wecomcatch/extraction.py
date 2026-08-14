@@ -38,7 +38,17 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
 
     table_position = message_table.get("position") or {}
     table_size = message_table.get("size") or {}
-    center_x = table_position.get("x", 0) + table_size.get("width", 0) / 2
+    table_x = table_position.get("x")
+    table_width = table_size.get("width")
+    center_x = (
+        table_x + table_width / 2
+        if isinstance(table_x, (int, float))
+        and not isinstance(table_x, bool)
+        and isinstance(table_width, (int, float))
+        and not isinstance(table_width, bool)
+        and table_width > 0
+        else None
+    )
     time_context = None
     sent_at = None
     messages = []
@@ -100,9 +110,13 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
 
 
 def _direction(field, center_x):
-    x = field.get("x", 0)
-    width = field.get("width", 0)
-    if width <= 0:
+    x = field.get("x")
+    width = field.get("width")
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return "unknown"
+    if not isinstance(width, (int, float)) or isinstance(width, bool) or width <= 0:
+        return "unknown"
+    if not isinstance(center_x, (int, float)) or isinstance(center_x, bool):
         return "unknown"
     return "incoming" if x + width / 2 < center_x else "outgoing"
 

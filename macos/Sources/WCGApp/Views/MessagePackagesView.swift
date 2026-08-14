@@ -156,11 +156,9 @@ private struct PackageMessageRow: View {
     let message: PackageMessage
 
     private var senderLabel: String {
-        if let sender = message.sender, !sender.isEmpty { return sender }
-        if let direction = message.direction, !direction.isEmpty {
-            return direction == "outbound" ? "我方" : "对方"
-        }
-        return "未知"
+        let direction = messageDirectionLabel(message.direction)
+        if let sender = message.sender, !sender.isEmpty { return "\(direction) · \(sender)" }
+        return direction
     }
 
     private var timeLabel: String {

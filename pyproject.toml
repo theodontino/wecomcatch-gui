@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wecomcatch"
-version = "0.6.2-beta.1"
+version = "0.7.0-beta.1"
 description = "Local-first macOS WeCom text archiver"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
   "fastapi>=0.116,<1",
   "uvicorn>=0.35,<1",
+  "sqlite-vec==0.1.9",
 ]
 
 [project.optional-dependencies]

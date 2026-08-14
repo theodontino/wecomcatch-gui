@@ -138,12 +138,20 @@ CREATE TABLE IF NOT EXISTS conversation_summary_versions (
     model_name TEXT NOT NULL,
     model_version TEXT NOT NULL,
     summary_version TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'legacy_all',
+    focus TEXT,
+    valuable_fragments_json TEXT NOT NULL DEFAULT '[]',
+    candidate_actions_json TEXT NOT NULL DEFAULT '[]',
+    direction_counts_json TEXT NOT NULL DEFAULT '{}',
+    pool_fingerprint TEXT NOT NULL DEFAULT '',
+    build_id TEXT,
+    is_committed INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_summary_chunk_version
-    ON conversation_summary_versions(conversation_id, chunk_fingerprint, summary_version);
+    ON conversation_summary_versions(conversation_id, scope, chunk_fingerprint, summary_version);
 CREATE INDEX IF NOT EXISTS idx_summary_conversation_created
-    ON conversation_summary_versions(conversation_id, created_at DESC);
+    ON conversation_summary_versions(conversation_id, scope, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_summary_message_range
     ON conversation_summary_versions(first_message_at, last_message_at);
 
@@ -161,8 +169,22 @@ CREATE TABLE IF NOT EXISTS summary_reports (
     scope TEXT NOT NULL DEFAULT 'feedback_only'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_report_period_source
-    ON summary_reports(period_type, period_start, period_end, source_fingerprint);
+    ON summary_reports(period_type, period_start, period_end, source_fingerprint, scope);
 CREATE INDEX IF NOT EXISTS idx_report_created ON summary_reports(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS saved_search_answers (
+    id TEXT PRIMARY KEY,
+    question TEXT NOT NULL,
+    retrieval_query TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    status TEXT NOT NULL,
+    filters_json TEXT NOT NULL,
+    citations_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_saved_search_answers_created
+    ON saved_search_answers(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS triage_segments (
     id TEXT PRIMARY KEY,
@@ -173,6 +195,7 @@ CREATE TABLE IF NOT EXISTS triage_segments (
     time_start TEXT,
     time_end TEXT,
     message_ids_json TEXT NOT NULL,
+    input_message_ids_json TEXT NOT NULL DEFAULT '[]',
     fingerprint TEXT NOT NULL,
     decision TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -350,15 +373,23 @@ def initialize_gui_database() -> None:
             return
         with connect_gui() as connection:
             connection.executescript(SCHEMA)
+            _apply_triage_exception_columns(connection)
+            _apply_triage_input_message_ids_column(connection)
+            _apply_summary_report_scope_column(connection)
+            _apply_summary_v2_columns(connection)
+            _apply_saved_search_evidence_column(connection)
+            connection.execute("DROP INDEX IF EXISTS idx_report_period_source")
+            connection.execute(
+                """CREATE UNIQUE INDEX idx_report_period_source
+                   ON summary_reports(period_type, period_start, period_end, source_fingerprint, scope)"""
+            )
             connection.execute("DROP INDEX IF EXISTS idx_summary_chunk_version")
             connection.execute(
                 """CREATE INDEX idx_summary_chunk_version
                    ON conversation_summary_versions(
-                     conversation_id, chunk_fingerprint, summary_version
+                     conversation_id, scope, chunk_fingerprint, summary_version
                    )"""
             )
-            _apply_triage_exception_columns(connection)
-            _apply_summary_report_scope_column(connection)
         _INITIALIZED_DATABASES.add(database_key)
 
 
@@ -383,6 +414,19 @@ def _apply_triage_exception_columns(connection) -> None:
     )
 
 
+def _apply_triage_input_message_ids_column(connection) -> None:
+    """Track all model inputs separately from the result's relevant evidence IDs."""
+    existing = {
+        row["name"] for row in connection.execute("PRAGMA table_info(triage_segments)").fetchall()
+    }
+    if "input_message_ids_json" not in existing:
+        connection.execute(
+            "ALTER TABLE triage_segments "
+            "ADD COLUMN input_message_ids_json TEXT NOT NULL DEFAULT '[]'"
+        )
+        connection.execute("UPDATE triage_segments SET input_message_ids_json=message_ids_json")
+
+
 def _apply_summary_report_scope_column(connection) -> None:
     """Idempotent migration: add scope to summary_reports (v0.3.0).
 
@@ -396,6 +440,44 @@ def _apply_summary_report_scope_column(connection) -> None:
     if "scope" not in existing:
         connection.execute(
             "ALTER TABLE summary_reports ADD COLUMN scope TEXT NOT NULL DEFAULT 'feedback_only'"
+        )
+
+
+def _apply_summary_v2_columns(connection) -> None:
+    """Add v2 summary metadata without rewriting historical summaries."""
+    existing = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(conversation_summary_versions)").fetchall()
+    }
+    additions = {
+        "scope": "TEXT NOT NULL DEFAULT 'legacy_all'",
+        "focus": "TEXT",
+        "valuable_fragments_json": "TEXT NOT NULL DEFAULT '[]'",
+        "candidate_actions_json": "TEXT NOT NULL DEFAULT '[]'",
+        "direction_counts_json": "TEXT NOT NULL DEFAULT '{}'",
+        "pool_fingerprint": "TEXT NOT NULL DEFAULT ''",
+        "build_id": "TEXT",
+        "is_committed": "INTEGER NOT NULL DEFAULT 1",
+    }
+    for name, declaration in additions.items():
+        if name not in existing:
+            connection.execute(
+                f"ALTER TABLE conversation_summary_versions ADD COLUMN {name} {declaration}"
+            )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_summary_conversation_scope_created "
+        "ON conversation_summary_versions(conversation_id, scope, created_at DESC)"
+    )
+
+
+def _apply_saved_search_evidence_column(connection) -> None:
+    existing = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(saved_search_answers)").fetchall()
+    }
+    if "evidence_json" not in existing:
+        connection.execute(
+            "ALTER TABLE saved_search_answers ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '[]'"
         )
 
 
@@ -909,6 +991,44 @@ def save_triage_watermark(source_id: str, source_watermark: int) -> int:
     return int(row["source_watermark"])
 
 
+def invalidate_triage_for_messages(message_ids: list[str]) -> list[str]:
+    """Requeue internal triage decisions affected by corrected archive metadata.
+
+    This does not mutate or republish any immutable Student Track package.
+    """
+    identifiers = set(message_ids)
+    if not identifiers:
+        return []
+    initialize_gui_database()
+    changed = []
+    now = utc_now()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            "SELECT id, status, message_ids_json, input_message_ids_json, trashed_at "
+            "FROM triage_segments"
+        ).fetchall()
+        for row in rows:
+            if row["trashed_at"] is not None or row["status"] in {
+                "delivered",
+                "handoff_published",
+            }:
+                continue
+            referenced = set(
+                json.loads(row["input_message_ids_json"] or row["message_ids_json"] or "[]")
+            )
+            if not identifiers.intersection(referenced):
+                continue
+            connection.execute(
+                """UPDATE triage_segments
+                   SET decision='pending_triage', status='pending_triage',
+                       classifier='direction-repair-invalidation', updated_at=?
+                   WHERE id=?""",
+                (now, row["id"]),
+            )
+            changed.append(row["id"])
+    return changed
+
+
 def get_roster_gate_watermark(source_id: str) -> int:
     """Return the last message rowid processed by the roster whitelist gate."""
     initialize_gui_database()
@@ -963,6 +1083,14 @@ def save_conversation_summary(payload: dict) -> dict:
         payload.get("modelVersion") or "local",
         payload.get("summaryVersion") or "1",
         now,
+        payload.get("scope") or "legacy_all",
+        payload.get("focus"),
+        json.dumps(payload.get("valuableFragments") or [], ensure_ascii=False),
+        json.dumps(payload.get("candidateActions") or [], ensure_ascii=False),
+        json.dumps(payload.get("directionCounts") or {}, ensure_ascii=False),
+        payload.get("poolFingerprint") or "",
+        payload.get("buildId"),
+        1 if payload.get("isCommitted", True) else 0,
     )
     with connect_gui() as connection:
         connection.execute(
@@ -971,8 +1099,10 @@ def save_conversation_summary(payload: dict) -> dict:
                 source_message_ids_json, evidence_json, first_sequence, last_sequence,
                 first_message_at, last_message_at, chunk_fingerprint,
                 cumulative_fingerprint, previous_summary_id, model_provider, model_name,
-                model_version, summary_version, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                model_version, summary_version, created_at, scope, focus,
+                valuable_fragments_json, candidate_actions_json, direction_counts_json,
+                pool_fingerprint, build_id, is_committed)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             values,
         )
     return get_conversation_summary(summary_id)
@@ -1000,6 +1130,14 @@ def _summary_from_row(row) -> dict:
         "modelVersion": item["model_version"],
         "summaryVersion": item["summary_version"],
         "createdAt": item["created_at"],
+        "scope": item.get("scope") or "legacy_all",
+        "focus": item.get("focus"),
+        "valuableFragments": json.loads(item.get("valuable_fragments_json") or "[]"),
+        "candidateActions": json.loads(item.get("candidate_actions_json") or "[]"),
+        "directionCounts": json.loads(item.get("direction_counts_json") or "{}"),
+        "poolFingerprint": item.get("pool_fingerprint") or "",
+        "buildId": item.get("build_id"),
+        "isCommitted": bool(item.get("is_committed", 1)),
     }
 
 
@@ -1014,37 +1152,76 @@ def get_conversation_summary(summary_id: str) -> dict:
     return _summary_from_row(row)
 
 
-def latest_conversation_summary(conversation_id: str) -> Optional[dict]:
+def latest_conversation_summary(
+    conversation_id: str, scope: str = "", build_id: str = ""
+) -> Optional[dict]:
     initialize_gui_database()
     with connect_gui() as connection:
-        row = connection.execute(
-            """SELECT * FROM conversation_summary_versions
-               WHERE conversation_id=? ORDER BY created_at DESC LIMIT 1""",
-            (conversation_id,),
-        ).fetchone()
+        row = None
+        if build_id:
+            row = connection.execute(
+                """SELECT * FROM conversation_summary_versions
+                   WHERE conversation_id=? AND (?='' OR scope=?) AND build_id=?
+                   ORDER BY created_at DESC LIMIT 1""",
+                (conversation_id, scope, scope, build_id),
+            ).fetchone()
+        if row is None:
+            row = connection.execute(
+                """SELECT * FROM conversation_summary_versions
+                   WHERE conversation_id=? AND (?='' OR scope=?) AND is_committed=1
+                   ORDER BY created_at DESC LIMIT 1""",
+                (conversation_id, scope, scope),
+            ).fetchone()
     return _summary_from_row(row) if row is not None else None
 
 
-def list_conversation_summaries(conversation_id: str = "", latest_only: bool = True) -> list:
+def commit_summary_build(build_id: str) -> int:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        cursor = connection.execute(
+            "UPDATE conversation_summary_versions SET is_committed=1 WHERE build_id=?",
+            (build_id,),
+        )
+    return cursor.rowcount
+
+
+def discard_summary_build(build_id: str) -> int:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        cursor = connection.execute(
+            "DELETE FROM conversation_summary_versions WHERE build_id=? AND is_committed=0",
+            (build_id,),
+        )
+    return cursor.rowcount
+
+
+def list_conversation_summaries(
+    conversation_id: str = "", latest_only: bool = True, scope: str = ""
+) -> list:
     initialize_gui_database()
     with connect_gui() as connection:
         if latest_only:
             rows = connection.execute(
                 """SELECT summaries.* FROM conversation_summary_versions summaries
                    JOIN (
-                     SELECT conversation_id, MAX(created_at) AS created_at
-                     FROM conversation_summary_versions GROUP BY conversation_id
+                     SELECT conversation_id, scope, MAX(created_at) AS created_at
+                     FROM conversation_summary_versions
+                     WHERE is_committed=1 AND (?='' OR scope=?)
+                     GROUP BY conversation_id, scope
                    ) heads ON heads.conversation_id=summaries.conversation_id
+                          AND heads.scope=summaries.scope
                           AND heads.created_at=summaries.created_at
                    WHERE (?='' OR summaries.conversation_id=?)
+                     AND (?='' OR summaries.scope=?)
                    ORDER BY summaries.created_at DESC""",
-                (conversation_id, conversation_id),
+                (scope, scope, conversation_id, conversation_id, scope, scope),
             ).fetchall()
         else:
             rows = connection.execute(
                 """SELECT * FROM conversation_summary_versions
-                   WHERE (?='' OR conversation_id=?) ORDER BY created_at DESC""",
-                (conversation_id, conversation_id),
+                   WHERE is_committed=1 AND (?='' OR conversation_id=?) AND (?='' OR scope=?)
+                   ORDER BY created_at DESC""",
+                (conversation_id, conversation_id, scope, scope),
             ).fetchall()
     return [_summary_from_row(row) for row in rows]
 
@@ -1076,12 +1253,13 @@ def save_summary_report(payload: dict) -> dict:
         )
         row = connection.execute(
             """SELECT * FROM summary_reports WHERE period_type=? AND period_start=?
-               AND period_end=? AND source_fingerprint=?""",
+               AND period_end=? AND source_fingerprint=? AND scope=?""",
             (
                 payload["periodType"],
                 payload["periodStart"],
                 payload["periodEnd"],
                 payload["sourceFingerprint"],
+                payload.get("scope") or "feedback_only",
             ),
         ).fetchone()
     return _report_from_row(row)
@@ -1138,10 +1316,12 @@ def purge_terminal_candidates(retention_days: int) -> int:
             """DELETE FROM conversation_summary_versions
                WHERE created_at < ? AND id NOT IN (
                  SELECT latest.id FROM conversation_summary_versions latest
-                 WHERE latest.created_at=(
+                 WHERE latest.is_committed=1 AND latest.created_at=(
                    SELECT MAX(candidate.created_at)
                    FROM conversation_summary_versions candidate
                    WHERE candidate.conversation_id=latest.conversation_id
+                     AND candidate.scope=latest.scope
+                     AND candidate.is_committed=1
                  )
                )""",
             (cutoff,),
@@ -1179,6 +1359,11 @@ def delete_review_data() -> dict:
                 "SELECT COUNT(*) FROM handoff_package_lineage"
             ).fetchone()[0],
         }
+        saved_search_count = connection.execute(
+            "SELECT COUNT(*) FROM saved_search_answers"
+        ).fetchone()[0]
+        if saved_search_count:
+            counts["savedSearchAnswers"] = saved_search_count
         connection.execute("DELETE FROM pipeline_events")
         connection.execute("DELETE FROM pipeline_runs")
         connection.execute("DELETE FROM summary_reports")
@@ -1195,7 +1380,76 @@ def delete_review_data() -> dict:
         connection.execute("DELETE FROM roster_gate_watermarks")
         connection.execute("DELETE FROM source_identity_mappings")
         connection.execute("DELETE FROM directory_snapshots")
+        connection.execute("DELETE FROM saved_search_answers")
     return counts
+
+
+def save_search_answer(payload: dict) -> dict:
+    initialize_gui_database()
+    answer_id = payload.get("id") or f"search-{uuid.uuid4()}"
+    created_at = payload.get("createdAt") or utc_now()
+    with connect_gui() as connection:
+        connection.execute(
+            """INSERT INTO saved_search_answers
+               (id, question, retrieval_query, answer, status, filters_json,
+                citations_json, evidence_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                answer_id,
+                str(payload.get("question") or ""),
+                str(payload.get("retrievalQuery") or ""),
+                str(payload.get("answer") or ""),
+                str(payload.get("status") or "retrieval_only"),
+                json.dumps(payload.get("filters") or {}, ensure_ascii=False),
+                json.dumps(payload.get("citations") or [], ensure_ascii=False),
+                json.dumps(payload.get("evidence") or [], ensure_ascii=False),
+                created_at,
+            ),
+        )
+    return get_saved_search_answer(answer_id)
+
+
+def _saved_search_from_row(row) -> dict:
+    item = dict(row)
+    return {
+        "id": item["id"],
+        "question": item["question"],
+        "retrievalQuery": item["retrieval_query"],
+        "answer": item["answer"],
+        "status": item["status"],
+        "filters": json.loads(item["filters_json"] or "{}"),
+        "citations": json.loads(item["citations_json"] or "[]"),
+        "evidence": json.loads(item.get("evidence_json") or "[]"),
+        "createdAt": item["created_at"],
+    }
+
+
+def list_saved_search_answers(limit: int = 50) -> list:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        rows = connection.execute(
+            "SELECT * FROM saved_search_answers ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(int(limit), 10000)),),
+        ).fetchall()
+    return [_saved_search_from_row(row) for row in rows]
+
+
+def get_saved_search_answer(answer_id: str) -> dict:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        row = connection.execute(
+            "SELECT * FROM saved_search_answers WHERE id=?", (answer_id,)
+        ).fetchone()
+    if row is None:
+        raise ValueError("saved search answer not found")
+    return _saved_search_from_row(row)
+
+
+def delete_saved_search_answer(answer_id: str) -> bool:
+    initialize_gui_database()
+    with connect_gui() as connection:
+        cursor = connection.execute("DELETE FROM saved_search_answers WHERE id=?", (answer_id,))
+    return cursor.rowcount > 0
 
 
 def save_triage_segment(
@@ -1243,17 +1497,20 @@ def save_triage_segment(
     message_ids = result.get("relevantMessageIds") or [
         item["id"] for item in package.get("messages") or []
     ]
+    input_message_ids = [item["id"] for item in package.get("messages") or []]
     with connect_gui() as connection:
         connection.execute(
             """INSERT INTO triage_segments
                (id, source_id, source_watermark, conversation_id, conversation_title,
-                time_start, time_end, message_ids_json, fingerprint, decision, status,
+                time_start, time_end, message_ids_json, input_message_ids_json,
+                fingerprint, decision, status,
                 reason_codes_json, classifier, model_profile_id, model_name,
                 directory_version, semester_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(fingerprint) DO UPDATE SET
                  decision=excluded.decision, status=excluded.status,
                  message_ids_json=excluded.message_ids_json,
+                 input_message_ids_json=excluded.input_message_ids_json,
                  reason_codes_json=excluded.reason_codes_json,
                  classifier=excluded.classifier,
                  model_profile_id=excluded.model_profile_id, model_name=excluded.model_name,
@@ -1267,6 +1524,7 @@ def save_triage_segment(
                 package.get("timeRange", {}).get("start"),
                 package.get("timeRange", {}).get("end"),
                 json.dumps(message_ids, ensure_ascii=False),
+                json.dumps(input_message_ids, ensure_ascii=False),
                 package["fingerprint"],
                 decision,
                 status,
@@ -1378,6 +1636,9 @@ def list_triage_segments(
                     "timeStart": item["time_start"],
                     "timeEnd": item["time_end"],
                     "messageIds": json.loads(item["message_ids_json"]),
+                    "inputMessageIds": json.loads(
+                        item.get("input_message_ids_json") or item["message_ids_json"]
+                    ),
                     "fingerprint": item["fingerprint"],
                     "decision": item["decision"],
                     "status": item["status"],

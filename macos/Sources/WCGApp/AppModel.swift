@@ -16,6 +16,8 @@ final class AppModel {
 
     // 导航
     var currentPage: Page = .overview
+    var pendingConversationID: String?
+    var pendingMessageID: String?
 
     // 任务状态（P1 对接 SSE 后填充）
     var runningTask: RunningTaskInfo?
@@ -255,6 +257,12 @@ final class AppModel {
         } catch {
             return false
         }
+    }
+
+    func trackBackgroundTask(_ task: TaskInfo) {
+        var updated = [task] + backgroundTasks.filter { $0.id != task.id }
+        if updated.count > 20 { updated = Array(updated.prefix(20)) }
+        backgroundTasks = updated
     }
 
     /// 启动推荐扫描；推荐接口不可用时安全回退为完整扫描。
@@ -503,7 +511,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .conversations: "已归档会话"
         case .handoff: "中转包"
         case .exceptions: "异常中心"
-        case .summaries: "摘要"
+        case .summaries: "摘要中心"
         case .reports: "报告"
         case .packages: "候选消息包"
         case .settings: "设置"

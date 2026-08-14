@@ -761,6 +761,29 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
 
 
+class ModelAssignmentSafetyTest(unittest.TestCase):
+    def test_disabled_assigned_summary_profile_never_falls_back_to_legacy_model(self):
+        stored = {
+            "modelProfiles": [
+                {
+                    "id": "disabled-summary",
+                    "enabled": False,
+                    "capability": "chat",
+                    "baseUrl": "http://127.0.0.1:1234/v1",
+                    "model": "disabled",
+                }
+            ],
+            "modelAssignments": {"summaryProfileId": "disabled-summary"},
+            "model": {
+                "cloudModelEnabled": True,
+                "baseUrl": "https://legacy.example/v1",
+                "model": "legacy-cloud",
+            },
+        }
+
+        self.assertEqual({}, gui_api._assigned_model_settings(stored, "summaryProfileId"))
+
+
 class MessagePackageApiTest(unittest.TestCase):
     def test_new_roster_student_creates_archived_identity_binding_suggestion(self):
         with (

@@ -24,8 +24,14 @@ struct SettingsView: View {
     @State private var editingProfileId: String = ""
     @State private var profileName: String = ""
     @State private var profileBaseUrl: String = ""
+    @State private var profileManagementBaseUrl: String = ""
     @State private var profileModel: String = ""
     @State private var profileLocation: String = "cloud"
+    @State private var profileCapability: String = "chat"
+    @State private var profileAutoLoad: Bool = false
+    @State private var profileAssignSummary: Bool = false
+    @State private var profileAssignSearchAnswer: Bool = false
+    @State private var embeddingCheck: EmbeddingCheckResponse?
     @State private var profileReasoningEffort: String = "auto"
     @State private var profileKey: String = ""
 
@@ -72,6 +78,7 @@ struct SettingsView: View {
 
     private let effortOptions = ["auto", "none", "low", "medium", "high"]
     private let locationOptions = ["cloud", "local"]
+    private let capabilityOptions = ["chat", "embedding"]
     private let modeOptions = ["all_except_denylist", "allowlist_only"]
     private let bindingOptions = ["suggest", "auto_exact"]
 
@@ -282,8 +289,13 @@ struct SettingsView: View {
                                 editingProfileId = profile.id
                                 profileName = profile.name ?? ""
                                 profileBaseUrl = profile.baseUrl ?? ""
+                                profileManagementBaseUrl = profile.managementBaseUrl ?? ""
                                 profileModel = profile.model ?? ""
                                 profileLocation = profile.location ?? "cloud"
+                                profileCapability = profile.capability ?? "chat"
+                                profileAutoLoad = profile.autoLoad ?? false
+                                profileAssignSummary = data?.modelAssignments?.summaryProfileId == profile.id
+                                profileAssignSearchAnswer = data?.modelAssignments?.searchAnswerProfileId == profile.id
                                 profileReasoningEffort = profile.reasoningEffort ?? "auto"
                                 profileKey = ""
                             } label: {
@@ -294,6 +306,10 @@ struct SettingsView: View {
                                     if let model = profile.model {
                                         Text(model).font(.caption).foregroundStyle(.secondary)
                                     }
+                                    Pill(
+                                        text: profile.capability == "embedding" ? "Embedding" : "Chat",
+                                        tone: profile.capability == "embedding" ? .blue : .neutral
+                                    )
                                     if profile.keychainConfigured == true {
                                         Pill(text: "Keychain", tone: .green)
                                     }
@@ -334,7 +350,20 @@ struct SettingsView: View {
                         }
                     }
 
+                    if profileCapability == "embedding" {
+                        labeledField("LM Studio 管理地址") {
+                            TextField("http://127.0.0.1:1234", text: $profileManagementBaseUrl)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
                     HStack(spacing: 16) {
+                        labeledField("能力") {
+                            Picker("能力", selection: $profileCapability) {
+                                ForEach(capabilityOptions, id: \.self) { Text($0 == "embedding" ? "Embedding" : "聊天").tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                        }
                         labeledField("位置") {
                             Picker("位置", selection: $profileLocation) {
                                 ForEach(locationOptions, id: \.self) { Text(locationLabel($0)).tag($0) }
@@ -351,15 +380,38 @@ struct SettingsView: View {
                             SecureField("粘贴 API Key", text: $profileKey)
                                 .textFieldStyle(.roundedBorder)
                         }
+                        if profileCapability == "embedding" {
+                            Label("自动加载本地模型（固定启用）", systemImage: "arrow.down.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     Button {
                         Task { await saveProfile() }
                     } label: {
-                        Text("保存并设为初筛模型")
+                        Text(profileCapability == "embedding" ? "保存并分配 Embedding" : "保存并分配模型")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(saving || editingProfileId.isEmpty)
+                    if profileCapability == "chat" {
+                        Toggle("同时分配给摘要中心", isOn: $profileAssignSummary)
+                            .toggleStyle(.checkbox)
+                        Toggle("同时分配给检索回答", isOn: $profileAssignSearchAnswer)
+                            .toggleStyle(.checkbox)
+                    } else {
+                        HStack {
+                            Button("检测并加载") { Task { await checkEmbedding() } }
+                                .buttonStyle(.bordered)
+                            if let embeddingCheck {
+                                Text(embeddingCheck.status == "loaded"
+                                     ? "已加载 \(embeddingCheck.modelKey ?? "") · 维度 \(embeddingCheck.embeddingDimension.map(String.init) ?? "未知")"
+                                     : (embeddingCheck.lastError ?? embeddingCheck.status))
+                                    .font(.caption)
+                                    .foregroundStyle(embeddingCheck.status == "loaded" ? Color.secondary : Color.orange)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -864,9 +916,14 @@ struct SettingsView: View {
             editingProfileId = selected.id
             profileName = selected.name ?? ""
             profileBaseUrl = selected.baseUrl ?? ""
+            profileManagementBaseUrl = selected.managementBaseUrl ?? ""
             profileModel = selected.model ?? ""
             profileLocation = selected.location ?? "cloud"
+            profileCapability = selected.capability ?? "chat"
+            profileAutoLoad = selected.autoLoad ?? false
             profileReasoningEffort = selected.reasoningEffort ?? "auto"
+            profileAssignSummary = response.modelAssignments?.summaryProfileId == selected.id
+            profileAssignSearchAnswer = response.modelAssignments?.searchAnswerProfileId == selected.id
         }
         // 卡片 3
         policyEnabled = response.conversationPolicy?.enabled ?? false
@@ -946,23 +1003,40 @@ struct SettingsView: View {
                 baseUrl: profileBaseUrl,
                 model: profileModel,
                 location: profileLocation,
+                capability: profileCapability,
+                autoLoad: profileCapability == "embedding" ? true : profileAutoLoad,
+                managementBaseUrl: profileManagementBaseUrl.isEmpty ? nil : profileManagementBaseUrl,
                 enabled: existing?.enabled ?? true,
                 timeoutSeconds: existing?.timeoutSeconds ?? 60,
                 reasoningEffort: profileReasoningEffort,
                 apiKey: profileKey
             )
             _ = try await appModel.apiClient.saveModelProfile(request)
-            // 设为初筛模型
+            let assignments = data?.modelAssignments
             _ = try await appModel.apiClient.saveModelAssignments(
                 ModelAssignmentsRequest(
-                    triageProfileId: editingProfileId,
-                    summaryProfileId: data?.modelAssignments?.summaryProfileId
+                    triageProfileId: profileCapability == "chat"
+                        ? editingProfileId
+                        : assignments?.triageProfileId == editingProfileId ? nil : assignments?.triageProfileId,
+                    summaryProfileId: profileCapability == "chat" && profileAssignSummary
+                        ? editingProfileId
+                        : assignments?.summaryProfileId == editingProfileId
+                        ? nil
+                        : assignments?.summaryProfileId,
+                    embeddingProfileId: profileCapability == "embedding"
+                        ? editingProfileId
+                        : assignments?.embeddingProfileId == editingProfileId ? nil : assignments?.embeddingProfileId,
+                    searchAnswerProfileId: profileCapability == "chat" && profileAssignSearchAnswer
+                        ? editingProfileId
+                        : assignments?.searchAnswerProfileId == editingProfileId
+                        ? nil
+                        : assignments?.searchAnswerProfileId
                 )
             )
             await MainActor.run {
                 saving = false
                 profileKey = ""
-                appModel.notify("主链模型已保存并设为初筛模型")
+                appModel.notify(profileCapability == "embedding" ? "Embedding 模型已保存并分配给本地索引" : "主链模型已保存并设为初筛模型")
             }
             await loadSettings()
         } catch {
@@ -970,6 +1044,15 @@ struct SettingsView: View {
                 saving = false
                 appModel.notify(error.localizedDescription)
             }
+        }
+    }
+
+    private func checkEmbedding() async {
+        do {
+            let result = try await appModel.apiClient.checkSearchEmbeddingModel()
+            await MainActor.run { embeddingCheck = result }
+        } catch {
+            await MainActor.run { appModel.notify(error.localizedDescription) }
         }
     }
 

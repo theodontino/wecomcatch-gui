@@ -73,6 +73,7 @@ class GuiTaskManager:
         self._tasks = {}
         self._expiry_timers = {}
         self._sequence = 0
+        self._stop_requests = set()
         self._storage_dir = storage_dir or RUNS_DIR / "gui-tasks"
         self._terminal_retention_seconds = max(0.0, terminal_retention_seconds)
         self._archive_status_interval_seconds = max(0.01, archive_status_interval_seconds)
@@ -140,6 +141,9 @@ class GuiTaskManager:
         acknowledge_external_data: bool,
         force: bool = False,
         start_date: str = "",
+        scope: str = "feedback_only",
+        end_date: str = "",
+        focus: str = "",
     ) -> dict:
         unique_ids = list(dict.fromkeys(conversation_ids))
         if not unique_ids or len(unique_ids) > 50:
@@ -178,11 +182,276 @@ class GuiTaskManager:
                 acknowledge_external_data,
                 force,
                 start_date,
+                scope,
+                end_date,
+                focus,
             ),
             daemon=True,
         )
         thread.start()
         return public_task(task)
+
+    def start_direction_task(
+        self, conversation_ids: list, config: dict, embedding_profile: dict = None
+    ) -> dict:
+        unique_targets = []
+        seen_ids = set()
+        for value in conversation_ids:
+            target = value if isinstance(value, dict) else {"id": value}
+            conversation_id = str(target.get("id") or "").strip()
+            if conversation_id and conversation_id not in seen_ids:
+                unique_targets.append({**target, "id": conversation_id})
+                seen_ids.add(conversation_id)
+        if not unique_targets or len(unique_targets) > 250:
+            raise ValueError("direction repair must contain between 1 and 250 conversations")
+        with self._lock:
+            if any(
+                item["status"] in _ACTIVE_TASK_STATUSES and item["command"] == "direction-repair"
+                for item in self._tasks.values()
+            ):
+                raise ValueError("direction repair is already running")
+            task_id = f"task-{uuid.uuid4()}"
+            task = {
+                "id": task_id,
+                "command": "direction-repair",
+                "status": "running",
+                "phase": "planning",
+                "progress": 1,
+                "startedAt": _now(),
+                "finishedAt": None,
+                "error": None,
+                "errorCode": None,
+                "targetCount": len(unique_targets),
+                "completedCount": 0,
+                "failedCount": 0,
+                "failureStrategy": "continue",
+            }
+            self._tasks[task_id] = task
+            self._persist_task_locked(task)
+            self._emit_locked("task", dict(task))
+        thread = threading.Thread(
+            target=self._run_direction_task,
+            args=(task_id, unique_targets, config, embedding_profile),
+            daemon=True,
+        )
+        thread.start()
+        return public_task(task)
+
+    def start_index_task(self, profile: dict = None, rebuild: bool = False) -> dict:
+        with self._lock:
+            if any(
+                item["status"] in _ACTIVE_TASK_STATUSES and item["command"] == "semantic-index"
+                for item in self._tasks.values()
+            ):
+                raise ValueError("semantic index update is already running")
+            task_id = f"task-{uuid.uuid4()}"
+            task = {
+                "id": task_id,
+                "command": "semantic-index",
+                "status": "running",
+                "phase": "indexing",
+                "progress": 5,
+                "startedAt": _now(),
+                "finishedAt": None,
+                "error": None,
+                "errorCode": None,
+                "failureStrategy": "degraded",
+            }
+            self._tasks[task_id] = task
+            self._persist_task_locked(task)
+            self._emit_locked("task", dict(task))
+        thread = threading.Thread(
+            target=self._run_index_task,
+            args=(task_id, profile, rebuild),
+            daemon=True,
+        )
+        thread.start()
+        return public_task(task)
+
+    def _run_index_task(self, task_id: str, profile: dict, rebuild: bool) -> None:
+        try:
+            from .semantic_search import run_index_update
+
+            result = run_index_update(profile, rebuild=rebuild)
+            degraded = result.get("state") not in {"ready", "fts_only"}
+            self._update(
+                task_id,
+                status="partial" if degraded else "complete",
+                phase=result.get("state", "complete"),
+                progress=100,
+                result=result,
+                finishedAt=_now(),
+            )
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, sqlite3.Error):
+            self._update(
+                task_id,
+                status="partial",
+                phase="degraded",
+                progress=100,
+                error="语义索引更新失败；全文索引仍可用",
+                errorCode="semantic_index_degraded",
+                finishedAt=_now(),
+            )
+
+    def stop_task(self, task_id: str) -> dict:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise ValueError("task not found")
+            if task.get("status") not in _ACTIVE_TASK_STATUSES:
+                return public_task(task)
+            self._stop_requests.add(task_id)
+            task["phase"] = "stopping"
+            self._persist_task_locked(task)
+            self._emit_locked("task", dict(task))
+            return public_task(task)
+
+    def _is_stop_requested(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._stop_requests
+
+    def _run_direction_task(
+        self, task_id: str, conversation_ids: list, config: dict, embedding_profile: dict = None
+    ) -> None:
+        from .control import WeComControlLease
+        from .database import direction_coverage, direction_repair_targets
+        from .directions import classify_current_directions
+        from .workflow import _select_target_conversation
+
+        results, failures = [], []
+        changed_message_ids: set[str] = set()
+        total = len(conversation_ids)
+        for index, raw_target in enumerate(conversation_ids):
+            if self._is_stop_requested(task_id):
+                break
+            conversation_id = raw_target.get("id") if isinstance(raw_target, dict) else raw_target
+            if not isinstance(raw_target, dict) or raw_target.get("row_index") is None:
+                candidates = direction_repair_targets([conversation_id])
+                raw_target = candidates[0] if candidates else {"id": conversation_id}
+            self._update(
+                task_id,
+                phase=f"repairing directions {index + 1}/{total}",
+                progress=max(2, int(index / total * 95)),
+            )
+            try:
+                with WeComControlLease.acquire("direction-repair"):
+                    row_index = raw_target.get("row_index")
+                    if row_index is None:
+                        raise RuntimeError("direction repair target has no current sidebar row")
+                    expected = {
+                        "id": conversation_id,
+                        "title": raw_target.get("title") or "",
+                        "subtitle": raw_target.get("subtitle"),
+                        "identity_ambiguous": bool(raw_target.get("identity_ambiguous")),
+                        "identity_unresolved": bool(raw_target.get("identity_unresolved")),
+                    }
+                    if expected["identity_ambiguous"] or expected["identity_unresolved"]:
+                        raise RuntimeError("direction repair target is not uniquely identifiable")
+                    selection = _select_target_conversation(row_index, config, expected)
+                    result = classify_current_directions(
+                        config,
+                        expected,
+                        stop_requested=lambda: self._is_stop_requested(task_id),
+                    )
+                results.append(
+                    {
+                        "conversationId": conversation_id,
+                        "selection": selection,
+                        "status": result.get("status"),
+                        "coverage": result.get("coverage_after")
+                        or direction_coverage(conversation_id),
+                    }
+                )
+                for page in result.get("pages") or []:
+                    changed_message_ids.update(
+                        (page.get("merge") or {}).get("updated_message_ids") or []
+                    )
+            except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
+                failures.append({"conversationId": conversation_id, "error": str(error)[:180]})
+            self._update(
+                task_id,
+                completedCount=len(results),
+                failedCount=len(failures),
+                progress=max(2, int((index + 1) / total * 95)),
+            )
+        stopped = self._is_stop_requested(task_id)
+        incomplete = any(
+            item.get("status") != "complete"
+            or int((item.get("coverage") or {}).get("text_unknown") or 0) > 0
+            for item in results
+        )
+        status = (
+            "partial" if failures or stopped or incomplete or len(results) < total else "complete"
+        )
+        index_refresh = None
+        if changed_message_ids:
+            from .gui_database import invalidate_triage_for_messages
+            from .semantic_search import run_index_update
+
+            invalidate_triage_for_messages(sorted(changed_message_ids))
+            try:
+                index_refresh = run_index_update(None)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                index_refresh = {"state": "degraded", "lastError": "search index refresh failed"}
+                status = "partial"
+        self._update(
+            task_id,
+            status=status,
+            phase="stopped" if stopped else status,
+            progress=100,
+            results=results,
+            failures=failures,
+            stopReason="teacher_requested" if stopped else None,
+            errorCode="direction_coverage_incomplete" if status == "partial" else None,
+            indexRefresh=index_refresh,
+            finishedAt=_now(),
+        )
+        with self._lock:
+            self._stop_requests.discard(task_id)
+        if changed_message_ids and embedding_profile:
+            self._schedule_semantic_index_refresh(embedding_profile)
+
+    @staticmethod
+    def _refresh_semantic_index() -> None:
+        try:
+            from .gui_database import load_settings
+            from .semantic_search import run_index_update
+
+            stored = load_settings()
+            assignment = (stored.get("modelAssignments") or {}).get("embeddingProfileId")
+            profile = next(
+                (
+                    item
+                    for item in stored.get("modelProfiles") or []
+                    if item.get("id") == assignment
+                ),
+                None,
+            )
+            run_index_update(profile)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            # Search is an add-on; a service outage leaves an FTS backlog.
+            pass
+
+    @staticmethod
+    def _schedule_semantic_index_refresh(profile: dict = None) -> None:
+        thread = threading.Thread(
+            target=(
+                GuiTaskManager._refresh_semantic_index
+                if profile is None
+                else lambda: GuiTaskManager._refresh_semantic_index_with_profile(profile)
+            ),
+            daemon=True,
+        )
+        thread.start()
+
+    @staticmethod
+    def _refresh_semantic_index_with_profile(profile: dict = None) -> None:
+        try:
+            from .semantic_search import run_index_update
+
+            run_index_update(profile)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            pass
 
     def _run_cli_task(
         self,
@@ -246,6 +515,7 @@ class GuiTaskManager:
                     )
                     self._monitor_archive_job(task_id, job_id)
                     return
+                self._schedule_semantic_index_refresh()
             self._update(
                 task_id,
                 status="complete",
@@ -430,6 +700,7 @@ class GuiTaskManager:
             if status.get("job_status") != "running":
                 batch = status.get("batch") if isinstance(status.get("batch"), dict) else {}
                 completed, failed = self._archive_task_counts(status)
+                self._schedule_semantic_index_refresh()
                 if batch.get("status") == "complete":
                     self._update(
                         task_id,
@@ -578,18 +849,26 @@ class GuiTaskManager:
         acknowledge_external_data: bool,
         force: bool,
         start_date: str,
+        scope: str,
+        end_date: str,
+        focus: str,
     ) -> None:
+        from .gui_database import commit_summary_build, discard_summary_build
         from .summary_service import summarize_incremental_conversation
 
         results = []
         failures = []
+        batch_error_code = None
         total = len(conversation_ids)
         for index, conversation_id in enumerate(conversation_ids):
+            if self._is_stop_requested(task_id):
+                break
             self._update(
                 task_id,
                 phase=f"summarizing {index + 1}/{total}",
                 progress=max(2, int(index / total * 95)),
             )
+            build_id = f"summary-build-{uuid.uuid4()}"
             try:
                 chunk_count = 0
                 current_force = force
@@ -600,6 +879,11 @@ class GuiTaskManager:
                         acknowledge_external_data,
                         force=current_force,
                         start_date=start_date,
+                        scope=scope,
+                        end_date=end_date,
+                        focus=focus,
+                        build_id=build_id,
+                        defer_commit=True,
                     )
                     current_force = False
                     chunk_count += 1
@@ -607,6 +891,7 @@ class GuiTaskManager:
                         break
                     if chunk_count >= 20:
                         raise RuntimeError("conversation exceeds the safe 20-chunk summary limit")
+                commit_summary_build(build_id)
                 results.append(
                     {
                         "conversationId": conversation_id,
@@ -616,12 +901,38 @@ class GuiTaskManager:
                     }
                 )
             except (RuntimeError, ValueError, OSError) as error:
+                discard_summary_build(build_id)
                 failures.append(
                     {
                         "conversationId": conversation_id,
                         "error": str(error)[:180],
                     }
                 )
+                batch_level_failure = isinstance(error, RuntimeError) and any(
+                    marker in str(error).lower()
+                    for marker in (
+                        "summary model service",
+                        "summary model configuration",
+                        "service unavailable",
+                        "cloud model",
+                        "model key is not configured",
+                        "model name is not configured",
+                        "external data boundary",
+                        "authentication",
+                        "model base url",
+                    )
+                )
+                self._update(
+                    task_id,
+                    completedCount=len(results),
+                    failedCount=len(failures),
+                    progress=max(2, int((index + 1) / total * 95)),
+                )
+                if batch_level_failure:
+                    # Authentication, configuration, and service failures are batch-level;
+                    # malformed single-conversation data remains isolated above.
+                    batch_error_code = "summary_model_unavailable"
+                    break
             self._update(
                 task_id,
                 completedCount=len(results),
@@ -629,6 +940,8 @@ class GuiTaskManager:
                 progress=max(2, int((index + 1) / total * 95)),
             )
         status = "complete" if not failures else "partial"
+        if self._is_stop_requested(task_id):
+            status = "partial"
         self._update(
             task_id,
             status=status,
@@ -636,8 +949,13 @@ class GuiTaskManager:
             progress=100,
             results=results,
             failures=failures,
+            failureStrategy="stop" if batch_error_code else "isolate",
+            errorCode=batch_error_code,
+            stopReason="teacher_requested" if self._is_stop_requested(task_id) else None,
             finishedAt=_now(),
         )
+        with self._lock:
+            self._stop_requests.discard(task_id)
 
     def _update(self, task_id: str, **changes) -> None:
         with self._lock:

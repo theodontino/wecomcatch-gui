@@ -75,9 +75,9 @@ struct DetailContainer: View {
         case .exceptions:
             ExceptionsView(notify: { appModel.notify($0) })
         case .summaries:
-            SummariesView(notify: { appModel.notify($0) })
+            SummaryCenterView(notify: { appModel.notify($0) })
         case .reports:
-            ReportsView()
+            SummaryCenterView(initialSection: "reports", notify: { appModel.notify($0) })
         case .packages:
             MessagePackagesView()
         case .settings:

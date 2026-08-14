@@ -154,6 +154,7 @@ final class APIClient {
             "api/v1/reports",
             "api/v1/privacy/",
             "api/v1/tasks/",
+            "api/v1/search/query",
         ]
         return longPrefixes.contains(where: path.hasPrefix) ? 900 : 30
     }
@@ -696,12 +697,15 @@ final class APIClient {
     }
 
     /// GET /api/v1/summaries
-    func fetchSummaries(conversationId: String = "", latestOnly: Bool = true) async throws -> [ConversationSummary] {
+    func fetchSummaries(conversationId: String = "", latestOnly: Bool = true, scope: String = "") async throws -> [ConversationSummary] {
         var query: [URLQueryItem] = [
             URLQueryItem(name: "latestOnly", value: String(latestOnly)),
         ]
         if !conversationId.isEmpty {
             query.append(URLQueryItem(name: "conversationId", value: conversationId))
+        }
+        if !scope.isEmpty {
+            query.append(URLQueryItem(name: "scope", value: scope))
         }
         return try await get("api/v1/summaries", query: query)
     }
@@ -710,12 +714,18 @@ final class APIClient {
     func planSummaryBatch(
         conversationIds: [String],
         force: Bool = false,
-        startDate: String = ""
+        startDate: String = "",
+        endDate: String = "",
+        scope: String = "feedback_only",
+        focus: String = ""
     ) async throws -> SummaryPlan {
         try await post("api/v1/summaries/plan", body: SummaryPlanBody(
             conversationIds: conversationIds,
             force: force,
-            startDate: startDate
+            startDate: startDate,
+            endDate: endDate,
+            scope: scope,
+            focus: focus
         ))
     }
 
@@ -724,14 +734,70 @@ final class APIClient {
         conversationIds: [String],
         acknowledgeExternalData: Bool,
         force: Bool = false,
-        startDate: String = ""
+        startDate: String = "",
+        endDate: String = "",
+        scope: String = "feedback_only",
+        focus: String = ""
     ) async throws -> TaskInfo {
         try await post("api/v1/summaries/batch", body: SummaryBatchBody(
             conversationIds: conversationIds,
             acknowledgeExternalData: acknowledgeExternalData,
             force: force,
-            startDate: startDate
+            startDate: startDate,
+            endDate: endDate,
+            scope: scope,
+            focus: focus
         ))
+    }
+
+    func fetchSearchIndexStatus() async throws -> SearchIndexStatus {
+        try await get("api/v1/search/index-status")
+    }
+
+    func checkSearchEmbeddingModel() async throws -> EmbeddingCheckResponse {
+        try await post("api/v1/search/embedding/check")
+    }
+
+    func fetchDirectionRepairPreview() async throws -> DirectionRepairPreview {
+        try await get("api/v1/directions/repair")
+    }
+
+    func startDirectionRepair(conversationIds: [String] = []) async throws -> TaskInfo {
+        try await post("api/v1/directions/repair", body: DirectionRepairBody(conversationIds: conversationIds))
+    }
+
+    func updateSearchIndex(rebuild: Bool = false) async throws -> TaskInfo {
+        try await post("api/v1/search/index", body: SearchIndexBody(rebuild: rebuild))
+    }
+
+    func search(
+        question: String,
+        scope: String = "all",
+        startDate: String = "",
+        endDate: String = "",
+        conversationId: String = "",
+        history: [SearchHistoryItem] = []
+    ) async throws -> SearchResponse {
+        try await post("api/v1/search/query", body: SearchQueryBody(
+            question: question,
+            scope: scope,
+            startDate: startDate,
+            endDate: endDate,
+            conversationId: conversationId,
+            history: Array(history.suffix(4))
+        ))
+    }
+
+    func fetchSavedSearchAnswers(limit: Int = 50) async throws -> [SavedSearchAnswer] {
+        try await get("api/v1/search/saved", query: [URLQueryItem(name: "limit", value: String(limit))])
+    }
+
+    func saveSearchAnswer(_ body: SavedSearchAnswerBody) async throws -> SavedSearchAnswer {
+        try await post("api/v1/search/saved", body: body)
+    }
+
+    func deleteSavedSearchAnswer(id: String) async throws -> DeleteResult {
+        try await delete("api/v1/search/saved/\(encoded(id))")
     }
 
     // MARK: - 11. 报告（3 个路由）
@@ -903,6 +969,9 @@ private struct SummaryPlanBody: Encodable {
     let conversationIds: [String]
     let force: Bool
     let startDate: String
+    let endDate: String
+    let scope: String
+    let focus: String
 }
 
 private struct SummaryBatchBody: Encodable {
@@ -910,6 +979,22 @@ private struct SummaryBatchBody: Encodable {
     let acknowledgeExternalData: Bool
     let force: Bool
     let startDate: String
+    let endDate: String
+    let scope: String
+    let focus: String
+}
+
+private struct SearchIndexBody: Encodable { let rebuild: Bool }
+
+private struct DirectionRepairBody: Encodable { let conversationIds: [String] }
+
+private struct SearchQueryBody: Encodable {
+    let question: String
+    let scope: String
+    let startDate: String
+    let endDate: String
+    let conversationId: String
+    let history: [SearchHistoryItem]
 }
 
 private struct ReportBody: Encodable {

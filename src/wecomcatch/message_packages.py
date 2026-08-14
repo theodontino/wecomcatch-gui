@@ -86,7 +86,8 @@ def list_candidate_message_packages(
     with _connect_archive() as connection:
         rows = connection.execute(
             f"""SELECT m.rowid AS source_watermark, m.id, m.conversation_id,
-                       m.sent_at, m.time_context, m.sender, m.direction,
+                       m.sent_at, m.time_context, m.sender,
+                       COALESCE(m.direction, 'unknown') AS direction,
                        m.message_type, m.content, m.confidence, m.sequence_order,
                        m.created_at
                 FROM messages m
@@ -186,7 +187,8 @@ def load_archived_message_package(message_ids: list[str], conversation_id: str) 
     with _connect_archive() as connection:
         rows = connection.execute(
             f"""SELECT m.rowid AS source_watermark, m.id, m.conversation_id,
-                       m.sent_at, m.time_context, m.sender, m.direction,
+                       m.sent_at, m.time_context, m.sender,
+                       COALESCE(m.direction, 'unknown') AS direction,
                        m.message_type, m.content, m.confidence, m.sequence_order,
                        m.created_at
                 FROM messages m

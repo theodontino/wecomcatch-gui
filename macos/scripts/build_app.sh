@@ -53,6 +53,7 @@ fi
     --name WCGBackend \
     --paths "$REPO_ROOT/src" \
     --collect-submodules uvicorn \
+    --collect-all sqlite_vec \
     --distpath "$BUILD_ROOT/backend-dist" \
     --workpath "$BUILD_ROOT/pyinstaller-work" \
     --specpath "$BUILD_ROOT/pyinstaller-spec" \

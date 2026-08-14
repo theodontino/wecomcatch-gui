@@ -27,9 +27,7 @@ class ModelExtractionTest(unittest.TestCase):
         messages = [{"id": "message-1", "content": "家长希望老师多鼓励。"}]
         self.assertEqual(
             [{"messageId": "message-1", "quote": "多鼓励"}],
-            validate_grounded_evidence(
-                messages, [{"messageId": "message-1", "quote": "多鼓励"}]
-            ),
+            validate_grounded_evidence(messages, [{"messageId": "message-1", "quote": "多鼓励"}]),
         )
         with self.assertRaisesRegex(ValueError, "does not match"):
             validate_grounded_evidence(
@@ -40,13 +38,25 @@ class ModelExtractionTest(unittest.TestCase):
         keychain = Mock()
         keychain.load.return_value = "test-secret"
         response = Mock()
-        response.read.return_value = json.dumps({
-            "choices": [{"message": {"content": json.dumps({
-                "summary": "家长希望老师多鼓励。",
-                "confidence": "high",
-                "evidence": [{"messageId": "message-1", "quote": "多鼓励"}],
-            }, ensure_ascii=False)}}],
-        }, ensure_ascii=False).encode("utf-8")
+        response.read.return_value = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "家长希望老师多鼓励。",
+                                    "confidence": "high",
+                                    "evidence": [{"messageId": "M001", "quote": "多鼓励"}],
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         with patch(
@@ -67,21 +77,36 @@ class ModelExtractionTest(unittest.TestCase):
         self.assertEqual(2, urlopen.call_count)
         first_payload = json.loads(urlopen.call_args_list[0].args[0].data)
         second_payload = json.loads(urlopen.call_args_list[1].args[0].data)
-        self.assertEqual(
-            first_payload["response_format"], second_payload["response_format"]
-        )
+        self.assertEqual(first_payload["response_format"], second_payload["response_format"])
+        user_content = first_payload["messages"][1]["content"]
+        self.assertIn("[M001]", user_content)
+        self.assertNotIn("message-1", user_content)
 
     def test_incremental_summary_requires_exact_new_message_evidence(self):
         keychain = Mock()
         keychain.load.return_value = "test-secret"
         response = Mock()
-        response.read.return_value = json.dumps({
-            "choices": [{"message": {"content": json.dumps({
-                "summary": "累计：近期学习更主动。",
-                "deltaSummary": "新增：家长反馈学习更主动。",
-                "evidence": [{"messageId": "message-2", "quote": "学习更主动"}],
-            }, ensure_ascii=False)}}],
-        }, ensure_ascii=False).encode("utf-8")
+        response.read.return_value = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "累计：近期学习更主动。",
+                                    "deltaSummary": "新增：家长反馈学习更主动。",
+                                    "evidence": [{"messageId": "M001", "quote": "学习更主动"}],
+                                    "valuableFragments": [],
+                                    "candidateActions": [],
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         with patch("wecomcatch.model_extraction.urlopen", return_value=response):
@@ -98,6 +123,43 @@ class ModelExtractionTest(unittest.TestCase):
             )
         self.assertIn("累计", result["summary"])
         self.assertEqual("message-2", result["evidence"][0]["messageId"])
+
+    def test_incremental_summary_rejects_missing_v2_evidence_arrays(self):
+        keychain = Mock()
+        keychain.load.return_value = "test-secret"
+        response = Mock()
+        response.read.return_value = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "累计摘要",
+                                    "deltaSummary": "新增摘要",
+                                    "evidence": [{"messageId": "M001", "quote": "学习"}],
+                                }
+                            )
+                        }
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        with patch("wecomcatch.model_extraction.urlopen", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "incremental summary"):
+                run_openai_compatible_summary(
+                    {
+                        "cloudModelEnabled": True,
+                        "baseUrl": "https://example.test/v1",
+                        "model": "test-model",
+                    },
+                    "",
+                    [{"id": "message-1", "content": "学习"}],
+                    acknowledge_external_data=True,
+                    keychain=keychain,
+                )
 
 
 if __name__ == "__main__":

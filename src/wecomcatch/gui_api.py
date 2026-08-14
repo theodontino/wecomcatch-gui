@@ -23,6 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .config import load_config, save_conversation_filter
+from .database import direction_coverage, direction_repair_targets
 from .database import status as archive_status
 from .diagnostics import run_doctor
 from .directory import StudentTrackApiDirectoryProvider, validate_student_track_base_url
@@ -65,6 +66,7 @@ from .gui_database import (
     archive_retired_student_identities,
     batch_update_triage_status,
     delete_review_data,
+    delete_saved_search_answer,
     get_directory_snapshot,
     get_roster_gate_watermark,
     get_summary_report,
@@ -77,6 +79,7 @@ from .gui_database import (
     list_directory_snapshots,
     list_mappings,
     list_retired_student_identities,
+    list_saved_search_answers,
     list_summary_reports,
     list_triage_segment_references,
     list_triage_segments,
@@ -86,6 +89,7 @@ from .gui_database import (
     remembered_student_ids,
     save_directory_snapshot,
     save_roster_gate_watermark,
+    save_search_answer,
     save_setting,
     save_source_identity_mapping,
     save_triage_segment,
@@ -114,7 +118,7 @@ from .message_packages import (
     load_archived_message_package,
     source_profile,
 )
-from .openai_compat import authentication_required
+from .openai_compat import authentication_required, is_loopback_http
 from .operational import operational_state
 from .paths import (
     DATABASE_PATH,
@@ -122,6 +126,7 @@ from .paths import (
     GUI_DATABASE_PATH,  # noqa: F401 - isolated tests and compatibility patches use this seam
 )
 from .scan_policy import scan_recommendation
+from .semantic_search import answer_search_query, check_embedding_model, clear_index, index_status
 from .summary_service import (
     VALID_SUMMARY_SCOPES,
     export_summary_report,
@@ -343,12 +348,18 @@ class SummaryBatchRequest(BaseModel):
     acknowledgeExternalData: bool = False
     force: bool = False
     startDate: str = ""
+    endDate: str = ""
+    scope: str = "feedback_only"
+    focus: str = Field(default="", max_length=1000)
 
 
 class SummaryPlanRequest(BaseModel):
     conversationIds: list[str] = Field(min_length=1, max_length=50)
     force: bool = False
     startDate: str = ""
+    endDate: str = ""
+    scope: str = "feedback_only"
+    focus: str = Field(default="", max_length=1000)
 
 
 class ReportRequest(BaseModel):
@@ -410,6 +421,9 @@ class ModelProfileRequest(BaseModel):
     baseUrl: str
     model: str
     location: str = "cloud"
+    capability: str = "chat"
+    autoLoad: bool = False
+    managementBaseUrl: Optional[str] = None
     enabled: bool = True
     timeoutSeconds: int = Field(default=60, ge=5, le=120)
     reasoningEffort: str = "none"
@@ -419,6 +433,31 @@ class ModelProfileRequest(BaseModel):
 class ModelAssignmentsRequest(BaseModel):
     triageProfileId: Optional[str] = None
     summaryProfileId: Optional[str] = None
+    embeddingProfileId: Optional[str] = None
+    searchAnswerProfileId: Optional[str] = None
+
+
+class SearchIndexRequest(BaseModel):
+    rebuild: bool = False
+
+
+class SearchQueryRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    scope: str = "all"
+    startDate: str = ""
+    endDate: str = ""
+    conversationId: str = ""
+    history: list[dict] = Field(default_factory=list, max_length=4)
+
+
+class SavedSearchAnswerRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    retrievalQuery: str = ""
+    answer: str = ""
+    status: str = "retrieval_only"
+    filters: dict = Field(default_factory=dict)
+    citations: list[dict] = Field(default_factory=list)
+    evidence: list[dict] = Field(default_factory=list)
 
 
 class ConversationPolicyRequest(BaseModel):
@@ -443,6 +482,10 @@ class ExceptionSegmentIdsRequest(BaseModel):
 
 class TaskStartRequest(BaseModel):
     scanMode: Optional[str] = Field(default=None, pattern="^(quick|full)$")
+
+
+class DirectionRepairRequest(BaseModel):
+    conversationIds: list[str] = Field(default_factory=list, max_length=250)
 
 
 def create_app(static_directory: Path = None, allow_test_client: bool = False) -> FastAPI:
@@ -628,6 +671,62 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
 
+    @app.post("/api/v1/tasks/{task_id}/stop")
+    def stop_task(task_id: str):
+        try:
+            return TASKS.stop_task(task_id)
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.get("/api/v1/directions/repair")
+    def direction_repair_preview():
+        rows = direction_repair_targets()
+        items = []
+        for row in rows:
+            coverage = direction_coverage(row["id"])
+            if int(coverage.get("text_unknown") or 0):
+                items.append(
+                    {
+                        "conversationId": row["id"],
+                        "conversationTitle": row["title"] or "",
+                        "subtitle": row.get("subtitle"),
+                        "rowIndex": row.get("row_index"),
+                        "identityAmbiguous": bool(row.get("identity_ambiguous")),
+                        "identityUnresolved": bool(row.get("identity_unresolved")),
+                        "coverage": coverage,
+                        "unknownTextMessages": int(coverage.get("text_unknown") or 0),
+                    }
+                )
+        return {
+            "conversationCount": len(items),
+            "unknownTextMessages": sum(item["unknownTextMessages"] for item in items),
+            "estimatedWork": sum(item["unknownTextMessages"] for item in items),
+            "items": items,
+            "status": "ready" if items else "complete",
+        }
+
+    @app.post("/api/v1/directions/repair")
+    def start_direction_repair(request: DirectionRepairRequest):
+        preview = direction_repair_preview()
+        ids = list(dict.fromkeys(request.conversationIds)) or [
+            item["conversationId"] for item in preview["items"]
+        ]
+        if not ids:
+            return {"status": "complete", "conversationCount": 0, "unknownTextMessages": 0}
+        try:
+            embedding_profile = _assigned_model_profile(load_settings(), "embeddingProfileId")
+            targets = direction_repair_targets(ids)
+            target_by_id = {item["id"]: item for item in targets}
+            if any(conversation_id not in target_by_id for conversation_id in ids):
+                raise ValueError("direction repair target is no longer available")
+            return TASKS.start_direction_task(
+                [target_by_id[conversation_id] for conversation_id in ids],
+                load_config(),
+                embedding_profile,
+            )
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
     @app.get("/api/v1/events")
     def events(request: Request):
         try:
@@ -669,7 +768,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def messages(conversation_id: str, limit: int = 200):
         with _connect_archive() as connection:
             rows = connection.execute(
-                """SELECT id, sent_at, time_context, sender, direction, message_type,
+                """SELECT id, sent_at, time_context, sender,
+                          COALESCE(direction, 'unknown') AS direction, message_type,
                           content, confidence
                    FROM messages WHERE conversation_id=?
                    ORDER BY sequence_order, created_at LIMIT ?""",
@@ -1328,7 +1428,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             for segment in targets:
                 try:
                     package = load_archived_message_package(
-                        segment["messageIds"], segment["conversationId"]
+                        segment.get("inputMessageIds") or segment["messageIds"],
+                        segment["conversationId"],
                     )
                 except ValueError:
                     continue
@@ -1504,7 +1605,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             if segment["status"] != "needs_triage":
                 raise ValueError("only unresolved triage segments can be retried")
             package = load_archived_message_package(
-                segment["messageIds"], segment["conversationId"]
+                segment.get("inputMessageIds") or segment["messageIds"],
+                segment["conversationId"],
             )
             snapshot = _require_cached_directory()
             remembered = remembered_student_ids(
@@ -1884,25 +1986,40 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(400, str(error)) from error
 
     @app.get("/api/v1/summaries")
-    def summaries(conversationId: str = "", latestOnly: bool = True):
-        return list_conversation_summaries(conversationId, latestOnly)
+    def summaries(conversationId: str = "", latestOnly: bool = True, scope: str = ""):
+        try:
+            return list_conversation_summaries(conversationId, latestOnly, scope)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
 
     @app.post("/api/v1/summaries/plan")
     def summary_plan(request: SummaryPlanRequest):
         output = []
         try:
             for conversation_id in dict.fromkeys(request.conversationIds):
-                plan = incremental_summary_plan(conversation_id, request.force, request.startDate)
+                plan = incremental_summary_plan(
+                    conversation_id,
+                    request.force,
+                    request.startDate,
+                    request.scope,
+                    request.endDate,
+                    request.focus,
+                )
                 output.append(
                     {
                         "conversationId": conversation_id,
                         "conversationTitle": plan["conversationTitle"],
                         "pendingMessageCount": plan["pendingMessageCount"],
+                        "eligibleMessageCount": plan.get("eligibleMessageCount", 0),
                         "nextChunkMessageCount": len(plan["messages"]),
                         "remainingMessageCount": plan["remainingMessageCount"],
                         "estimatedModelCalls": plan["estimatedChunkCount"],
                         "invalidationReason": plan["invalidationReason"],
                         "previousSummaryId": plan["previousSummaryId"],
+                        "scope": plan["scope"],
+                        "endDate": plan.get("endDate"),
+                        "focus": plan.get("focus"),
+                        "poolFingerprint": plan.get("poolFingerprint"),
                     }
                 )
         except ValueError as error:
@@ -1916,17 +2033,26 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.post("/api/v1/summaries/batch")
     def start_summary_batch(request: SummaryBatchRequest):
-        model_settings = load_settings().get("model", {})
+        stored = load_settings()
+        model_settings = _assigned_model_settings(stored, "summaryProfileId")
         if not model_settings.get("cloudModelEnabled"):
             raise HTTPException(409, "cloud model is disabled")
         if not request.acknowledgeExternalData:
             raise HTTPException(400, "external data boundary acknowledgement is required")
-        if authentication_required(model_settings.get("baseUrl")) and not ModelKeychain().exists():
+        keychain = ModelKeychain(model_settings.get("profileId") or "default")
+        if authentication_required(model_settings.get("baseUrl")) and not keychain.exists():
             raise HTTPException(409, "model key is not configured")
         try:
             oversized = []
             for conversation_id in dict.fromkeys(request.conversationIds):
-                plan = incremental_summary_plan(conversation_id, request.force, request.startDate)
+                plan = incremental_summary_plan(
+                    conversation_id,
+                    request.force,
+                    request.startDate,
+                    request.scope,
+                    request.endDate,
+                    request.focus,
+                )
                 if plan["estimatedChunkCount"] > 20:
                     oversized.append(conversation_id)
             if oversized:
@@ -1940,6 +2066,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 request.acknowledgeExternalData,
                 request.force,
                 request.startDate,
+                request.scope,
+                request.endDate,
+                request.focus,
             )
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
@@ -1954,6 +2083,61 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             return generate_period_report(request.periodType, request.anchorDate, scope)
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
+
+    @app.get("/api/v1/search/index-status")
+    def search_index_status():
+        return index_status()
+
+    @app.post("/api/v1/search/embedding/check")
+    def check_search_embedding_model():
+        stored = load_settings()
+        profile = _assigned_model_profile(stored, "embeddingProfileId")
+        return check_embedding_model(profile)
+
+    @app.post("/api/v1/search/index")
+    def update_search_index(request: SearchIndexRequest):
+        stored = load_settings()
+        profile = _assigned_model_profile(stored, "embeddingProfileId")
+        try:
+            return TASKS.start_index_task(profile, rebuild=request.rebuild)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/v1/search/query")
+    def search_query(request: SearchQueryRequest):
+        stored = load_settings()
+        embedding_profile = _assigned_model_profile(stored, "embeddingProfileId")
+        answer_profile = _assigned_model_profile(stored, "searchAnswerProfileId")
+        filters = {
+            "scope": request.scope,
+            "startDate": request.startDate,
+            "endDate": request.endDate,
+            "conversationId": request.conversationId,
+        }
+        try:
+            return answer_search_query(
+                request.question,
+                filters,
+                embedding_profile,
+                answer_profile,
+                request.history[-4:],
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.get("/api/v1/search/saved")
+    def saved_search_answers(limit: int = 50):
+        return list_saved_search_answers(limit)
+
+    @app.post("/api/v1/search/saved")
+    def save_search_answer_endpoint(request: SavedSearchAnswerRequest):
+        return save_search_answer(request.model_dump())
+
+    @app.delete("/api/v1/search/saved/{answer_id}")
+    def delete_search_answer(answer_id: str):
+        if not delete_saved_search_answer(answer_id):
+            raise HTTPException(404, "saved search answer not found")
+        return {"deleted": True}
 
     @app.post("/api/v1/reports/{report_id}/export")
     def export_report(report_id: str):
@@ -1986,13 +2170,13 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 {**profile, "keychainConfigured": ModelKeychain(profile["id"]).exists()}
                 for profile in _model_profiles(stored)
             ],
-            "modelAssignments": stored.get(
-                "modelAssignments",
-                {
-                    "triageProfileId": None,
-                    "summaryProfileId": None,
-                },
-            ),
+            "modelAssignments": {
+                "triageProfileId": None,
+                "summaryProfileId": None,
+                "embeddingProfileId": None,
+                "searchAnswerProfileId": None,
+                **(stored.get("modelAssignments") or {}),
+            },
             "conversationPolicy": _conversation_policy_response(),
             "studentTrack": {
                 **stored.get(
@@ -2061,11 +2245,42 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         profiles = stored.get("modelProfiles") or []
         if request.location not in {"local", "cloud"}:
             raise HTTPException(400, "model location must be local or cloud")
+        if request.capability not in {"chat", "embedding"}:
+            raise HTTPException(400, "model capability must be chat or embedding")
+        if request.capability == "embedding" and request.location != "local":
+            raise HTTPException(400, "embedding profiles must be local")
+        if request.capability == "embedding" and not is_loopback_http(request.baseUrl):
+            raise HTTPException(400, "embedding service address must be loopback HTTP")
+        if (
+            request.capability == "embedding"
+            and request.managementBaseUrl
+            and not is_loopback_http(request.managementBaseUrl)
+        ):
+            raise HTTPException(400, "embedding management address must be loopback HTTP")
         if request.reasoningEffort not in {"auto", "none", "low", "medium", "high"}:
             raise HTTPException(400, "unsupported reasoning effort")
         profile = request.model_dump(exclude={"apiKey"})
+        if request.capability == "embedding":
+            profile["autoLoad"] = True
+            profile["location"] = "local"
         profiles = [item for item in profiles if item.get("id") != request.id] + [profile]
         save_setting("modelProfiles", profiles)
+        assignments = dict(stored.get("modelAssignments") or {})
+        expected_capabilities = {
+            "triageProfileId": "chat",
+            "summaryProfileId": "chat",
+            "searchAnswerProfileId": "chat",
+            "embeddingProfileId": "embedding",
+        }
+        assignments_changed = False
+        for assignment, capability in expected_capabilities.items():
+            if assignments.get(assignment) == request.id and (
+                request.capability != capability or not request.enabled
+            ):
+                assignments[assignment] = None
+                assignments_changed = True
+        if assignments_changed:
+            save_setting("modelAssignments", assignments)
         if request.apiKey:
             ModelKeychain(request.id).save(request.apiKey)
         return {**profile, "keychainConfigured": ModelKeychain(request.id).exists()}
@@ -2077,6 +2292,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         values = request.model_dump()
         if any(value and value not in ids for value in values.values()):
             raise HTTPException(400, "assigned model profile does not exist")
+        by_id = {item.get("id"): item for item in profiles}
+        for assignment, capability in (
+            ("triageProfileId", "chat"),
+            ("summaryProfileId", "chat"),
+            ("searchAnswerProfileId", "chat"),
+            ("embeddingProfileId", "embedding"),
+        ):
+            profile = by_id.get(values.get(assignment))
+            if profile and (profile.get("capability") or "chat") != capability:
+                raise HTTPException(400, f"{assignment} has the wrong model capability")
+            if profile and not profile.get("enabled", True):
+                raise HTTPException(400, f"{assignment} cannot use a disabled model profile")
         save_setting("modelAssignments", values)
         return values
 
@@ -2174,6 +2401,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             "candidates": list_candidates(),
             "conversationSummaries": list_conversation_summaries(latest_only=False),
             "summaryReports": list_summary_reports(10000),
+            "savedSearchAnswers": list_saved_search_answers(10000),
             "mappings": list_mappings(),
             "directorySnapshots": list_directory_snapshots(),
             "settings": load_settings(),
@@ -2186,8 +2414,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def delete_private_data(request: DeleteDataRequest):
         if request.confirmation != "DELETE":
             raise HTTPException(400, "type DELETE to confirm local review-data deletion")
+        deleted = delete_review_data()
+        clear_index()
         return {
-            "deleted": delete_review_data(),
+            "deleted": deleted,
             "archivePreserved": True,
             "studentTrackPreserved": True,
         }
@@ -2812,10 +3042,50 @@ def _conversation_policy_response() -> dict:
     }
 
 
+def _assigned_model_profile(stored: dict, assignment: str) -> Optional[dict]:
+    profiles = _model_profiles(stored)
+    profile_id = (stored.get("modelAssignments") or {}).get(assignment)
+    if not profile_id:
+        return None
+    return next(
+        (item for item in profiles if item.get("id") == profile_id and item.get("enabled", True)),
+        None,
+    )
+
+
+def _assigned_model_settings(stored: dict, assignment: str) -> dict:
+    """Convert a named profile to the legacy extraction settings shape."""
+    profile = _assigned_model_profile(stored, assignment)
+    assigned_profile_id = (stored.get("modelAssignments") or {}).get(assignment)
+    if profile is None and assignment == "summaryProfileId" and not assigned_profile_id:
+        legacy = stored.get("model") or {}
+        if legacy.get("baseUrl") and legacy.get("model"):
+            return {**legacy, "profileId": "default"}
+    if profile is None:
+        return {}
+    return {
+        "profileId": profile.get("id"),
+        "cloudModelEnabled": bool(profile.get("enabled", True)),
+        "provider": "openai-compatible",
+        "baseUrl": profile.get("baseUrl") or "",
+        "model": profile.get("model") or "",
+        "reasoningEffort": profile.get("reasoningEffort") or "none",
+        "timeoutSeconds": profile.get("timeoutSeconds") or 60,
+    }
+
+
 def _model_profiles(stored: dict) -> list:
     profiles = stored.get("modelProfiles") or []
     if profiles:
-        return profiles
+        return [
+            {
+                "capability": "chat",
+                "autoLoad": False,
+                "managementBaseUrl": None,
+                **profile,
+            }
+            for profile in profiles
+        ]
     legacy = stored.get("model") or {}
     if not legacy.get("baseUrl") or not legacy.get("model"):
         return []
@@ -2826,6 +3096,8 @@ def _model_profiles(stored: dict) -> list:
             "baseUrl": legacy.get("baseUrl"),
             "model": legacy.get("model"),
             "location": "cloud",
+            "capability": "chat",
+            "autoLoad": False,
             "enabled": bool(legacy.get("cloudModelEnabled")),
             "timeoutSeconds": 60,
             "reasoningEffort": legacy.get("reasoningEffort") or "none",
