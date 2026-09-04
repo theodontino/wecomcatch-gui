@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from .operational import public_task
 from .paths import PROJECT_ROOT, RUNS_DIR
@@ -39,6 +40,19 @@ _PERSISTED_TASK_FIELDS = (
     "stopReason",
     "fullScanRecommended",
     "recommendationReasons",
+    "targetCount",
+    "remainingCount",
+    "readyCount",
+    "attentionCount",
+    "publishedCount",
+    "archivedCount",
+    "checkpointCount",
+    "gatedCount",
+    "staleArchivedCount",
+    "continuous",
+    "runId",
+    "stopRequested",
+    "restartable",
 )
 _ACTIVE_TASK_STATUSES = {"queued", "pending", "running"}
 _TERMINAL_TASK_RETENTION_SECONDS = 15 * 60
@@ -74,6 +88,7 @@ class GuiTaskManager:
         self._expiry_timers = {}
         self._sequence = 0
         self._stop_requests = set()
+        self._processes = {}
         self._storage_dir = storage_dir or RUNS_DIR / "gui-tasks"
         self._terminal_retention_seconds = max(0.0, terminal_retention_seconds)
         self._archive_status_interval_seconds = max(0.01, archive_status_interval_seconds)
@@ -133,6 +148,84 @@ class GuiTaskManager:
         )
         thread.start()
         return public_task(task)
+
+    def start_pipeline_task(
+        self,
+        command: str,
+        runner: Callable[[int], dict],
+        *,
+        operation_lock,
+        continuous: bool = False,
+        limit: int = 100,
+    ) -> dict:
+        """Run checkpointed pipeline work independently of any SwiftUI view.
+
+        ``runner`` performs exactly one durable checkpoint and returns only
+        aggregate state. The database remains the source of resume truth; an
+        interrupted task is never allowed to replay a model call automatically.
+        """
+        if command not in {"roster-gate", "triage-publish"}:
+            raise ValueError("unsupported pipeline task")
+        bounded_limit = max(1, min(int(limit), 10000))
+        if not operation_lock.acquire(blocking=False):
+            raise ValueError("pipeline_busy")
+        try:
+            with self._lock:
+                if any(
+                    item["status"] in _ACTIVE_TASK_STATUSES
+                    and item["command"] in {"roster-gate", "triage-publish"}
+                    for item in self._tasks.values()
+                ):
+                    raise ValueError("pipeline_busy")
+                self._remove_terminal_tasks_for_command_locked(command)
+                task_id = f"task-{uuid.uuid4()}"
+                task = {
+                    "id": task_id,
+                    "command": command,
+                    "status": "running",
+                    "phase": "starting",
+                    "progress": None,
+                    "startedAt": _now(),
+                    "finishedAt": None,
+                    "error": None,
+                    "errorCode": None,
+                    "targetCount": None
+                    if continuous or command == "roster-gate"
+                    else bounded_limit,
+                    "completedCount": 0,
+                    "remainingCount": None,
+                    "readyCount": 0,
+                    "attentionCount": 0,
+                    "publishedCount": 0,
+                    "archivedCount": 0,
+                    "checkpointCount": 0,
+                    "gatedCount": 0,
+                    "staleArchivedCount": 0,
+                    "continuous": True if command == "roster-gate" else bool(continuous),
+                    "failureStrategy": "stop_system_isolate_item",
+                    "stopRequested": False,
+                    "restartable": True,
+                }
+                self._tasks[task_id] = task
+                self._persist_task_locked(task)
+                self._emit_locked("task", dict(task))
+            thread = threading.Thread(
+                target=self._run_pipeline_task,
+                args=(
+                    task_id,
+                    command,
+                    runner,
+                    operation_lock,
+                    bool(continuous),
+                    bounded_limit,
+                ),
+                daemon=True,
+            )
+            thread.start()
+            return public_task(task)
+        except Exception:
+            operation_lock.release()
+            raise
 
     def start_summary_task(
         self,
@@ -293,6 +386,144 @@ class GuiTaskManager:
                 finishedAt=_now(),
             )
 
+    def _run_pipeline_task(
+        self,
+        task_id: str,
+        command: str,
+        runner: Callable[[int], dict],
+        operation_lock,
+        continuous: bool,
+        limit: int,
+    ) -> None:
+        completed = 0
+        checkpoints = 0
+        gated = 0
+        stale_archived = 0
+        ready = 0
+        attention = 0
+        published = 0
+        archived = 0
+        previous_token = None
+        try:
+            self._update(task_id, phase="running", progress=None)
+            while True:
+                if self._is_stop_requested(task_id):
+                    self._finish_stopped_task(task_id)
+                    return
+                if command == "triage-publish" and not continuous and completed >= limit:
+                    self._update(
+                        task_id,
+                        status="complete",
+                        phase="checkpoint",
+                        progress=100,
+                        finishedAt=_now(),
+                        stopRequested=False,
+                    )
+                    return
+
+                checkpoint_limit = 5
+                if command == "triage-publish" and not continuous:
+                    checkpoint_limit = min(checkpoint_limit, max(1, limit - completed))
+                result = runner(checkpoint_limit)
+                if not isinstance(result, dict):
+                    raise RuntimeError("pipeline checkpoint returned invalid state")
+
+                delta = max(0, int(result.get("completedDelta") or 0))
+                checkpoints += 1
+                completed += delta
+                gated += max(0, int(result.get("gatedDelta") or 0))
+                stale_archived += max(0, int(result.get("staleArchivedDelta") or 0))
+                attention += max(0, int(result.get("attentionDelta") or 0))
+                published += max(0, int(result.get("publishedDelta") or 0))
+                archived += max(0, int(result.get("archivedDelta") or 0))
+                ready = max(0, int(result.get("readyCount") or 0))
+                token = result.get("progressToken")
+                changes = {
+                    "phase": str(result.get("phase") or "checkpoint"),
+                    "completedCount": completed,
+                    "remainingCount": result.get("remainingCount"),
+                    "readyCount": ready,
+                    "attentionCount": attention,
+                    "publishedCount": published,
+                    "archivedCount": archived,
+                    "checkpointCount": checkpoints,
+                    "gatedCount": gated,
+                    "staleArchivedCount": stale_archived,
+                    "runId": result.get("runId"),
+                    "stopRequested": False,
+                }
+                self._update(task_id, **changes)
+
+                if self._is_stop_requested(task_id):
+                    self._finish_stopped_task(task_id)
+                    return
+                has_more = bool(result.get("hasMore"))
+                if not has_more:
+                    self._update(
+                        task_id,
+                        status="complete",
+                        phase="complete",
+                        progress=100,
+                        finishedAt=_now(),
+                    )
+                    return
+                if delta == 0 and token == previous_token:
+                    self._update(
+                        task_id,
+                        status="partial",
+                        phase="checkpoint_stalled",
+                        progress=100,
+                        error="流水线检查点没有前进；已保留剩余队列",
+                        errorCode="pipeline_checkpoint_stalled",
+                        finishedAt=_now(),
+                    )
+                    return
+                previous_token = token
+        except Exception as error:  # runner owns typed system/item classification
+            code, message = self._pipeline_failure(error, command)
+            self._update(
+                task_id,
+                status="failed",
+                phase="failed",
+                progress=100,
+                error=message,
+                errorCode=code,
+                stopRequested=False,
+                restartable=True,
+                finishedAt=_now(),
+            )
+        finally:
+            with self._lock:
+                self._stop_requests.discard(task_id)
+            operation_lock.release()
+
+    @staticmethod
+    def _pipeline_failure(error: Exception, command: str) -> tuple[str, str]:
+        detail = getattr(error, "detail", None)
+        if isinstance(detail, dict):
+            code = str(detail.get("code") or "pipeline_failed")
+            message = str(detail.get("message") or "流水线系统错误；已保留剩余队列")
+            return code, message[:180]
+        code = str(getattr(error, "code", "pipeline_failed"))
+        if code.startswith("model_"):
+            return code, "模型服务未能完成当前检查点；已保留剩余队列"
+        display = "花名册初筛" if command == "roster-gate" else "筛选与发布"
+        return code, f"{display}未能完成当前检查点；已保留剩余队列"
+
+    def _finish_stopped_task(self, task_id: str) -> None:
+        self._update(
+            task_id,
+            status="stopped",
+            phase="stopped",
+            progress=100,
+            stopReason="teacher_requested",
+            stopRequested=False,
+            restartable=True,
+            finishedAt=_now(),
+        )
+        with self._lock:
+            self._stop_requests.discard(task_id)
+
     def stop_task(self, task_id: str) -> dict:
         with self._lock:
             task = self._tasks.get(task_id)
@@ -302,6 +533,7 @@ class GuiTaskManager:
                 return public_task(task)
             self._stop_requests.add(task_id)
             task["phase"] = "stopping"
+            task["stopRequested"] = True
             self._persist_task_locked(task)
             self._emit_locked("task", dict(task))
             return public_task(task)
@@ -475,14 +707,16 @@ class GuiTaskManager:
         else:
             environment.pop("WECOMCATCH_SCAN_MODE", None)
         try:
-            result = subprocess.run(
+            result = self._run_cli_process(
+                task_id,
                 [sys.executable, "-m", "wecomcatch.cli", command],
                 cwd=str(PROJECT_ROOT),
                 env=environment,
-                text=True,
-                capture_output=True,
                 timeout=60 * 60 * 6,
             )
+            if result is None:
+                self._finish_stopped_task(task_id)
+                return
             if result.returncode != 0:
                 error_code, error_message = self._classify_cli_failure(result.stderr, command)
                 self._update(
@@ -554,6 +788,76 @@ class GuiTaskManager:
                 errorCode="cli_failed",
                 finishedAt=_now(),
             )
+
+    def _run_cli_process(
+        self,
+        task_id: str,
+        args: list[str],
+        *,
+        cwd: str,
+        env: dict,
+        timeout: float,
+    ) -> Optional[subprocess.CompletedProcess]:
+        """Run a CLI child while retaining a precise, cancellable process handle."""
+        process = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        with self._lock:
+            self._processes[task_id] = process
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        try:
+            while True:
+                if self._is_stop_requested(task_id):
+                    self._interrupt_process(process)
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._terminate_process(process)
+                        process.communicate(timeout=5)
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._terminate_process(process)
+                    raise subprocess.TimeoutExpired(args, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+                    return subprocess.CompletedProcess(
+                        args=args,
+                        returncode=process.returncode,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            with self._lock:
+                self._processes.pop(task_id, None)
+
+    @staticmethod
+    def _interrupt_process(process) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGINT)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.terminate()
+            except (ProcessLookupError, OSError):
+                pass
+
+    @staticmethod
+    def _terminate_process(process) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.terminate()
+            except (ProcessLookupError, OSError):
+                pass
 
     @staticmethod
     def _scan_metadata_from_output(output: object, requested_mode: Optional[str]) -> dict:
@@ -655,11 +959,32 @@ class GuiTaskManager:
         thread.start()
 
     def _monitor_archive_job(self, task_id: str, job_id: str) -> None:
-        from .jobs import archive_job_status
+        from .jobs import archive_job_status, stop_archive_job
 
         last_visible_state = None
         consecutive_failures = 0
+        stop_signaled = False
         while True:
+            if self._is_stop_requested(task_id) and not stop_signaled:
+                try:
+                    stop_archive_job(job_id)
+                except RuntimeError:
+                    self._update(
+                        task_id,
+                        status="failed",
+                        phase="stop_failed",
+                        progress=100,
+                        error="归档任务未能停止；请刷新状态后重试",
+                        errorCode="archive_stop_failed",
+                        stopRequested=False,
+                        restartable=True,
+                        finishedAt=_now(),
+                    )
+                    with self._lock:
+                        self._stop_requests.discard(task_id)
+                    return
+                stop_signaled = True
+                self._update(task_id, status="running", phase="stopping", stopRequested=True)
             try:
                 status = archive_job_status()
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -698,6 +1023,9 @@ class GuiTaskManager:
                 )
                 return
             if status.get("job_status") != "running":
+                if stop_signaled or self._is_stop_requested(task_id):
+                    self._finish_stopped_task(task_id)
+                    return
                 batch = status.get("batch") if isinstance(status.get("batch"), dict) else {}
                 completed, failed = self._archive_task_counts(status)
                 self._schedule_semantic_index_refresh()
@@ -779,7 +1107,9 @@ class GuiTaskManager:
             task = {key: payload.get(key) for key in _PERSISTED_TASK_FIELDS if key in payload}
             if task.get("status") in _ACTIVE_TASK_STATUSES:
                 job_id = task.get("jobId")
-                if task.get("command") == "sync-start" and isinstance(job_id, str):
+                if task.get("command") in {"roster-gate", "triage-publish"}:
+                    self._interrupt_restarted_pipeline_task(task)
+                elif task.get("command") == "sync-start" and isinstance(job_id, str):
                     if current_archive_job is None:
                         from .jobs import archive_job_status
 
@@ -817,6 +1147,18 @@ class GuiTaskManager:
             finishedAt=_now(),
             error="后端已重启，上一次任务已安全中止",
             errorCode="backend_restarted",
+        )
+        self._persist_task_locked(task)
+
+    def _interrupt_restarted_pipeline_task(self, task: dict) -> None:
+        task.update(
+            status="interrupted",
+            phase="interrupted",
+            finishedAt=_now(),
+            error="后端已重启；已保存检查点，可由教师继续",
+            errorCode="backend_restarted",
+            stopRequested=False,
+            restartable=True,
         )
         self._persist_task_locked(task)
 

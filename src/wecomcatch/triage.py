@@ -27,6 +27,32 @@ EXPLICIT_PREFERENCE_GUARD_VERSION = "explicit-feedback-preference-guard-v1"
 ROSTER_GATE_VERSION = "roster-whitelist-v1"
 DECISIONS = {"student_related", "other_important", "low_value", "uncertain"}
 
+
+class TriageSystemError(RuntimeError):
+    """A batch-level model failure that must not become a review item.
+
+    The error deliberately carries only a small, privacy-safe classification.
+    Message bodies and provider responses stay out of API/task state.
+    """
+
+    scope = "system"
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool,
+        profile_id: str = "",
+        model_name: str = "",
+    ):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.profile_id = str(profile_id or "")
+        self.model_name = str(model_name or "")
+
+
 SYSTEM_PROMPT = """You prefilter a continuous segment of WeCom messages for Student Track
 after-class feedback. WCC keeps the full local archive; only medium/high-value evidence should
 cross this integration boundary.
@@ -137,12 +163,24 @@ def run_semantic_triage(
     fallback_profiles: list[dict] | None = None,
 ) -> dict:
     if not profile.get("enabled", True):
-        return _uncertain("model_disabled")
+        raise TriageSystemError(
+            "model_disabled",
+            "semantic triage model is disabled",
+            retryable=False,
+            profile_id=profile.get("id") or "",
+            model_name=profile.get("model") or "",
+        )
     if (
         not str(profile.get("baseUrl") or "").rstrip("/")
         or not str(profile.get("model") or "").strip()
     ):
-        return _uncertain("model_not_configured")
+        raise TriageSystemError(
+            "model_not_configured",
+            "semantic triage model is not configured",
+            retryable=False,
+            profile_id=profile.get("id") or "",
+            model_name=profile.get("model") or "",
+        )
     roster = [
         {
             "id": item.get("id"),
@@ -190,8 +228,14 @@ def run_semantic_triage(
             secret = load_api_secret(
                 ModelKeychain(current_profile.get("id") or "default"), base_url
             )
-        except RuntimeError as error:
-            last_error = error
+        except RuntimeError:
+            last_error = TriageSystemError(
+                "model_key_not_configured",
+                "semantic triage model credentials are unavailable",
+                retryable=False,
+                profile_id=current_profile.get("id") or "",
+                model_name=model,
+            )
             continue
         payload = {
             "model": model,
@@ -257,12 +301,9 @@ def run_semantic_triage(
                     last_error = error
             if not isinstance(last_error, HTTPError) or last_error.code not in {400, 422}:
                 break
-    error_type = type(last_error).__name__ if last_error else "unknown"
-    result = _uncertain(_failure_reason(last_error))
-    result["errorType"] = error_type
-    result["modelProfileId"] = used_profile.get("id")
-    result["modelName"] = used_profile.get("model")
-    return result
+    if isinstance(last_error, TriageSystemError):
+        raise last_error
+    raise _system_error(last_error, used_profile)
 
 
 def validate_triage_result(
@@ -355,20 +396,56 @@ def _uncertain(reason: str) -> dict:
     }
 
 
-def _failure_reason(error: Exception | None) -> str:
+def _system_error(error: Exception | None, profile: dict) -> TriageSystemError:
+    """Normalize provider/configuration failures without retaining raw output."""
+    code = "model_invalid_response"
+    message = "semantic triage model returned an invalid response"
+    retryable = True
     if isinstance(error, HTTPError):
-        return f"model_failed:http_{error.code}"
-    if isinstance(error, (socket.timeout, TimeoutError)):
-        return "model_failed:timeout"
-    if isinstance(error, URLError):
-        return "model_failed:connection"
-    if isinstance(error, json.JSONDecodeError):
-        return "model_failed:invalid_json"
-    if isinstance(error, ValueError):
-        message = str(error)
-        if "message outside the segment" in message:
-            return "model_failed:invalid_message_reference"
-        if "source messages" in message:
-            return "model_failed:missing_evidence"
-        return "model_failed:invalid_output"
-    return f"model_failed:{type(error).__name__.lower()}" if error else "model_failed:unknown"
+        if error.code in {401, 403}:
+            code = "model_authentication_failed"
+            message = "semantic triage model rejected its credentials"
+            retryable = False
+        elif error.code == 429:
+            code = "model_rate_limited"
+            message = "semantic triage model is temporarily rate limited"
+        elif error.code >= 500:
+            code = "model_service_unavailable"
+            message = "semantic triage model service is unavailable"
+        elif error.code in {400, 422}:
+            code = "model_protocol_rejected"
+            message = "semantic triage model rejected the structured request"
+            retryable = False
+        else:
+            code = "model_http_error"
+            message = "semantic triage model request was rejected"
+    elif isinstance(error, (socket.timeout, TimeoutError)):
+        code = "model_timeout"
+        message = "semantic triage model request timed out"
+    elif isinstance(error, URLError):
+        code = "model_service_unavailable"
+        message = "semantic triage model service is unavailable"
+    elif isinstance(error, json.JSONDecodeError):
+        code = "model_invalid_response"
+    elif isinstance(error, ValueError):
+        normalized = str(error)
+        if "outside the segment" in normalized:
+            code = "model_invalid_message_reference"
+            message = "semantic triage model returned an unknown message reference"
+        elif "source messages" in normalized:
+            code = "model_missing_evidence"
+            message = "semantic triage model omitted required evidence"
+        else:
+            code = "model_invalid_response"
+    elif isinstance(error, (KeyError, TypeError)):
+        code = "model_invalid_response"
+    elif error is None:
+        code = "model_unknown_failure"
+        message = "semantic triage model did not produce a result"
+    return TriageSystemError(
+        code,
+        message,
+        retryable=retryable,
+        profile_id=profile.get("id") or "",
+        model_name=profile.get("model") or "",
+    )

@@ -3,7 +3,7 @@ name: ci
 # 单人 macOS 闭源项目的最小 CI：
 #   - 任何 push 到 main / PR 都会跑
 #   - 两个并行 job：Python 与 SwiftUI
-#   - 各自末尾跑一次隐私/敏感文件门控
+#   - Python 3.9 job 跑 Ruff、tests 与隐私门控；SwiftUI job 跑 Swift tests
 #   - 用 macos-latest，免费额度内足够
 #
 # 本地复现：`make ci-local`

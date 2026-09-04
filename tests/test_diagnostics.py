@@ -71,6 +71,18 @@ class OperationalStateTest(unittest.TestCase):
         state = operational_state({"status": "ready_delivery", "phase": "pipeline"})
         self.assertEqual("idle", state["status"])
 
+    def test_interrupted_task_is_recoverable_partial_state(self):
+        state = operational_state(
+            {
+                "status": "interrupted",
+                "phase": "interrupted",
+                "errorCode": "backend_restarted",
+            }
+        )
+
+        self.assertEqual("partial", state["status"])
+        self.assertTrue(state["error"]["retryable"])
+
 
 class DoctorReportTest(unittest.TestCase):
     def test_report_aggregates_failures_without_reading_business_content(self):

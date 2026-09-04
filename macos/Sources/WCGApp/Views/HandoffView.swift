@@ -15,6 +15,7 @@ struct HandoffView: View {
     @State private var revisionBatchCompleted: Int = 0
     @State private var revisionBatchTotal: Int = 0
     @State private var detailReference: HandoffConversationReference?
+    @State private var loadError: String?
 
     var body: some View {
         ScrollView {
@@ -40,7 +41,13 @@ struct HandoffView: View {
                     )
                 )
 
-                if loading {
+                if let loadError {
+                    CoreLoadFailureCard(title: "中转包状态读取失败", message: loadError) {
+                        Task { await refresh() }
+                    }
+                }
+
+                if loading && data == nil {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("正在加载中转仓库…").foregroundStyle(.secondary)
@@ -248,15 +255,17 @@ struct HandoffView: View {
             let response = try await appModel.apiClient.fetchHandoff()
             await MainActor.run {
                 data = response
+                loadError = nil
                 let available = Set(response.revisionCandidates.map(\.packageId))
                 selectedRevisionIDs = selectedRevisionIDs.intersection(available)
                 loading = false
             }
         } catch {
             await MainActor.run {
-                notify(error.localizedDescription)
+                loadError = error.localizedDescription
                 loading = false
             }
+            notify(error.localizedDescription)
         }
     }
 

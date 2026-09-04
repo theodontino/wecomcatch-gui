@@ -188,7 +188,7 @@ class GuiMainFlowIntegrationTest(unittest.TestCase):
             database.merge_messages([{
                 "id": f"message-{index}",
                 "conversation_id": conversation_id,
-                "sent_at": f"2026-08-01T0{index + 8}:00:00+08:00",
+                "sent_at": f"2026-08-01T{index + 8:02d}:00:00+08:00",
                 "time_context": "2026-08-01",
                 "sender": title,
                 "direction": "incoming",
@@ -219,28 +219,34 @@ class GuiMainFlowIntegrationTest(unittest.TestCase):
             headers=self.headers,
             json={"limit": 100, "packageIds": []},
         )
-        self.assertEqual(200, triaged.status_code)
-        statuses = {item["conversationId"]: item["status"] for item in triaged.json()["segments"]}
-        self.assertEqual("ready_delivery", statuses["conversation-a"])
-        self.assertEqual("needs_triage", statuses["conversation-b"])
+        self.assertEqual(409, triaged.status_code)
+        self.assertEqual("model_service_unavailable", triaged.json()["detail"]["code"])
 
-        success_segment = next(
-            item for item in triaged.json()["segments"] if item["conversationId"] == "conversation-a"
-        )
+        # A provider failure stops the batch. The durable prefix remains ready,
+        # while the failed item stays pending instead of becoming fake business
+        # uncertainty or being skipped by the global watermark.
+        ready = self.client.get("/api/v1/triage", params={"status": "ready_delivery"}).json()
+        pending = self.client.get("/api/v1/triage", params={"status": "pending_triage"}).json()
+        self.assertEqual(["conversation-a"], [item["conversationId"] for item in ready])
+        self.assertEqual(["conversation-b"], [item["conversationId"] for item in pending])
+
+        success_segment = ready[0]
         published = self.client.post(
             f"/api/v1/handoff/publish/{success_segment['id']}", headers=self.headers
         )
         self.assertEqual(200, published.status_code)
 
         _FakeIntegrationHandler.failure_enabled = False
-        failed_segment = next(
-            item for item in triaged.json()["segments"] if item["conversationId"] == "conversation-b"
+        resumed = self.client.post(
+            "/api/v1/triage/run",
+            headers=self.headers,
+            json={"limit": 100, "packageIds": []},
         )
-        retried = self.client.post(
-            f"/api/v1/triage/{failed_segment['id']}/retry", headers=self.headers
-        )
-        self.assertEqual(200, retried.status_code)
-        self.assertEqual("ready_delivery", retried.json()["status"])
+        self.assertEqual(200, resumed.status_code)
+        self.assertEqual(1, resumed.json()["processed"])
+        failed_segment = resumed.json()["segments"][0]
+        self.assertEqual("conversation-b", failed_segment["conversationId"])
+        self.assertEqual("ready_delivery", failed_segment["status"])
         republished = self.client.post(
             f"/api/v1/handoff/publish/{failed_segment['id']}", headers=self.headers
         )

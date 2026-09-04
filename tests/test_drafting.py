@@ -191,7 +191,7 @@ class DraftWorkflowTest(unittest.TestCase):
         self.assertFalse(result["targetVerified"])
         self.assertTrue(result["teacherVerificationRequired"])
 
-    def test_missing_live_row_is_resolved_from_fresh_recent_snapshot(self):
+    def test_missing_live_row_expands_from_50_to_150(self):
         target = {
             "id": "ax-unsafe",
             "title": "虚构家长",
@@ -364,7 +364,7 @@ class DraftWorkflowTest(unittest.TestCase):
         self.assertEqual("expanded", result["scope"])
         self.assertEqual(204, result["matches"][0]["rowIndex"])
 
-    def test_automatic_fill_retries_recent_extended_and_expanded_ranges(self):
+    def test_automatic_fill_expands_50_150_250_as_needed(self):
         target = {
             "id": "ax-unsafe",
             "title": "前 250 行家长",
@@ -469,7 +469,7 @@ class DraftWorkflowTest(unittest.TestCase):
             )
 
         select.assert_not_called()
-        read.assert_called_once_with(["WeCom"], visible_only=True, max_rows=None)
+        read.assert_called_once_with(["WeCom"], visible_only=True)
         fill.assert_called_once_with("测试草稿", "同名家长", ["WeCom"])
         self.assertFalse(result["targetVerified"])
         self.assertTrue(result["teacherVerificationRequired"])
@@ -484,6 +484,37 @@ class DraftWorkflowTest(unittest.TestCase):
             drafting._resolve_current_selection(candidates, {"title": "同名家长"})
 
         self.assertEqual("current_conversation_not_target", raised.exception.code)
+
+    def test_batch_match_expands_only_until_all_targets_are_found(self):
+        target = {"id": "ax-safe", "title": "稍早家长", "subtitle": None}
+        empty_payload = {"rows": [], "total_row_count": 565}
+        found_payload = {
+            "rows": [
+                {
+                    "row_index": 104,
+                    "selected": False,
+                    "fields": [{"role": "AXStaticText", "text": "稍早家长"}],
+                }
+            ],
+            "total_row_count": 565,
+        }
+        config = {"application_names": ["WeCom"], "source_profile": {"id": "test-profile"}}
+        with (
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(
+                drafting,
+                "read_conversation_rows",
+                side_effect=[empty_payload, found_payload],
+            ) as read,
+            patch.object(drafting, "get_conversation_state", return_value=target),
+        ):
+            result = drafting.match_recent_conversations(
+                ["ax-safe"], config=config, expand_as_needed=True
+            )
+
+        self.assertEqual("extended", result["scope"])
+        self.assertEqual(104, result["matches"][0]["rowIndex"])
+        self.assertEqual([50, 150], [call.kwargs["max_rows"] for call in read.call_args_list])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ SCROLL_BINARY = BUILD_DIR / "axscrollmessages"
 VISIBLE_SOURCE = PROJECT_ROOT / "native" / "AXVisibleMessages.m"
 VISIBLE_BINARY = BUILD_DIR / "axvisiblemessages"
 CONVERSATION_SELECT_TIMEOUT_SECONDS = 10
-CONVERSATION_SCAN_TIMEOUT_SECONDS = 20
+CONVERSATION_SCAN_TIMEOUT_SECONDS = 60
 
 
 def build_navigation_tool() -> Path:
@@ -58,7 +58,7 @@ def select_existing_conversation(
     if row_index < 0:
         raise RuntimeError("conversation row must be non-negative")
     binary = build_navigation_tool()
-    arguments = [str(binary), "--conversation-row", str(row_index)]
+    arguments = [str(binary), "--activate", "--conversation-row", str(row_index)]
     if expected_title:
         arguments.extend(["--expected-title", expected_title])
     if expected_subtitle:

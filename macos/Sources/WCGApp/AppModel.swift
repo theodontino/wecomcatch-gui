@@ -13,6 +13,7 @@ final class AppModel {
     var backendIssue: BackendIssue?
     var backendConflict: BackendConflict?
     var lastOverview: OverviewData?
+    var coreLoadError: String?
 
     // 导航
     var currentPage: Page = .overview
@@ -48,7 +49,11 @@ final class AppModel {
 
     var globalActivityDestination: Page {
         if pipelineActivity != nil { return .pipeline }
-        return activeBackgroundTask?.command == "summarize-batch" ? .summaries : .sync
+        switch activeBackgroundTask?.command {
+        case "roster-gate", "triage-publish": return .pipeline
+        case "summarize-batch", "semantic-index": return .summaries
+        default: return .sync
+        }
     }
 
     let apiClient: APIClient
@@ -248,11 +253,23 @@ final class AppModel {
 
     /// 重新拉取 overview，并从同一响应更新后台任务，避免第二套原始 JSON 请求。
     @discardableResult
-    func refreshBackgroundTasks() async -> Bool {
+    func refreshCoreOverview() async throws -> OverviewData {
         do {
             let overview = try await apiClient.fetchOverview()
             lastOverview = overview
             backgroundTasks = overview.tasks
+            coreLoadError = nil
+            return overview
+        } catch {
+            coreLoadError = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    func refreshBackgroundTasks() async -> Bool {
+        do {
+            _ = try await refreshCoreOverview()
             return true
         } catch {
             return false
@@ -265,10 +282,30 @@ final class AppModel {
         backgroundTasks = updated
     }
 
+    @discardableResult
+    func stopBackgroundTask(_ task: TaskInfo) async -> Bool {
+        guard task.canStop else { return false }
+        do {
+            trackBackgroundTask(try await apiClient.stopTask(taskId: task.id))
+            notify("已请求在安全检查点停止任务")
+            return true
+        } catch {
+            notify(error.localizedDescription)
+            return false
+        }
+    }
+
     /// 启动推荐扫描；推荐接口不可用时安全回退为完整扫描。
     @discardableResult
     func startRecommendedSync() async -> Bool {
-        let mode = (try? await apiClient.fetchScanRecommendation())?.recommendedMode ?? "full"
+        let mode: String
+        do {
+            let recommendation = try await apiClient.fetchScanRecommendation()
+            mode = recommendation.recommendedMode
+        } catch {
+            mode = "full"
+            notify("扫描建议暂不可用，已安全选择完整扫描")
+        }
         do {
             let task = try await apiClient.startTask(command: "sync-start", scanMode: mode)
             backgroundTasks = [task] + backgroundTasks.filter { $0.id != task.id }
@@ -284,9 +321,7 @@ final class AppModel {
     /// 更新概览本体后，独立补充流水线、中转和异常指标。
     /// 任一附加指标失败都不覆盖已经成功加载的概览数据。
     func refreshDashboard() async throws {
-        let overview = try await apiClient.fetchOverview()
-        lastOverview = overview
-        backgroundTasks = overview.tasks
+        _ = try await refreshCoreOverview()
         dashboardSupplementStatus = DashboardSupplementStatus()
         dashboardExceptionSummary = DashboardExceptionSummary()
 
@@ -319,13 +354,15 @@ final class AppModel {
     }
 
     private var activeBackgroundTask: TaskInfo? {
-        backgroundTasks.first { ["queued", "pending", "running"].contains($0.status) }
+        backgroundTasks.first(where: \.isActive)
     }
 
     private func taskTitle(_ command: String) -> String {
         switch command {
         case "sync-start": "正在同步企微归档"
         case "export": "正在导出本地归档"
+        case "roster-gate": "正在建立确定性初筛队列"
+        case "triage-publish": "正在筛选并发布中转包"
         case "summarize-batch": "正在生成增量摘要"
         default: "后台任务正在运行"
         }
@@ -392,9 +429,13 @@ final class AppModel {
 
         // 终态事件是刷新概览指标的明确触发点；不使用固定轮询，且只补一
         // 次后端快照，确保跨页任务结果能及时反映到概览和异常计数。
-        if !["queued", "pending", "running"].contains(task.status) {
+        if !task.isActive {
             Task { @MainActor [weak self] in
-                try? await self?.refreshDashboard()
+                do {
+                    try await self?.refreshDashboard()
+                } catch {
+                    self?.coreLoadError = error.localizedDescription
+                }
             }
         }
     }
@@ -411,6 +452,13 @@ private struct ActiveTaskFreshnessSnapshot: Equatable {
     let progress: Int?
     let completedCount: Int?
     let failedCount: Int?
+    let remainingCount: Int?
+    let checkpointCount: Int?
+    let pageCount: Int?
+    let gatedCount: Int?
+    let publishedCount: Int?
+    let attentionCount: Int?
+    let stopRequested: Bool?
 
     init(task: TaskInfo) {
         id = task.id
@@ -419,6 +467,13 @@ private struct ActiveTaskFreshnessSnapshot: Equatable {
         progress = task.progress
         completedCount = task.completedCount
         failedCount = task.failedCount
+        remainingCount = task.remainingCount
+        checkpointCount = task.checkpointCount
+        pageCount = task.pageCount
+        gatedCount = task.gatedCount
+        publishedCount = task.publishedCount
+        attentionCount = task.attentionCount ?? task.needsAttentionCount
+        stopRequested = task.stopRequested
     }
 }
 
@@ -487,7 +542,7 @@ private enum BackendValidationError: Error {
     case incompatibleService
 }
 
-/// 11 个页面，处理流水线为一级导航（主工作流）
+/// 主导航只显示五个根页面；其余页面由根页面内的明确入口打开。
 enum Page: String, CaseIterable, Identifiable {
     case overview
     case pipeline
@@ -496,6 +551,7 @@ enum Page: String, CaseIterable, Identifiable {
     case handoff
     case exceptions
     case summaries
+    case search
     case reports
     case packages
     case settings
@@ -511,8 +567,9 @@ enum Page: String, CaseIterable, Identifiable {
         case .conversations: "已归档会话"
         case .handoff: "中转包"
         case .exceptions: "异常中心"
-        case .summaries: "摘要中心"
-        case .reports: "报告"
+        case .summaries: "摘要（实验）"
+        case .search: "搜索（实验）"
+        case .reports: "报告（实验）"
         case .packages: "候选消息包"
         case .settings: "设置"
         case .about: "关于"
@@ -528,6 +585,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .handoff: "box"
         case .exceptions: "exclamationmark.triangle"
         case .summaries: "doc.text"
+        case .search: "magnifyingglass"
         case .reports: "chart.bar"
         case .packages: "shippingbox"
         case .settings: "gear"

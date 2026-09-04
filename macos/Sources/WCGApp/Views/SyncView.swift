@@ -16,6 +16,8 @@ struct SyncView: View {
     @State private var selectedScanMode: String?
     @State private var refreshingRecommendation = false
     @State private var restoreUnreadEnabled: Bool?
+    @State private var taskLoadError: String?
+    @State private var recommendationError: String?
 
     var body: some View {
         ScrollView {
@@ -47,6 +49,12 @@ struct SyncView: View {
 
                 scanModeCard
 
+                if let taskLoadError {
+                    CoreLoadFailureCard(title: "任务状态读取失败", message: taskLoadError) {
+                        Task { await refreshStatus(showToast: false) }
+                    }
+                }
+
                 WCGCard {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
@@ -77,7 +85,14 @@ struct SyncView: View {
                             }
                         }
 
-                        if appModel.backgroundTasks.isEmpty {
+                        if refreshingStatus && appModel.backgroundTasks.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在读取后端任务…").foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 20)
+                        } else if appModel.backgroundTasks.isEmpty && taskLoadError == nil {
                             EmptyState(
                                 title: "暂无任务",
                                 body: "启动同步后会展示扫描、归档和完成状态。"
@@ -90,8 +105,11 @@ struct SyncView: View {
                                         recommendationText: taskRecommendationText(task),
                                         onRequestFullScan: task.fullScanRecommended == true
                                             && task.scanMode == "quick"
-                                            && !["queued", "pending", "running"].contains(task.status)
+                                            && !task.isActive
                                             ? { Task { await start(command: "sync-start", scanMode: "full") } }
+                                            : nil,
+                                        onStop: task.canStop
+                                            ? { Task { _ = await appModel.stopBackgroundTask(task) } }
                                             : nil
                                     )
                                 }
@@ -108,12 +126,12 @@ struct SyncView: View {
             await refreshOperationSettings()
         }
         .onChange(of: appModel.backgroundTasks) { oldTasks, newTasks in
-            busy = newTasks.contains { ["queued", "pending", "running"].contains($0.status) }
+            busy = newTasks.contains(where: \.isActive)
             let wasActive = oldTasks.contains {
-                $0.command == "sync-start" && ["queued", "pending", "running"].contains($0.status)
+                $0.command == "sync-start" && $0.isActive
             }
             let hasTerminalSync = newTasks.contains {
-                $0.command == "sync-start" && !["queued", "pending", "running"].contains($0.status)
+                $0.command == "sync-start" && !$0.isActive
             }
             if wasActive && hasTerminalSync {
                 Task { await refreshRecommendation() }
@@ -126,7 +144,10 @@ struct SyncView: View {
         guard !refreshingStatus else { return }
         refreshingStatus = true
         let succeeded = await appModel.refreshBackgroundTasks()
-        busy = appModel.backgroundTasks.contains { ["queued", "pending", "running"].contains($0.status) }
+        busy = appModel.backgroundTasks.contains(where: \.isActive)
+        taskLoadError = succeeded
+            ? nil
+            : (appModel.coreLoadError ?? "后端没有返回任务状态，请重试。")
         refreshingStatus = false
         if showToast {
             notify(succeeded ? "任务状态已刷新" : "无法刷新任务状态")
@@ -178,6 +199,17 @@ struct SyncView: View {
                     Text("建议暂不可用；默认选择完整扫描，但仍可手动选择快速增量。首次建库时后端会安全拒绝快速扫描。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                if let recommendationError {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(recommendationError)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("重试建议") { Task { await refreshRecommendation() } }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
                 }
                 Divider()
                 unreadRestoreStatus
@@ -285,7 +317,12 @@ struct SyncView: View {
     private func refreshRecommendation() async {
         guard !refreshingRecommendation else { return }
         refreshingRecommendation = true
-        recommendation = try? await appModel.apiClient.fetchScanRecommendation()
+        do {
+            recommendation = try await appModel.apiClient.fetchScanRecommendation()
+            recommendationError = nil
+        } catch {
+            recommendationError = error.localizedDescription
+        }
         refreshingRecommendation = false
     }
 
@@ -320,7 +357,7 @@ struct SyncView: View {
         } catch {
             notify(error.localizedDescription)
             await MainActor.run {
-                busy = appModel.backgroundTasks.contains { ["queued", "pending", "running"].contains($0.status) }
+                busy = appModel.backgroundTasks.contains(where: \.isActive)
             }
         }
     }
@@ -397,10 +434,11 @@ private struct TaskRow: View {
     let task: TaskInfo
     let recommendationText: String?
     let onRequestFullScan: (() -> Void)?
+    let onStop: (() -> Void)?
 
     private var statusTone: PillTone {
         switch task.status {
-        case "failed", "partial": return .amber
+        case "failed", "partial", "interrupted", "stopped": return .amber
         case "complete", "completed": return .green
         case "queued", "pending", "running": return .blue
         default: return .neutral
@@ -409,21 +447,14 @@ private struct TaskRow: View {
 
     private var statusColor: Color {
         switch task.status {
-        case "failed", "partial": return .orange
+        case "failed", "partial", "interrupted", "stopped": return .orange
         case "complete", "completed": return .green
         case "queued", "pending", "running": return .blue
         default: return .secondary
         }
     }
 
-    private var displayName: String {
-        switch task.command {
-        case "sync-start": return "企微增量同步"
-        case "export": return "归档文件导出"
-        case "summarize-batch": return "增量摘要批次"
-        default: return task.command
-        }
-    }
+    private var displayName: String { task.displayTitle }
 
     private var statusLabel: String {
         switch task.status {
@@ -432,6 +463,8 @@ private struct TaskRow: View {
         case "complete", "completed": return "已完成"
         case "partial": return "已完成，含失败"
         case "failed": return "已停止"
+        case "interrupted": return "已中断"
+        case "stopped": return "已停止"
         default: return task.status
         }
     }
@@ -454,6 +487,16 @@ private struct TaskRow: View {
                     Text(displayName).font(.body.bold())
                     Spacer()
                     Pill(text: statusLabel, tone: statusTone)
+                    if let onStop {
+                        Button("安全停止", action: onStop)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.orange)
+                    } else if task.isActive && task.stopRequested == true {
+                        Text("正在安全停止…")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                     if let progress = task.progress {
                         Text("\(progress)%")
                             .font(.caption.monospacedDigit())
@@ -514,6 +557,11 @@ private struct TaskRow: View {
                             .controlSize(.small)
                         }
                     }
+                }
+                if task.status == "interrupted", task.restartable == true {
+                    Text("上次任务已中断，可重新开始；已完成检查点不会自动重放。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
                 if let completed = task.completedCount,
                    let failed = task.failedCount,

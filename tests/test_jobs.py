@@ -1,3 +1,4 @@
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -267,6 +268,28 @@ class JobMonitorTest(unittest.TestCase):
 
         self.assertEqual(["failed", "unstarted"], result)
         self.assertEqual(["unstarted"], unstarted)
+
+    def test_stop_archive_job_signals_only_the_exact_active_process_group(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(jobs, "ACTIVE_JOB_PATH", Path(directory) / "active.json"),
+            patch.object(jobs, "_pid_running", return_value=True),
+            patch.object(
+                jobs,
+                "archive_job_status",
+                return_value={"job_id": "archive-synthetic", "job_status": "running"},
+            ),
+            patch.object(jobs.os, "killpg") as killpg,
+        ):
+            jobs._write_json(
+                jobs.ACTIVE_JOB_PATH,
+                {"job_id": "archive-synthetic", "pid": 8765},
+            )
+
+            result = jobs.stop_archive_job("archive-synthetic")
+
+        self.assertTrue(result["stop_requested"])
+        killpg.assert_called_once_with(8765, signal.SIGINT)
 
 
 if __name__ == "__main__":

@@ -44,8 +44,14 @@ class HandoffError(RuntimeError):
         self.code = code
 
 
+def _is_active_handoff_item(item: dict) -> bool:
+    return not item.get("deferredAt") and not item.get("trashedAt")
+
+
 def build_handoff_package(segment_id: str) -> dict:
     segment = get_triage_segment(segment_id)
+    if not _is_active_handoff_item(segment):
+        raise HandoffError("segment_paused", "deferred or trashed segments cannot be published")
     if segment["status"] not in {"ready_delivery", "delivery_failed", "handoff_published"}:
         raise HandoffError("invalid_state", "only ready segments can be published")
     try:
@@ -203,7 +209,11 @@ def publish_segment(segment_id: str, root: Path | None = None) -> dict:
 def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
     revision_candidates = detect_revision_candidates(root)
     revision_segment_ids = {item["segmentId"] for item in revision_candidates}
-    ready_references = list_triage_segment_references({"ready_delivery"})
+    ready_references = [
+        item
+        for item in list_triage_segment_references({"ready_delivery"})
+        if _is_active_handoff_item(item)
+    ]
     selected = [item for item in ready_references if item["id"] not in revision_segment_ids][
         : max(1, min(limit, 200))
     ]
@@ -213,7 +223,9 @@ def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
             results.append(publish_segment(segment["id"], root))
         except HandoffError as error:
             errors.append({"packageId": segment["id"], "code": error.code})
-    remaining_ready = len(list_triage_segment_references({"ready_delivery"}))
+    remaining_ready = sum(
+        _is_active_handoff_item(item) for item in list_triage_segment_references({"ready_delivery"})
+    )
     ready_ids = {item["id"] for item in ready_references}
     blocked_revisions = len(revision_segment_ids & ready_ids)
     return {
@@ -261,6 +273,7 @@ def detect_revision_candidates(
             if (
                 current_segment is None
                 or current_segment["status"] not in revision_statuses
+                or not _is_active_handoff_item(current_segment)
                 or (target_ids and current_segment["id"] not in target_ids)
             ):
                 continue
@@ -561,7 +574,7 @@ def handoff_overview(root: Path | None = None) -> dict:
     ready_items = [
         item
         for item in list_triage_segments(status="ready_delivery")
-        if item["id"] not in revision_segment_ids
+        if item["id"] not in revision_segment_ids and _is_active_handoff_item(item)
     ]
     ready_summary = []
     for item in ready_items:

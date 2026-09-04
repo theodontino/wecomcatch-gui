@@ -1,15 +1,13 @@
-name: Create GitHub Release
+name: Build and create GitHub prerelease
 
-# 版本 tag 是唯一的发布入口。该 workflow 只创建 GitHub Release 元数据，
-# 不构建或上传 .app；制品和实际使用签收仍由 release evidence 控制。
+# 发布只允许人工选择已经存在的版本 tag。workflow 在该 tag 的精确提交上重跑
+# 核心门禁、构建和打包烟测，通过后才创建带 .app ZIP 的 GitHub prerelease。
+# 正式稳定包必须在持有连续 Developer ID 身份的可信 Mac 上构建，不由本 workflow 生成。
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '要创建 Release 的已有版本 tag，例如 v0.6.2-beta.1'
+        description: '已有预发布版本 tag，例如 v0.8.0-beta.1'
         required: true
         type: string
 
@@ -17,42 +15,140 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
   release:
-    name: Create GitHub Release
-    runs-on: ubuntu-latest
+    name: Verify tag, build app, and publish
+    runs-on: macos-latest
     steps:
-      - name: Create release from tag
+      - name: Check out the exact tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+          cache: pip
+
+      - name: Validate tag, version, and evidence path
+        id: release_meta
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ "$TAG_NAME" != v[0-9]* ]]; then
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "拒绝非版本 tag: $TAG_NAME" >&2
             exit 1
           fi
 
+          git show-ref --verify --quiet "refs/tags/$TAG_NAME"
+          tag_commit="$(git rev-parse "$TAG_NAME^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [[ "$tag_commit" != "$head_commit" ]]; then
+            echo "checkout 不是 tag 的精确提交: tag=$tag_commit HEAD=$head_commit" >&2
+            exit 1
+          fi
+
+          version="${TAG_NAME#v}"
+          if [[ "$version" != *-* ]]; then
+            echo "GitHub 托管流程只发布 ad-hoc prerelease；正式版本必须使用连续的 Developer ID 身份在可信 Mac 上构建" >&2
+            exit 1
+          fi
+          package_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' pyproject.toml | head -n 1)"
+          if [[ "$package_version" != "$version" ]]; then
+            echo "tag 与 pyproject.toml 版本不一致: $TAG_NAME / $package_version" >&2
+            exit 1
+          fi
+
+          evidence_path="docs/release-evidence/${version}.md"
+          if [[ ! -f "$evidence_path" ]]; then
+            echo "缺少版本化发布证据: $evidence_path" >&2
+            exit 1
+          fi
+          if ! grep -Fqx -- "- WCG version: $version" "$evidence_path"; then
+            echo "发布证据中的 WCG version 与 tag 不一致: $evidence_path" >&2
+            exit 1
+          fi
+          if ! grep -Fqx -- "- WCG tag: $TAG_NAME" "$evidence_path"; then
+            echo "发布证据中的 WCG tag 与输入 tag 不一致: $evidence_path" >&2
+            exit 1
+          fi
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "evidence_path=$evidence_path" >> "$GITHUB_OUTPUT"
+
+      - name: Install release dependencies
+        run: |
+          python3 -m venv build/venv
+          build/venv/bin/python -m pip install --upgrade pip
+          build/venv/bin/python -m pip install -e '.[app,dev,test]'
+
+      - name: Run core gates
+        env:
+          WECOMCATCH_TEST_ISOLATION: '1'
+        run: make ci-local
+
+      - name: Run Swift tests
+        run: swift test --package-path macos
+
+      - name: Build the macOS app
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          ./macos/scripts/build_app.sh
+
+      - name: Run packaged-app smoke
+        run: build/venv/bin/python scripts/smoke_packaged_app.py build/wcg-app/WCGApp.app
+
+      - name: Validate release evidence
+        env:
+          EVIDENCE_PATH: ${{ steps.release_meta.outputs.evidence_path }}
+        run: build/venv/bin/python scripts/check_release_record.py "$EVIDENCE_PATH"
+
+      - name: Create app archive
+        id: archive
+        env:
+          VERSION: ${{ steps.release_meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          architecture="$(uname -m)"
+          asset="WCGApp-${VERSION}-${architecture}.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/wcg-app/WCGApp.app "$asset"
+          test -s "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload app archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.release_meta.outputs.tag }}
+          VERSION: ${{ steps.release_meta.outputs.version }}
+          ASSET_PATH: ${{ steps.archive.outputs.asset }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
           if gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release 已存在，跳过: $TAG_NAME"
-            exit 0
+            echo "Release 已存在，拒绝覆盖: $TAG_NAME" >&2
+            exit 1
           fi
 
           release_args=(
             "$TAG_NAME"
+            "$ASSET_PATH"
             --repo "$GH_REPO"
             --verify-tag
             --generate-notes
-            --title "WCG ${TAG_NAME#v}"
+            --title "WCG $VERSION"
           )
-          if [[ "$TAG_NAME" == *-* ]]; then
-            release_args+=(--prerelease)
-          fi
+          release_args+=(--prerelease)
 
           gh release create "${release_args[@]}"

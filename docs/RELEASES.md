@@ -1,17 +1,31 @@
 # 发布与兼容性
 
-## 0.7.0 Beta 目标配对
+## 0.8 Core Recovery
 
-`v0.7.0-beta.1` 增加方向修复、证据摘要中心、本地混合检索和带证据问答；
-Student Track handoff 与 receipt v1、草稿能力和 no-send 边界保持不变。
+0.8 的发布主张是恢复一条完整、可解释、可恢复的教师日常主链：归档、双档同步、人工复核、
+不可变中转、状态恢复和 no-send 草稿。摘要、报告、混合检索、证据问答及未来的 Communication
+Policy 候选默认隐藏，不属于 0.8 稳定能力。
 
-| 组件                  | 版本         | 与另一端的关系                                                                    |
-| --------------------- | ------------ | --------------------------------------------------------------------------------- |
-| WCG（WeComCatch GUI） | 0.7.0-beta.1 | 本地摘要与检索升级；不修改或重发既有 handoff 包，不增加发送能力。                 |
-| Student Track         | 1.1.4        | 继续消费 handoff 包并写入 receipt v1，不需要理解 WCG 内部摘要或语义索引。         |
+0.8 沿用三个现有 Student Track 协议面，不增加跨仓契约：
 
-语义索引位于可删除重建的本地数据库；LM Studio embedding 仅允许回环地址。聊天模型
-只在教师显式启动摘要或提问时调用，普通页面加载不会调用模型。
+- `wcc.student-track-file.v1` + `student-track.wecom-receipt.v1`；
+- `student-track.wecom-draft-package.v1`；
+- `GET /api/integrations/wecomcatch/v1/directory`。
+
+这些是可选集成，不是 WCG 启动和本地归档的运行前提。0.8 不依赖 Student Track 1.4，
+不实现或假定 Communication Policy API，也不退役 handoff。正式兼容组合必须在协议仓用
+精确产品提交完成联合验证后登记；本仓库文档不能代替该记录。
+
+`0.8.0-beta.1` 只证明候选代码、自动门禁和制品达到 beta 入口；真实使用项目可以继续保留
+未签收，但 GitHub Release 必须标为 prerelease。`0.8.0` 则要求所有版本化人工阶段、制品来源、
+no-send 和适用的协议证据完成，beta 的自动结果不能自动继承成正式验收。
+
+## 0.7.0 Beta 未晋升
+
+`v0.7.0-beta.1` 增加方向修复、证据摘要中心、本地混合检索和带证据问答，但没有完成
+版本化真实使用与完整发布证据，因此没有晋升为稳定版。其可复用修正可以进入 0.8；实验功能
+继续默认隐藏，不能因为代码存在就列为 0.8 稳定能力。0.7 没有改变 handoff、receipt、草稿或
+no-send 边界。
 
 ## 0.6.2 Beta 目标配对
 
@@ -57,11 +71,15 @@ WCG 0.6.1 候选提交的 snapshot/conformance 证据。真实日常使用按 re
 
 ## GitHub Release 自动化
 
-`.github/workflows/release.yml` 监听 `v*` 版本 tag。以后推送版本 tag 后，GitHub Actions
-会自动创建同名 Release，并用 tag 判断是否标记为 prerelease；已经存在的 Release 会安全跳过。
-如果 tag 先于 workflow 推送，可在 Actions 中手动运行该 workflow，输入已有 tag 补建 Release，
-不需要删除或重打 tag。该流程只创建 GitHub Release 元数据，不代表 `.app` 制品、签名或真实使用
-签收已经完成；这些仍以版本化 release evidence 和 release checklist 为准。
+推送 tag 不再自动创建空 Release。beta 发布者必须先建立并核对版本 tag，再从 Actions 人工运行
+`.github/workflows/release.yml`，输入该已有 prerelease tag。workflow 在 macOS 上检出 tag 的
+精确提交，核对 tag、程序版本和同名 release evidence，安装仓库依赖，运行核心门禁与 Swift
+tests，构建 ad-hoc `.app`、执行 packaged smoke，最后才创建 prerelease 并上传 ZIP。
+
+workflow 只使用当前仓库的 `GITHUB_TOKEN`，不使用跨仓 PAT；协议 snapshot/conformance 仍由
+本地 `make release-check` 和已经签收的版本记录负责。workflow 拒绝正式 tag，也拒绝覆盖已有
+Release。正式稳定包必须在持有连续 Developer ID 身份的可信 Mac 上重新通过相同门禁后构建，
+不能把 GitHub 托管 runner 的 ad-hoc beta ZIP 改名为稳定包。
 
 ## 发布时的文档检查
 

@@ -1,13 +1,17 @@
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from fastapi.testclient import TestClient
 
 from wecomcatch import __version__, database, drafting, gui_api, gui_database, message_packages
 from wecomcatch.gui_api import ALLOWED_ORIGIN, create_app
+from wecomcatch.gui_tasks import GuiTaskManager
 
 
 class GuiApiSecurityTest(unittest.TestCase):
@@ -17,12 +21,17 @@ class GuiApiSecurityTest(unittest.TestCase):
             gui_database, "GUI_DATABASE_PATH", Path(self.temp.name) / "gui.sqlite3"
         )
         self.path_patch.start()
+        self.api_path_patch = patch.object(
+            gui_api, "GUI_DATABASE_PATH", Path(self.temp.name) / "gui.sqlite3"
+        )
+        self.api_path_patch.start()
         self.client = TestClient(
             create_app(static_directory=Path(self.temp.name) / "missing", allow_test_client=True)
         )
 
     def tearDown(self):
         self.client.close()
+        self.api_path_patch.stop()
         self.path_patch.stop()
         self.temp.cleanup()
 
@@ -412,6 +421,26 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(250, response.json()["limit"])
         match.assert_called_once_with(["chat-1"], visible_only=False, row_limit=250)
 
+    def test_draft_live_match_auto_uses_bounded_progressive_lookup(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        result = {
+            "scope": "auto",
+            "limit": 150,
+            "scannedCount": 120,
+            "totalRowCount": 565,
+            "matches": [{"conversationId": "chat-1", "status": "ready"}],
+        }
+        with patch.object(gui_api, "match_recent_conversations", return_value=result) as match:
+            response = self.client.post(
+                "/api/v1/draft-packages/live-match",
+                headers=headers,
+                json={"conversationIds": ["chat-1"], "scope": "auto"},
+            )
+
+        self.assertEqual(200, response.status_code)
+        match.assert_called_once_with(["chat-1"], expand_as_needed=True)
+
     def test_transient_composer_timeout_is_scoped_to_one_item(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
@@ -660,11 +689,841 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(0, response.json()["processed"])
         self.assertEqual(0, response.json()["remainingPending"])
         self.assertFalse(response.json()["hasMore"])
-        list_segments.assert_called_once_with(status="pending_triage")
+        self.assertEqual(
+            [
+                call(status="pending_triage"),
+                call(status="pending_triage"),
+            ],
+            list_segments.call_args_list,
+        )
         pipeline_log = gui_database.pipeline_log_snapshot()
         self.assertEqual("completed", pipeline_log["runs"][0]["status"])
         self.assertEqual("semantic_triage", pipeline_log["events"][0]["operation"])
         self.assertEqual("noop", pipeline_log["events"][0]["outcome"])
+
+    def test_triage_system_failure_stops_batch_after_durable_prefix(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        segments = [
+            {
+                "id": f"segment-{index}",
+                "sourceId": "source-1",
+                "sourceWatermark": index * 10,
+                "conversationId": f"chat-{index}",
+                "conversationTitle": f"合成会话 {index}",
+                "messageIds": [f"message-{index}"],
+                "inputMessageIds": [f"message-{index}"],
+            }
+            for index in range(1, 4)
+        ]
+
+        def archived_package(message_ids, conversation_id):
+            index = int(conversation_id.rsplit("-", 1)[1])
+            return {
+                "id": f"segment-{index}",
+                "sourceId": "source-1",
+                "sourceWatermark": index * 10,
+                "conversation": {"id": conversation_id, "title": f"合成会话 {index}"},
+                "messages": [{"id": message_ids[0], "content": "合成内容"}],
+                "fingerprint": f"synthetic-{index}",
+            }
+
+        def save_segment(package, _result, _snapshot):
+            return {
+                "id": package["id"],
+                "sourceWatermark": package["sourceWatermark"],
+                "status": "archived_only",
+            }
+
+        settings = {
+            "modelProfiles": [{"id": "triage", "model": "synthetic"}],
+            "modelAssignments": {"triageProfileId": "triage"},
+        }
+        system_error = gui_api.TriageSystemError(
+            "model_timeout",
+            "synthetic timeout",
+            retryable=True,
+        )
+        with (
+            patch.object(gui_api, "load_settings", return_value=settings),
+            patch.object(
+                gui_api,
+                "_require_cached_directory",
+                return_value={"version": "directory-v1", "students": []},
+            ),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(gui_api, "list_triage_segments", return_value=segments),
+            patch.object(
+                gui_api,
+                "load_archived_message_package",
+                side_effect=archived_package,
+            ),
+            patch.object(
+                gui_api,
+                "exact_name_candidates",
+                return_value={"students": [], "ambiguousNames": []},
+            ),
+            patch.object(
+                gui_api,
+                "run_semantic_triage",
+                side_effect=[
+                    {
+                        "decision": "low_value",
+                        "studentNames": [],
+                        "relevantMessageIds": ["message-1"],
+                        "reasonCodes": ["generic_acknowledgement"],
+                    },
+                    system_error,
+                ],
+            ) as triage,
+            patch.object(gui_api, "save_triage_segment", side_effect=save_segment) as save,
+            patch.object(gui_api, "save_triage_watermark", side_effect=lambda _sid, wm: wm) as wm,
+        ):
+            response = self.client.post(
+                "/api/v1/triage/run",
+                headers=headers,
+                json={"limit": 3},
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("model_timeout", response.json()["detail"]["code"])
+        self.assertEqual("system", response.json()["detail"]["scope"])
+        self.assertEqual(2, triage.call_count)
+        self.assertEqual(1, save.call_count)
+        wm.assert_called_once_with("source-1", 10)
+
+    def test_valid_business_uncertain_continues_and_advances_each_checkpoint(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        segments = [
+            {
+                "id": f"segment-{index}",
+                "sourceId": "source-1",
+                "sourceWatermark": index * 10,
+                "conversationId": f"chat-{index}",
+                "conversationTitle": f"合成会话 {index}",
+                "messageIds": [f"message-{index}"],
+                "inputMessageIds": [f"message-{index}"],
+            }
+            for index in (1, 2)
+        ]
+
+        def archived_package(message_ids, conversation_id):
+            index = int(conversation_id.rsplit("-", 1)[1])
+            return {
+                "id": f"segment-{index}",
+                "sourceId": "source-1",
+                "sourceWatermark": index * 10,
+                "conversation": {"id": conversation_id, "title": f"合成会话 {index}"},
+                "messages": [{"id": message_ids[0], "content": "合成内容"}],
+                "fingerprint": f"synthetic-{index}",
+            }
+
+        def save_segment(package, result, _snapshot):
+            return {
+                "id": package["id"],
+                "sourceWatermark": package["sourceWatermark"],
+                "status": "needs_triage" if result["decision"] == "uncertain" else "archived_only",
+            }
+
+        settings = {
+            "modelProfiles": [{"id": "triage", "model": "synthetic"}],
+            "modelAssignments": {"triageProfileId": "triage"},
+        }
+        with (
+            patch.object(gui_api, "load_settings", return_value=settings),
+            patch.object(
+                gui_api,
+                "_require_cached_directory",
+                return_value={"version": "directory-v1", "students": []},
+            ),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(gui_api, "list_triage_segments", side_effect=[segments, []]),
+            patch.object(
+                gui_api,
+                "load_archived_message_package",
+                side_effect=archived_package,
+            ),
+            patch.object(
+                gui_api,
+                "exact_name_candidates",
+                return_value={"students": [], "ambiguousNames": []},
+            ),
+            patch.object(
+                gui_api,
+                "run_semantic_triage",
+                side_effect=[
+                    {
+                        "decision": "uncertain",
+                        "studentNames": [],
+                        "relevantMessageIds": [],
+                        "reasonCodes": ["ambiguous_context"],
+                    },
+                    {
+                        "decision": "low_value",
+                        "studentNames": [],
+                        "relevantMessageIds": ["message-2"],
+                        "reasonCodes": ["generic_acknowledgement"],
+                    },
+                ],
+            ),
+            patch.object(gui_api, "save_triage_segment", side_effect=save_segment),
+            patch.object(gui_api, "save_triage_watermark", side_effect=lambda _sid, wm: wm) as wm,
+        ):
+            response = self.client.post(
+                "/api/v1/triage/run",
+                headers=headers,
+                json={"limit": 2},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(2, response.json()["processed"])
+        self.assertEqual("needs_triage", response.json()["segments"][0]["status"])
+        self.assertEqual(
+            [call("source-1", 10), call("source-1", 20)],
+            wm.call_args_list,
+        )
+
+    def test_targeted_later_triage_item_does_not_jump_global_watermark(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        earlier = {
+            "id": "segment-1",
+            "sourceId": "source-1",
+            "sourceWatermark": 10,
+            "conversationId": "chat-1",
+            "conversationTitle": "较早合成会话",
+            "messageIds": ["message-1"],
+            "inputMessageIds": ["message-1"],
+        }
+        later = {
+            "id": "segment-2",
+            "sourceId": "source-1",
+            "sourceWatermark": 20,
+            "conversationId": "chat-2",
+            "conversationTitle": "较晚合成会话",
+            "messageIds": ["message-2"],
+            "inputMessageIds": ["message-2"],
+        }
+        settings = {
+            "modelProfiles": [{"id": "triage", "model": "synthetic"}],
+            "modelAssignments": {"triageProfileId": "triage"},
+        }
+        package = {
+            "id": "segment-2",
+            "sourceId": "source-1",
+            "sourceWatermark": 20,
+            "conversation": {"id": "chat-2", "title": "较晚合成会话"},
+            "messages": [{"id": "message-2", "content": "合成内容"}],
+            "fingerprint": "synthetic-2",
+        }
+        with (
+            patch.object(gui_api, "load_settings", return_value=settings),
+            patch.object(
+                gui_api,
+                "_require_cached_directory",
+                return_value={"version": "directory-v1", "students": []},
+            ),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(
+                gui_api,
+                "list_triage_segments",
+                side_effect=[[later, earlier], [earlier]],
+            ),
+            patch.object(gui_api, "load_archived_message_package", return_value=package),
+            patch.object(
+                gui_api,
+                "exact_name_candidates",
+                return_value={"students": [], "ambiguousNames": []},
+            ),
+            patch.object(
+                gui_api,
+                "run_semantic_triage",
+                return_value={
+                    "decision": "low_value",
+                    "studentNames": [],
+                    "relevantMessageIds": ["message-2"],
+                    "reasonCodes": ["generic_acknowledgement"],
+                },
+            ),
+            patch.object(
+                gui_api,
+                "save_triage_segment",
+                return_value={
+                    "id": "segment-2",
+                    "sourceWatermark": 20,
+                    "status": "archived_only",
+                },
+            ),
+            patch.object(gui_api, "save_triage_watermark") as wm,
+        ):
+            response = self.client.post(
+                "/api/v1/triage/run",
+                headers=headers,
+                json={"packageIds": ["segment-2"], "limit": 1},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, response.json()["processed"])
+        self.assertEqual(1, response.json()["remainingPending"])
+        wm.assert_not_called()
+
+    def test_roster_gate_uses_sent_time_fallback_and_scopes_stale_cleanup(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        root = Path(self.temp.name)
+        archive_path = root / "archive.sqlite3"
+        now = datetime.now(timezone.utc).isoformat()
+        candidates = [
+            {
+                "id": "chat-old-sent",
+                "title": "张三家长旧消息",
+                "subtitle": "合成预览",
+                "identity_hint": "synthetic-old",
+                "row_index": 1,
+                "archive_filter": {"excluded": False},
+            },
+            {
+                "id": "chat-created-fallback",
+                "title": "张三家长回退时间",
+                "subtitle": "合成预览",
+                "identity_hint": "synthetic-fallback",
+                "row_index": 2,
+                "archive_filter": {"excluded": False},
+            },
+        ]
+        messages = [
+            {
+                "id": "message-old-sent",
+                "conversation_id": "chat-old-sent",
+                "sent_at": "2020-01-01T00:00:00+00:00",
+                "time_context": "2020-01-01 00:00",
+                "sender": "合成家长",
+                "direction": "incoming",
+                "message_type": "text",
+                "content": "合成旧消息",
+                "source_snapshot": "synthetic.json",
+                "source_row": 1,
+                "confidence": 1.0,
+                "extracted_at": now,
+            },
+            {
+                "id": "message-created-fallback",
+                "conversation_id": "chat-created-fallback",
+                "sent_at": "",
+                "time_context": "",
+                "sender": "合成家长",
+                "direction": "incoming",
+                "message_type": "text",
+                "content": "合成近期消息",
+                "source_snapshot": "synthetic.json",
+                "source_row": 1,
+                "confidence": 1.0,
+                "extracted_at": now,
+            },
+        ]
+
+        with (
+            patch.object(database, "DATABASE_PATH", archive_path),
+            patch.object(gui_api, "DATABASE_PATH", archive_path),
+        ):
+            database.initialize()
+            database.record_scan(candidates, "scan-synthetic")
+            for message in messages:
+                database.merge_messages([message])
+            directory = {"version": "directory-v1", "students": []}
+            for source_id, package_id in (
+                ("source-1", "stale-current-source"),
+                ("source-2", "stale-other-source"),
+            ):
+                gui_database.save_triage_segment(
+                    {
+                        "id": package_id,
+                        "sourceId": source_id,
+                        "sourceWatermark": 1,
+                        "conversation": {
+                            "id": "chat-old-sent",
+                            "title": "张三家长旧消息",
+                        },
+                        "messages": [{"id": f"{package_id}-message"}],
+                        "fingerprint": f"synthetic-{package_id}",
+                    },
+                    {
+                        "decision": "uncertain",
+                        "studentNames": [],
+                        "relevantMessageIds": [],
+                        "reasonCodes": ["ambiguous_context"],
+                    },
+                    directory,
+                    override_status="pending_triage",
+                )
+            with (
+                patch.object(
+                    gui_api,
+                    "_require_cached_directory",
+                    return_value={
+                        "version": "directory-v1",
+                        "students": [{"id": "student-1", "name": "张三"}],
+                    },
+                ),
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(
+                    gui_api,
+                    "list_candidate_message_packages",
+                    return_value={"packages": [], "nextWatermark": 0, "hasMore": False},
+                ) as packages,
+            ):
+                response = self.client.post("/api/v1/roster-gate/run", headers=headers)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, response.json()["scopedConversations"])
+        self.assertEqual(1, response.json()["staleArchived"])
+        self.assertEqual(
+            ["chat-created-fallback"],
+            packages.call_args.kwargs["scope_conversation_ids"],
+        )
+        self.assertEqual(
+            "archived_only",
+            gui_database.get_triage_segment("stale-current-source")["status"],
+        )
+        self.assertEqual(
+            "pending_triage",
+            gui_database.get_triage_segment("stale-other-source")["status"],
+        )
+
+    def test_roster_gate_backfills_newly_scoped_conversation_before_global_watermark(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        root = Path(self.temp.name)
+        archive_path = root / "archive-new-roster.sqlite3"
+        now = datetime.now(timezone.utc).isoformat()
+        with (
+            patch.object(database, "DATABASE_PATH", archive_path),
+            patch.object(gui_api, "DATABASE_PATH", archive_path),
+        ):
+            database.initialize()
+            database.record_scan(
+                [
+                    {
+                        "id": "chat-existing",
+                        "title": "甲同学家长",
+                        "subtitle": "合成预览",
+                        "identity_hint": "existing",
+                        "row_index": 1,
+                        "archive_filter": {"excluded": False},
+                    },
+                    {
+                        "id": "chat-new",
+                        "title": "乙同学家长",
+                        "subtitle": "合成预览",
+                        "identity_hint": "new",
+                        "row_index": 2,
+                        "archive_filter": {"excluded": False},
+                    },
+                ],
+                "scan-new-roster",
+            )
+            for index, conversation_id in enumerate(("chat-existing", "chat-new"), start=1):
+                database.merge_messages(
+                    [
+                        {
+                            "id": f"archive-message-{index}",
+                            "conversation_id": conversation_id,
+                            "sent_at": now,
+                            "time_context": now,
+                            "sender": "合成家长",
+                            "direction": "incoming",
+                            "message_type": "text",
+                            "content": "合成近期消息",
+                            "source_snapshot": "synthetic.json",
+                            "source_row": 1,
+                            "confidence": 1.0,
+                            "extracted_at": now,
+                        }
+                    ]
+                )
+            gui_database.save_triage_segment(
+                {
+                    "id": "existing-segment",
+                    "sourceId": "source-1",
+                    "sourceWatermark": 200,
+                    "conversation": {"id": "chat-existing", "title": "甲同学家长"},
+                    "messages": [{"id": "existing-source-message"}],
+                    "fingerprint": "synthetic-existing-fingerprint",
+                },
+                {
+                    "decision": "uncertain",
+                    "studentNames": [],
+                    "relevantMessageIds": [],
+                    "reasonCodes": ["ambiguous_context"],
+                },
+                {"version": "directory-v1", "students": []},
+                override_status="pending_triage",
+            )
+            gui_database.save_roster_gate_watermark("source-1", 200)
+            new_package = {
+                "id": "new-roster-segment",
+                "sourceId": "source-1",
+                "sourceWatermark": 100,
+                "conversation": {"id": "chat-new", "title": "乙同学家长"},
+                "messages": [{"id": "new-roster-message", "sender": "乙同学家长"}],
+                "fingerprint": "synthetic-new-roster-fingerprint",
+            }
+
+            def package_page(after_watermark, **kwargs):
+                scoped = kwargs["scope_conversation_ids"]
+                if scoped == ["chat-existing"]:
+                    self.assertEqual(200, after_watermark)
+                    return {"packages": [], "nextWatermark": 200, "hasMore": False}
+                self.assertEqual(["chat-new"], scoped)
+                self.assertEqual(0, after_watermark)
+                return {"packages": [new_package], "nextWatermark": 100, "hasMore": False}
+
+            with (
+                patch.object(
+                    gui_api,
+                    "_require_cached_directory",
+                    return_value={
+                        "version": "directory-v2",
+                        "students": [
+                            {"id": "student-a", "name": "甲同学"},
+                            {"id": "student-b", "name": "乙同学"},
+                        ],
+                    },
+                ),
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(
+                    gui_api,
+                    "list_candidate_message_packages",
+                    side_effect=package_page,
+                ) as packages,
+            ):
+                response = self.client.post("/api/v1/roster-gate/run", headers=headers)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, response.json()["gated"])
+        self.assertEqual(
+            "pending_triage", gui_database.get_triage_segment("new-roster-segment")["status"]
+        )
+        self.assertEqual(2, packages.call_count)
+
+    def test_empty_roster_scope_still_archives_all_stale_live_work(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        root = Path(self.temp.name)
+        archive_path = root / "archive-empty-roster.sqlite3"
+        with (
+            patch.object(database, "DATABASE_PATH", archive_path),
+            patch.object(gui_api, "DATABASE_PATH", archive_path),
+        ):
+            database.initialize()
+            for package_id, status in (
+                ("stale-pending", "pending_triage"),
+                ("stale-ready", "ready_delivery"),
+            ):
+                gui_database.save_triage_segment(
+                    {
+                        "id": package_id,
+                        "sourceId": "source-1",
+                        "sourceWatermark": 1,
+                        "conversation": {"id": package_id, "title": "合成旧会话"},
+                        "messages": [{"id": f"{package_id}-message"}],
+                        "fingerprint": f"synthetic-{package_id}",
+                    },
+                    {
+                        "decision": "uncertain",
+                        "studentNames": [],
+                        "relevantMessageIds": [],
+                        "reasonCodes": ["ambiguous_context"],
+                    },
+                    {"version": "directory-empty", "students": []},
+                    override_status="pending_triage",
+                )
+                if status == "ready_delivery":
+                    with gui_database.connect_gui() as connection:
+                        connection.execute(
+                            "UPDATE triage_segments SET status='ready_delivery' WHERE id=?",
+                            (package_id,),
+                        )
+            with (
+                patch.object(
+                    gui_api,
+                    "_require_cached_directory",
+                    return_value={"version": "directory-empty", "students": []},
+                ),
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(gui_api, "list_candidate_message_packages") as packages,
+            ):
+                response = self.client.post("/api/v1/roster-gate/run", headers=headers)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(2, response.json()["staleArchived"])
+        self.assertFalse(response.json()["hasMore"])
+        packages.assert_not_called()
+        self.assertEqual(
+            "archived_only", gui_database.get_triage_segment("stale-pending")["status"]
+        )
+        self.assertEqual("archived_only", gui_database.get_triage_segment("stale-ready")["status"])
+
+    def test_deferred_pending_and_ready_items_are_not_consumed_by_background_pipeline(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        settings = {
+            "modelProfiles": [{"id": "triage", "model": "synthetic"}],
+            "modelAssignments": {"triageProfileId": "triage"},
+        }
+        deferred_pending = {
+            "id": "deferred-pending",
+            "sourceId": "source-1",
+            "sourceWatermark": 10,
+            "conversationId": "chat-deferred",
+            "conversationTitle": "合成暂缓会话",
+            "messageIds": ["message-deferred"],
+            "inputMessageIds": ["message-deferred"],
+            "deferredAt": "2026-09-04T00:00:00+00:00",
+            "trashedAt": None,
+        }
+        with (
+            patch.object(gui_api, "load_settings", return_value=settings),
+            patch.object(
+                gui_api,
+                "_require_cached_directory",
+                return_value={"version": "directory-v1", "students": []},
+            ),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(
+                gui_api,
+                "list_triage_segments",
+                return_value=[deferred_pending],
+            ),
+            patch.object(gui_api, "run_semantic_triage") as triage,
+        ):
+            response = self.client.post(
+                "/api/v1/triage/run",
+                headers=headers,
+                json={"limit": 5},
+            )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(0, response.json()["processed"])
+        self.assertEqual(0, response.json()["remainingPending"])
+        triage.assert_not_called()
+
+        deferred_ready = {
+            "id": "deferred-ready",
+            "sourceId": "source-1",
+            "status": "ready_delivery",
+            "deferredAt": "2026-09-04T00:00:00+00:00",
+            "trashedAt": None,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            with (
+                patch.object(gui_api, "TASKS", manager),
+                patch.object(gui_api, "PIPELINE_OPERATION_LOCK", threading.Lock()),
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(
+                    gui_api,
+                    "triage_incomplete_summary",
+                    return_value={"pendingTriage": 0},
+                ),
+                patch.object(
+                    gui_api,
+                    "list_triage_segment_references",
+                    return_value=[deferred_ready],
+                ),
+                patch.object(gui_api, "detect_revision_candidates", return_value=[]) as revisions,
+                patch.object(gui_api, "_ensure_pipeline_run", return_value={"id": "run-1"}),
+                patch.object(gui_api, "publish_segment") as publish,
+            ):
+                started = self.client.post(
+                    "/api/v1/tasks/triage-publish",
+                    headers=headers,
+                    json={"limit": 5},
+                )
+                task_id = started.json()["id"]
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    task = next(item for item in manager.snapshot() if item["id"] == task_id)
+                    if task["status"] != "running":
+                        break
+                    time.sleep(0.01)
+
+        self.assertEqual("complete", task["status"])
+        publish.assert_not_called()
+        revisions.assert_not_called()
+
+    def test_background_publish_rechecks_item_deferred_after_selection(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        gui_database.save_triage_segment(
+            {
+                "id": "ready-then-deferred",
+                "sourceId": "source-1",
+                "sourceWatermark": 10,
+                "conversation": {"id": "chat-1", "title": "合成会话"},
+                "messages": [{"id": "message-1", "content": "合成内容"}],
+                "fingerprint": "synthetic-ready-then-deferred",
+            },
+            {
+                "decision": "student_related",
+                "studentNames": [],
+                "relevantMessageIds": ["message-1"],
+                "reasonCodes": ["feedback_value"],
+            },
+            {"version": "directory-v1", "students": []},
+            override_status="ready_delivery",
+        )
+        exchange_root = Path(self.temp.name) / "exchange"
+        real_publish = gui_api.publish_segment
+
+        def defer_after_selection(segment_id: str):
+            gui_database.set_segment_exception_state(segment_id, deferred=True)
+            return real_publish(segment_id, exchange_root)
+
+        manager = GuiTaskManager(storage_dir=Path(self.temp.name) / "race-tasks")
+        with (
+            patch.object(gui_api, "TASKS", manager),
+            patch.object(gui_api, "PIPELINE_OPERATION_LOCK", threading.Lock()),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(gui_api, "detect_revision_candidates", return_value=[]),
+            patch.object(gui_api, "_ensure_pipeline_run", return_value={"id": "run-1"}),
+            patch.object(gui_api, "publish_segment", side_effect=defer_after_selection),
+            patch("wecomcatch.handoff.load_archived_message_package") as archive_load,
+        ):
+            started = self.client.post(
+                "/api/v1/tasks/triage-publish",
+                headers=headers,
+                json={"limit": 5},
+            )
+            task_id = started.json()["id"]
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                task = next(item for item in manager.snapshot() if item["id"] == task_id)
+                if task["status"] != "running":
+                    break
+                time.sleep(0.01)
+
+        saved = gui_database.get_triage_segment("ready-then-deferred")
+        self.assertEqual("complete", task["status"])
+        self.assertEqual(0, task["publishedCount"])
+        self.assertEqual(0, task["attentionCount"])
+        self.assertEqual("ready_delivery", saved["status"])
+        self.assertIsNotNone(saved["deferredAt"])
+        self.assertFalse((exchange_root / "v1").exists())
+        archive_load.assert_not_called()
+
+    def test_background_publish_stops_on_unsupported_contract(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        ready = {
+            "id": "segment-ready",
+            "sourceId": "source-1",
+            "status": "ready_delivery",
+            "deferredAt": None,
+            "trashedAt": None,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            with (
+                patch.object(gui_api, "TASKS", manager),
+                patch.object(gui_api, "PIPELINE_OPERATION_LOCK", threading.Lock()),
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(
+                    gui_api,
+                    "triage_incomplete_summary",
+                    return_value={"pendingTriage": 0},
+                ),
+                patch.object(gui_api, "list_triage_segment_references", return_value=[ready]),
+                patch.object(gui_api, "detect_revision_candidates", return_value=[]),
+                patch.object(gui_api, "_ensure_pipeline_run", return_value={"id": "run-1"}),
+                patch.object(
+                    gui_api,
+                    "publish_segment",
+                    side_effect=gui_api.HandoffError(
+                        "unsupported_contract", "synthetic unsupported contract"
+                    ),
+                ),
+                patch.object(gui_api, "get_triage_segment") as get_segment,
+                patch.object(gui_api, "batch_update_triage_status") as update_status,
+            ):
+                response = self.client.post(
+                    "/api/v1/tasks/triage-publish",
+                    headers=headers,
+                    json={"limit": 1},
+                )
+                self.assertEqual(200, response.status_code)
+                task_id = response.json()["id"]
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    task = next(item for item in manager.snapshot() if item["id"] == task_id)
+                    if task["status"] != "running":
+                        break
+                    time.sleep(0.01)
+
+        self.assertEqual("failed", task["status"])
+        self.assertEqual("unsupported_contract", task["errorCode"])
+        get_segment.assert_not_called()
+        update_status.assert_not_called()
+
+    def test_background_publish_preserves_delivery_failed_item_state(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        ready = {
+            "id": "segment-ready",
+            "sourceId": "source-1",
+            "status": "ready_delivery",
+            "deferredAt": None,
+            "trashedAt": None,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            with (
+                patch.object(gui_api, "TASKS", manager),
+                patch.object(gui_api, "PIPELINE_OPERATION_LOCK", threading.Lock()),
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(
+                    gui_api,
+                    "triage_incomplete_summary",
+                    return_value={"pendingTriage": 0},
+                ),
+                patch.object(
+                    gui_api,
+                    "list_triage_segment_references",
+                    side_effect=[[ready], []],
+                ),
+                patch.object(gui_api, "detect_revision_candidates", return_value=[]),
+                patch.object(gui_api, "_ensure_pipeline_run", return_value={"id": "run-1"}),
+                patch.object(
+                    gui_api,
+                    "publish_segment",
+                    side_effect=gui_api.HandoffError(
+                        "invalid_package", "synthetic unavailable evidence"
+                    ),
+                ),
+                patch.object(
+                    gui_api,
+                    "get_triage_segment",
+                    return_value={"id": "segment-ready", "status": "delivery_failed"},
+                ),
+                patch.object(gui_api, "batch_update_triage_status") as update_status,
+            ):
+                response = self.client.post(
+                    "/api/v1/tasks/triage-publish",
+                    headers=headers,
+                    json={"limit": 1},
+                )
+                self.assertEqual(200, response.status_code)
+                task_id = response.json()["id"]
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    task = next(item for item in manager.snapshot() if item["id"] == task_id)
+                    if task["status"] != "running":
+                        break
+                    time.sleep(0.01)
+
+        self.assertEqual("complete", task["status"])
+        self.assertEqual(1, task["attentionCount"])
+        update_status.assert_not_called()
 
     def test_single_handoff_publish_uses_targeted_revision_guard(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
@@ -762,6 +1621,28 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(409, response.status_code)
         self.assertEqual("pipeline_busy", response.json()["detail"]["code"])
         self.assertEqual("system", response.json()["detail"]["scope"])
+
+    def test_manual_handoff_writes_share_the_background_pipeline_lock(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        requests = [
+            ("/api/v1/handoff/publish", {"segmentIds": ["segment-1"]}),
+            ("/api/v1/handoff/publish/segment-1", None),
+            (
+                "/api/v1/handoff/revisions/package-1.r2/publish",
+                {"evidenceFingerprint": "a" * 64},
+            ),
+        ]
+        gui_api.PIPELINE_OPERATION_LOCK.acquire()
+        try:
+            for path, payload in requests:
+                with self.subTest(path=path):
+                    response = self.client.post(path, headers=headers, json=payload)
+                    self.assertEqual(409, response.status_code)
+                    self.assertEqual("pipeline_busy", response.json()["detail"]["code"])
+                    self.assertEqual("system", response.json()["detail"]["scope"])
+        finally:
+            gui_api.PIPELINE_OPERATION_LOCK.release()
 
     def test_revision_publish_requires_and_forwards_the_reviewed_fingerprint(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

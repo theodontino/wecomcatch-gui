@@ -7,26 +7,15 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: Binding(
-            get: { appModel.currentPage },
+            get: { appModel.currentPage.sidebarRoot },
             set: { appModel.currentPage = $0 ?? .overview }
         )) {
-            Section("主工作流") {
-                navItem(.overview)
-                navItem(.pipeline)
-                navItem(.sync)
-            }
-            Section("证据库") {
-                navItem(.conversations)
-                navItem(.handoff)
-                navItem(.packages)
-            }
-            Section("处理") {
-                navItem(.exceptions)
-                navItem(.summaries)
-            }
-            Section("系统") {
-                navItem(.settings)
-                navItem(.about)
+            Section {
+                ForEach(Page.visibleSidebarPages) { page in
+                    Label(page.sidebarTitle, systemImage: page.sidebarSystemImage)
+                        .tag(page)
+                        .accessibilityLabel(page.sidebarTitle)
+                }
             }
         }
         .listStyle(.sidebar)
@@ -47,12 +36,6 @@ struct SidebarView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-    }
-
-    @ViewBuilder
-    private func navItem(_ page: Page) -> some View {
-        Label(page.label, systemImage: page.systemImage)
-            .tag(page)
     }
 
     private var statusColor: Color {
@@ -111,9 +94,10 @@ struct MenuBarView: View {
 
             Divider()
             Button("打开主窗口") { focusMainWindow() }
-            Button("概览") { appModel.currentPage = .overview; focusMainWindow() }
+            Button("工作台") { appModel.currentPage = .overview; focusMainWindow() }
             Button("处理流水线") { appModel.currentPage = .pipeline; focusMainWindow() }
-            Button("异常中心") { appModel.currentPage = .exceptions; focusMainWindow() }
+            Button("会话证据") { appModel.currentPage = .conversations; focusMainWindow() }
+            Button("中转包") { appModel.currentPage = .handoff; focusMainWindow() }
             Divider()
             Button("退出 WCG") { NSApp.terminate(nil) }
                 .keyboardShortcut("q")

@@ -8,6 +8,8 @@ struct ExceptionsView: View {
     var notify: (String) -> Void
 
     @State private var data: ExceptionsResponse?
+    @State private var loading: Bool = true
+    @State private var loadError: String?
     @State private var activeCategory: String = "needs_human"
     @State private var activeScope: String = "active"
     @State private var query: String = ""
@@ -64,6 +66,25 @@ struct ExceptionsView: View {
                     description: "把确定性初筛、LLM 筛选和中转发布三类失败统一成四个分类。所有动作都可撤销；归档不会删除原始消息。"
                 )
 
+                if let loadError {
+                    CoreLoadFailureCard(
+                        title: data == nil ? "异常状态读取失败" : "异常状态刷新失败，继续显示上次确认内容",
+                        message: loadError
+                    ) {
+                        Task { await refresh() }
+                    }
+                }
+
+                if loading && data == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取异常状态…").foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(40)
+                }
+
+                if ExceptionsLoadPolicy.showsContent(hasConfirmedResponse: data != nil) {
                 // 工具条卡片
                 WCGCard {
                     VStack(alignment: .leading, spacing: 12) {
@@ -143,7 +164,10 @@ struct ExceptionsView: View {
                         .foregroundStyle(.secondary)
                 }
                 // 异常项列表
-                if filtered.isEmpty {
+                if ExceptionsLoadPolicy.showsEmptyState(
+                    hasConfirmedResponse: data != nil,
+                    itemCount: filtered.count
+                ) {
                     EmptyState(
                         title: "当前没有需要处理的项目",
                         body: emptyBody
@@ -163,6 +187,7 @@ struct ExceptionsView: View {
                             )
                         }
                     }
+                }
                 }
             }
             .padding(24)
@@ -218,6 +243,7 @@ struct ExceptionsView: View {
     }
 
     private func refresh() async {
+        await MainActor.run { loading = true }
         do {
             let response = try await appModel.apiClient.fetchExceptions(
                 category: activeCategory,
@@ -226,9 +252,13 @@ struct ExceptionsView: View {
             )
             await MainActor.run {
                 data = response
+                loadError = nil
+                loading = false
             }
         } catch {
             await MainActor.run {
+                loadError = error.localizedDescription
+                loading = false
                 notify(error.localizedDescription)
             }
         }
@@ -287,6 +317,16 @@ struct ExceptionsView: View {
             notify(error.localizedDescription)
         }
         await MainActor.run { busy = "" }
+    }
+}
+
+enum ExceptionsLoadPolicy {
+    static func showsContent(hasConfirmedResponse: Bool) -> Bool {
+        hasConfirmedResponse
+    }
+
+    static func showsEmptyState(hasConfirmedResponse: Bool, itemCount: Int) -> Bool {
+        hasConfirmedResponse && itemCount == 0
     }
 }
 

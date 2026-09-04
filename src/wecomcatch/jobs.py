@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -114,6 +115,25 @@ def archive_job_status(meta: dict = None) -> dict:
         _write_json(ACTIVE_JOB_PATH, meta)
         _write_json(JOBS_DIR / f"{meta['job_id']}.json", meta)
     return result
+
+
+def stop_archive_job(job_id: str) -> dict:
+    """Request termination of the exact active archive worker process group."""
+    meta = _read_json(ACTIVE_JOB_PATH)
+    if not meta or meta.get("job_id") != job_id:
+        raise RuntimeError("archive job is no longer active")
+    pid = meta.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        raise RuntimeError("archive job has no valid process identifier")
+    if not _pid_running(pid):
+        return {**archive_job_status(meta), "stop_requested": False}
+    try:
+        os.killpg(pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+    except (PermissionError, OSError) as error:
+        raise RuntimeError("archive job could not be stopped") from error
+    return {**archive_job_status(meta), "stop_requested": True}
 
 
 def unfinished_target_ids(meta: dict = None) -> list:

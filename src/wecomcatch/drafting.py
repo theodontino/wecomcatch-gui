@@ -35,6 +35,12 @@ class DraftOperationError(RuntimeError):
         self.retryable = retryable
 
 
+def _snapshot_failure_message(error: Exception, fallback: str) -> str:
+    if "Visible conversation table not found" in str(error):
+        return "企业微信消息会话列表当前不可见；请保持企微主窗口停在消息页后重试"
+    return fallback
+
+
 def draft_operation_settings(stored: dict = None) -> dict:
     raw = (stored if stored is not None else load_settings()).get("operations") or {}
     acknowledged = raw.get("draftAuthorizationVersion") == DRAFT_AUTHORIZATION_VERSION and bool(
@@ -115,17 +121,23 @@ def fill_conversation_draft(
             time.sleep(0.4)
         if live_row_index is None or use_current_selection:
             try:
-                payload = read_conversation_rows(
-                    applications,
-                    visible_only=use_current_selection,
-                    max_rows=None if use_current_selection else DRAFT_RECENT_CONVERSATION_LIMIT,
-                )
+                if use_current_selection:
+                    payload = read_conversation_rows(applications, visible_only=True)
+                else:
+                    payload = read_conversation_rows(
+                        applications,
+                        visible_only=False,
+                        max_rows=DRAFT_RECENT_CONVERSATION_LIMIT,
+                    )
             except RuntimeError as error:
                 raise DraftOperationError(
                     "conversation_snapshot_failed",
-                    "无法读取企微当前可见会话"
-                    if use_current_selection
-                    else "无法读取企微前 50 个会话",
+                    _snapshot_failure_message(
+                        error,
+                        "无法读取企微当前可见会话"
+                        if use_current_selection
+                        else "无法读取企微前 50 个会话",
+                    ),
                     retryable=True,
                 ) from error
             candidates = conversation_candidates_from_rows(payload)
@@ -160,12 +172,14 @@ def fill_conversation_draft(
                                 visible_only=False,
                                 max_rows=row_limit,
                             )
-                        except RuntimeError as expanded_error:
+                        except RuntimeError:
+                            if row_limit < DRAFT_EXPANDED_CONVERSATION_LIMIT:
+                                continue
                             raise DraftOperationError(
                                 "conversation_snapshot_failed",
                                 f"无法读取企微前 {row_limit} 个会话",
                                 retryable=True,
-                            ) from expanded_error
+                            ) from None
                         candidates = conversation_candidates_from_rows(payload)
                         try:
                             resolved = resolve_conversation_candidate(candidates, target)
@@ -176,18 +190,12 @@ def fill_conversation_draft(
                                     "conversation_identity_ambiguous",
                                     "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
                                 ) from expanded_error
-                            if row_limit == DRAFT_EXPANDED_CONVERSATION_LIMIT:
-                                raise DraftOperationError(
-                                    "conversation_not_available",
-                                    "当前前 250 个会话中仍未找到该会话；请在企微中手动打开后重试",
-                                    retryable=True,
-                                ) from expanded_error
                     if resolved is None:
                         raise DraftOperationError(
                             "conversation_not_available",
-                            "当前前 250 个会话中仍未找到该会话；请在企微中手动打开后重试",
+                            "企微前 250 个会话中仍未找到；请在企微中手动打开后重试",
                             retryable=True,
-                        ) from None
+                        ) from error
                 if resolved.get("identity_ambiguous"):
                     raise DraftOperationError(
                         "conversation_identity_ambiguous",
@@ -242,8 +250,9 @@ def match_recent_conversations(
     *,
     visible_only: bool = False,
     row_limit: int = None,
+    expand_as_needed: bool = False,
 ) -> dict:
-    """Match a draft group against one visible or bounded sidebar snapshot."""
+    """Match drafts against the visible area or a bounded sidebar prefix."""
     unique_ids = list(
         dict.fromkeys(str(value).strip() for value in conversation_ids if str(value).strip())
     )
@@ -252,6 +261,33 @@ def match_recent_conversations(
             "draft_batch_invalid",
             "待定位会话数量必须在 1 到 100 之间",
         )
+    if expand_as_needed:
+        last_error = None
+        last_result = None
+        for limit in (
+            DRAFT_RECENT_CONVERSATION_LIMIT,
+            DRAFT_EXTENDED_CONVERSATION_LIMIT,
+            DRAFT_EXPANDED_CONVERSATION_LIMIT,
+        ):
+            try:
+                last_result = match_recent_conversations(
+                    unique_ids,
+                    config=config,
+                    visible_only=False,
+                    row_limit=limit,
+                )
+            except DraftOperationError as error:
+                if error.code != "conversation_snapshot_failed":
+                    raise
+                last_error = error
+                continue
+            if not any(item.get("status") == "not_found" for item in last_result["matches"]):
+                return last_result
+        if last_result is not None:
+            return last_result
+        if last_error is not None:
+            raise last_error
+        raise AssertionError("unreachable")
     config = config or load_config()
     applications = config["application_names"]
     if visible_only:
@@ -290,9 +326,12 @@ def match_recent_conversations(
         except RuntimeError as error:
             raise DraftOperationError(
                 "conversation_snapshot_failed",
-                "无法读取企微当前可见会话"
-                if visible_only
-                else f"无法读取企微前 {bounded_limit} 个会话",
+                _snapshot_failure_message(
+                    error,
+                    "无法读取企微当前可见会话"
+                    if visible_only
+                    else f"无法读取企微前 {bounded_limit} 个会话",
+                ),
                 retryable=True,
             ) from error
 

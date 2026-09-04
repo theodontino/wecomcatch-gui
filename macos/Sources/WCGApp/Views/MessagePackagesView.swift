@@ -25,15 +25,19 @@ struct MessagePackagesView: View {
                     slim: true
                 )
 
-                if loading {
+                if let error {
+                    CoreLoadFailureCard(title: "候选包读取失败", message: error) {
+                        Task { await load() }
+                    }
+                }
+
+                if loading && data == nil {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("正在加载消息包…").foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(40)
-                } else if let error {
-                    EmptyState(title: "加载失败", body: error)
                 } else if let data {
                     // 批次信息条：契约版本 + 水位 + 包数
                     HStack(spacing: 16) {
@@ -68,7 +72,7 @@ struct MessagePackagesView: View {
     }
 
     private func load() async {
-        await MainActor.run { loading = true; error = nil }
+        await MainActor.run { loading = true }
         do {
             let response = try await appModel.apiClient.fetchMessagePackages(
                 afterWatermark: 0,
@@ -77,6 +81,7 @@ struct MessagePackagesView: View {
             )
             await MainActor.run {
                 data = response
+                error = nil
                 loading = false
             }
         } catch {

@@ -1,4 +1,5 @@
 import json
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -86,7 +87,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
-            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed) as run:
+            with patch.object(manager, "_run_cli_process", return_value=completed) as run:
                 task = manager.start_cli_task("sync-start", scan_mode="quick")
                 current = self._wait_until_finished(manager, task["id"])
 
@@ -103,7 +104,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
-            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed) as run:
+            with patch.object(manager, "_run_cli_process", return_value=completed) as run:
                 task = manager.start_cli_task("sync-start", restore_unread=True)
                 current = self._wait_until_finished(manager, task["id"])
 
@@ -160,7 +161,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
                 archive_status_interval_seconds=0.01,
             )
             with (
-                patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed),
+                patch.object(manager, "_run_cli_process", return_value=completed),
                 patch("wecomcatch.jobs.archive_job_status", side_effect=archive_status),
             ):
                 task = manager.start_cli_task("sync-start")
@@ -197,7 +198,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
                 archive_status_interval_seconds=0.001,
             )
             with (
-                patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed),
+                patch.object(manager, "_run_cli_process", return_value=completed),
                 patch(
                     "wecomcatch.jobs.archive_job_status",
                     side_effect=sqlite3.DatabaseError("synthetic database lock"),
@@ -278,7 +279,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
                 archive_status_interval_seconds=0.01,
             )
             with (
-                patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed),
+                patch.object(manager, "_run_cli_process", return_value=completed),
                 patch("wecomcatch.jobs.archive_job_status", return_value=final_status),
             ):
                 task = manager.start_cli_task("sync-start")
@@ -315,7 +316,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
                 args=[], returncode=0, stdout='{"result":"complete"}', stderr=""
             )
 
-            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed):
+            with patch.object(manager, "_run_cli_process", return_value=completed):
                 task = manager.start_cli_task("export")
                 self._wait_until_finished(manager, task["id"])
 
@@ -330,7 +331,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
             completed = subprocess.CompletedProcess(
                 args=[], returncode=1, stdout="", stderr=private_stderr
             )
-            with patch("wecomcatch.gui_tasks.subprocess.run", return_value=completed):
+            with patch.object(manager, "_run_cli_process", return_value=completed):
                 task = manager.start_cli_task("sync-start")
                 current = self._wait_until_finished(manager, task["id"])
 
@@ -371,6 +372,211 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
             persisted = json.loads((storage_dir / f"{task_id}.json").read_text(encoding="utf-8"))
             self.assertNotIn("result", persisted)
             self.assertNotIn("private-conversation", json.dumps(persisted))
+
+    def test_pipeline_task_stops_at_checkpoint_and_persists_safe_counts(self):
+        checkpoint_entered = threading.Event()
+        allow_checkpoint = threading.Event()
+
+        def runner(_limit):
+            checkpoint_entered.set()
+            allow_checkpoint.wait(timeout=1)
+            return {
+                "completedDelta": 1,
+                "attentionDelta": 1,
+                "remainingCount": 4,
+                "readyCount": 2,
+                "hasMore": True,
+                "progressToken": "checkpoint-1",
+                "runId": "run-synthetic",
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            storage_dir = Path(directory) / "gui-tasks"
+            operation_lock = threading.Lock()
+            manager = GuiTaskManager(storage_dir=storage_dir)
+            task = manager.start_pipeline_task(
+                "triage-publish",
+                runner,
+                operation_lock=operation_lock,
+                continuous=True,
+            )
+            self.assertTrue(checkpoint_entered.wait(timeout=1))
+            stopping = manager.stop_task(task["id"])
+            self.assertTrue(stopping["stopRequested"])
+            allow_checkpoint.set()
+            finished = self._wait_until_finished(manager, task["id"])
+            recovered = GuiTaskManager(storage_dir=storage_dir)
+            persisted = next(item for item in recovered.snapshot() if item["id"] == task["id"])
+
+        self.assertEqual("stopped", finished["status"])
+        self.assertEqual(1, finished["completedCount"])
+        self.assertEqual(1, finished["attentionCount"])
+        self.assertEqual(4, finished["remainingCount"])
+        self.assertFalse(finished["stopRequested"])
+        self.assertTrue(finished["restartable"])
+        self.assertEqual(1, persisted["completedCount"])
+        self.assertNotIn("result", persisted)
+        self.assertTrue(operation_lock.acquire(blocking=False))
+        operation_lock.release()
+
+    def test_bounded_triage_pipeline_honors_limit_across_checkpoints(self):
+        checkpoint_limits = []
+        completed = 0
+
+        def runner(checkpoint_limit):
+            nonlocal completed
+            checkpoint_limits.append(checkpoint_limit)
+            completed += checkpoint_limit
+            return {
+                "completedDelta": checkpoint_limit,
+                "remainingCount": 20 - completed,
+                "readyCount": 0,
+                "hasMore": True,
+                "progressToken": f"checkpoint-{completed}",
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            task = manager.start_pipeline_task(
+                "triage-publish",
+                runner,
+                operation_lock=threading.Lock(),
+                continuous=False,
+                limit=7,
+            )
+            finished = self._wait_until_finished(manager, task["id"])
+
+        self.assertEqual([5, 2], checkpoint_limits)
+        self.assertEqual("complete", finished["status"])
+        self.assertEqual(7, finished["completedCount"])
+        self.assertEqual(100, finished["progress"])
+        self.assertEqual(13, finished["remainingCount"])
+
+    def test_restarted_pipeline_is_interrupted_without_automatic_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage_dir = Path(directory) / "gui-tasks"
+            storage_dir.mkdir(parents=True)
+            task_id = "task-00000000-0000-0000-0000-000000000004"
+            task_path = storage_dir / f"{task_id}.json"
+            task_path.write_text(
+                json.dumps(
+                    {
+                        "id": task_id,
+                        "command": "triage-publish",
+                        "status": "running",
+                        "phase": "semantic_triage",
+                        "progress": None,
+                        "startedAt": "2026-09-04T00:00:00+00:00",
+                        "completedCount": 6,
+                        "remainingCount": 11,
+                        "readyCount": 2,
+                        "publishedCount": 3,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            recovered = GuiTaskManager(storage_dir=storage_dir).snapshot()[0]
+            persisted = json.loads(task_path.read_text(encoding="utf-8"))
+
+        self.assertEqual("interrupted", recovered["status"])
+        self.assertEqual("backend_restarted", recovered["errorCode"])
+        self.assertTrue(recovered["restartable"])
+        self.assertEqual(6, recovered["completedCount"])
+        self.assertEqual(11, recovered["remainingCount"])
+        self.assertEqual("interrupted", persisted["status"])
+
+    def test_stop_interrupts_blocking_cli_subprocess(self):
+        process_started = threading.Event()
+        interrupted = threading.Event()
+
+        class FakeProcess:
+            pid = 4321
+            returncode = None
+
+            def communicate(self, timeout):
+                if not interrupted.is_set():
+                    raise subprocess.TimeoutExpired(["synthetic"], timeout)
+                self.returncode = -signal.SIGINT
+                return "", ""
+
+            def terminate(self):
+                interrupted.set()
+
+        def start_process(*_args, **_kwargs):
+            process_started.set()
+            return FakeProcess()
+
+        def interrupt_process(pid, sent_signal):
+            self.assertEqual(4321, pid)
+            self.assertEqual(signal.SIGINT, sent_signal)
+            interrupted.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            with (
+                patch("wecomcatch.gui_tasks.subprocess.Popen", side_effect=start_process),
+                patch("wecomcatch.gui_tasks.os.killpg", side_effect=interrupt_process) as killpg,
+            ):
+                task = manager.start_cli_task("export")
+                self.assertTrue(process_started.wait(timeout=1))
+                manager.stop_task(task["id"])
+                finished = self._wait_until_finished(manager, task["id"])
+
+        self.assertEqual("stopped", finished["status"])
+        self.assertEqual("teacher_requested", finished["stopReason"])
+        killpg.assert_called_once_with(4321, signal.SIGINT)
+
+    def test_stop_signals_running_archive_worker_and_waits_for_exit(self):
+        stop_signaled = threading.Event()
+        archive_job = {
+            "job_id": "archive-fictional-stop",
+            "job_status": "running",
+            "target_count": 1,
+            "batch": {"status": "running", "task_count": 1, "completed": 0},
+        }
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps({"job": archive_job}),
+            stderr="",
+        )
+
+        def archive_status():
+            if stop_signaled.is_set():
+                return {**archive_job, "job_status": "exited"}
+            return archive_job
+
+        def stop_archive(job_id):
+            self.assertEqual("archive-fictional-stop", job_id)
+            stop_signaled.set()
+            return {**archive_job, "stop_requested": True}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(
+                storage_dir=Path(directory) / "gui-tasks",
+                archive_status_interval_seconds=0.01,
+            )
+            with (
+                patch.object(manager, "_run_cli_process", return_value=completed),
+                patch("wecomcatch.jobs.archive_job_status", side_effect=archive_status),
+                patch("wecomcatch.jobs.stop_archive_job", side_effect=stop_archive) as stop,
+            ):
+                task = manager.start_cli_task("sync-start")
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    running = next(
+                        item for item in manager.snapshot() if item["id"] == task["id"]
+                    )
+                    if running.get("jobId") == "archive-fictional-stop":
+                        break
+                    time.sleep(0.01)
+                manager.stop_task(task["id"])
+                finished = self._wait_until_finished(manager, task["id"])
+
+        self.assertEqual("stopped", finished["status"])
+        self.assertTrue(stop_signaled.is_set())
+        stop.assert_called_once_with("archive-fictional-stop")
 
     @staticmethod
     def _wait_until_finished(manager, task_id):

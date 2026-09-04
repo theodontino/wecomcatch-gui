@@ -1715,7 +1715,8 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
         parameters = tuple(ordered)
     with connect_gui() as connection:
         rows = connection.execute(
-            "SELECT id, source_id, conversation_id, conversation_title, status, updated_at "
+            "SELECT id, source_id, conversation_id, conversation_title, status, "
+            "deferred_at, trashed_at, updated_at "
             f"FROM triage_segments{where} ORDER BY updated_at DESC",
             parameters,
         ).fetchall()
@@ -1726,6 +1727,8 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
             "conversationId": row["conversation_id"],
             "conversationTitle": row["conversation_title"],
             "status": row["status"],
+            "deferredAt": row["deferred_at"],
+            "trashedAt": row["trashed_at"],
             "updatedAt": row["updated_at"],
         }
         for row in rows
@@ -2177,14 +2180,25 @@ def batch_update_triage_status(segment_ids: list[str], status: str, reason_code:
     return {"updated": int(count_row["cnt"]), "status": status, "reasonCode": reason_code}
 
 
-def triage_incomplete_summary(source_id: str = "") -> dict:
-    """Return per-status counts for the triage pipeline overview."""
+def triage_incomplete_summary(source_id: str = "", *, active_only: bool = False) -> dict:
+    """Return per-status counts for the triage pipeline overview.
+
+    Deferred and trashed rows remain queryable history, but they are not active
+    pipeline work. Progress and completion callers use ``active_only=True`` so
+    a teacher pause cannot leave the pipeline looking permanently busy.
+    """
     initialize_gui_database()
-    source_clause = "WHERE source_id=?" if source_id else ""
-    params = (source_id,) if source_id else ()
+    conditions = []
+    params: list = []
+    if source_id:
+        conditions.append("source_id=?")
+        params.append(source_id)
+    if active_only:
+        conditions.extend(("deferred_at IS NULL", "trashed_at IS NULL"))
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
     with connect_gui() as connection:
         rows = connection.execute(
-            f"SELECT status, COUNT(*) AS cnt FROM triage_segments {source_clause} GROUP BY status",
+            f"SELECT status, COUNT(*) AS cnt FROM triage_segments {where} GROUP BY status",
             params,
         ).fetchall()
     counts = {row["status"]: row["cnt"] for row in rows}

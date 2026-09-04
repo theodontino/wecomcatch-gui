@@ -19,6 +19,7 @@ _STATUS_MAP = {
     "cancelled": "stopped",
     "canceled": "stopped",
     "recovering": "recovering",
+    "interrupted": "partial",
     "unavailable": "unavailable",
     "idle": "idle",
 }

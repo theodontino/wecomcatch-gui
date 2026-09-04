@@ -9,6 +9,62 @@ from wecomcatch import gui_database
 
 
 class GuiDatabaseTest(unittest.TestCase):
+    def test_active_pipeline_counts_exclude_deferred_and_trashed_rows(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
+            gui_database.initialize_gui_database()
+            rows = []
+            for segment_id, status in (
+                ("pending-active", "pending_triage"),
+                ("pending-deferred", "pending_triage"),
+                ("ready-active", "ready_delivery"),
+                ("ready-trashed", "ready_delivery"),
+            ):
+                rows.append(
+                    (
+                        segment_id,
+                        "source-1",
+                        1,
+                        segment_id,
+                        "合成会话",
+                        "[]",
+                        f"fingerprint-{segment_id}",
+                        "student_related",
+                        status,
+                        "[]",
+                        "test",
+                        "2026-09-04T00:00:00+00:00",
+                        "2026-09-04T00:00:00+00:00",
+                    )
+                )
+            with gui_database.connect_gui() as connection:
+                connection.executemany(
+                    """INSERT INTO triage_segments
+                       (id, source_id, source_watermark, conversation_id,
+                        conversation_title, message_ids_json, fingerprint, decision,
+                        status, reason_codes_json, classifier, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+                connection.execute(
+                    "UPDATE triage_segments SET deferred_at=? WHERE id='pending-deferred'",
+                    ("2026-09-04T00:01:00+00:00",),
+                )
+                connection.execute(
+                    "UPDATE triage_segments SET trashed_at=? WHERE id='ready-trashed'",
+                    ("2026-09-04T00:01:00+00:00",),
+                )
+
+            all_counts = gui_database.triage_incomplete_summary("source-1")
+            active_counts = gui_database.triage_incomplete_summary("source-1", active_only=True)
+
+            self.assertEqual(2, all_counts["pendingTriage"])
+            self.assertEqual(2, all_counts["readyDelivery"])
+            self.assertEqual(1, active_counts["pendingTriage"])
+            self.assertEqual(1, active_counts["readyDelivery"])
+
     def test_direction_invalidation_uses_all_inputs_and_preserves_published_segments(self):
         with (
             tempfile.TemporaryDirectory() as directory,
