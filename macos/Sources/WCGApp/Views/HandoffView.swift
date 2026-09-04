@@ -17,6 +17,24 @@ struct HandoffView: View {
     @State private var detailReference: HandoffConversationReference?
     @State private var loadError: String?
 
+    private var snapshotWritable: Bool {
+        HandoffSnapshotPolicy.isWritable(
+            hasConfirmedSnapshot: data != nil,
+            isLoading: loading,
+            errorMessage: loadError
+        )
+    }
+
+    private var publishableReadyIDs: [String] {
+        HandoffSnapshotPolicy.publishableReadyIDs(
+            data?.readyItems.map(\.id) ?? [],
+            hasConfirmedSnapshot: data != nil,
+            isLoading: loading,
+            errorMessage: loadError,
+            limit: 200
+        )
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -37,7 +55,9 @@ struct HandoffView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(publishing || publishingId != nil || readyCount == 0)
+                        .disabled(
+                            !snapshotWritable || publishing || publishingId != nil || readyCount == 0
+                        )
                     )
                 )
 
@@ -108,6 +128,7 @@ struct HandoffView: View {
                         items: data.readyItems,
                         publishingId: publishingId,
                         publishing: publishing,
+                        mutationsEnabled: snapshotWritable,
                         onPublish: { id in
                             Task { await publishOne(id: id) }
                         },
@@ -157,6 +178,7 @@ struct HandoffView: View {
                             .font(.caption)
                     }
                     .toggleStyle(.checkbox)
+                    .disabled(!snapshotWritable)
 
                     Spacer()
 
@@ -170,7 +192,8 @@ struct HandoffView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(
-                        !(data.revisionCapabilityReady ?? false)
+                        !snapshotWritable
+                            || !(data.revisionCapabilityReady ?? false)
                             || selectedRevisionIDs.isEmpty
                             || publishing
                             || publishingId != nil
@@ -187,6 +210,7 @@ struct HandoffView: View {
                     capabilityReady: data.revisionCapabilityReady ?? false,
                     publishingId: publishingId,
                     publishing: publishing,
+                    mutationsEnabled: snapshotWritable,
                     selectedIDs: selectedRevisionIDs,
                     onPublish: { candidate in
                         Task { await publishRevision(candidate) }
@@ -271,10 +295,14 @@ struct HandoffView: View {
 
     /// 批量发布全部就绪片段
     private func publishAll() async {
-        guard !publishing, publishingId == nil else { return }
+        let readyIDs = publishableReadyIDs
+        guard snapshotWritable, !publishing, publishingId == nil, !readyIDs.isEmpty else { return }
         await MainActor.run { publishing = true }
         do {
-            let result = try await appModel.apiClient.publishHandoff(segmentIds: [], limit: 200)
+            let result = try await appModel.apiClient.publishHandoff(
+                segmentIds: readyIDs,
+                limit: readyIDs.count
+            )
             var message = "已发布 \(result.published) 项"
             if result.duplicates > 0 { message += "，跳过重复 \(result.duplicates) 项" }
             if result.failed > 0 { message += "，失败 \(result.failed) 项" }
@@ -288,7 +316,7 @@ struct HandoffView: View {
 
     /// 发布单条片段
     private func publishOne(id: String) async {
-        guard !publishing, publishingId == nil else { return }
+        guard snapshotWritable, !publishing, publishingId == nil else { return }
         await MainActor.run { publishingId = id }
         do {
             let result = try await appModel.apiClient.publishHandoffSegment(segmentId: id)
@@ -302,7 +330,7 @@ struct HandoffView: View {
 
     /// 发布修订包
     private func publishRevision(_ candidate: HandoffRevisionCandidate) async {
-        guard !publishing, publishingId == nil else { return }
+        guard snapshotWritable, !publishing, publishingId == nil else { return }
         let packageId = candidate.packageId
         let fingerprint = candidate.evidenceFingerprint ?? ""
         await MainActor.run { publishingId = packageId }
@@ -321,7 +349,7 @@ struct HandoffView: View {
 
     /// 按用户明确勾选的修订逐条确认发布；单条失败会隔离，其余项继续。
     private func publishSelectedRevisions() async {
-        guard !publishing, publishingId == nil, let data else { return }
+        guard snapshotWritable, !publishing, publishingId == nil, let data else { return }
         let candidates = data.revisionCandidates.filter { selectedRevisionIDs.contains($0.packageId) }
         guard !candidates.isEmpty, data.revisionCapabilityReady ?? false else { return }
 
@@ -383,6 +411,33 @@ struct HandoffView: View {
     }
 }
 
+enum HandoffSnapshotPolicy {
+    static func isWritable(
+        hasConfirmedSnapshot: Bool,
+        isLoading: Bool,
+        errorMessage: String?
+    ) -> Bool {
+        hasConfirmedSnapshot
+            && !isLoading
+            && (errorMessage?.isEmpty ?? true)
+    }
+
+    static func publishableReadyIDs(
+        _ ids: [String],
+        hasConfirmedSnapshot: Bool,
+        isLoading: Bool,
+        errorMessage: String?,
+        limit: Int
+    ) -> [String] {
+        guard isWritable(
+            hasConfirmedSnapshot: hasConfirmedSnapshot,
+            isLoading: isLoading,
+            errorMessage: errorMessage
+        ) else { return [] }
+        return Array(ids.prefix(max(0, limit)))
+    }
+}
+
 private struct HandoffConversationReference: Identifiable {
     let id: String
     let title: String
@@ -401,6 +456,7 @@ private struct ReadyItemsTable: View {
     let items: [HandoffReadyItem]
     let publishingId: String?
     let publishing: Bool
+    let mutationsEnabled: Bool
     let onPublish: (String) -> Void
     let onViewConversation: (HandoffReadyItem) -> Void
 
@@ -464,7 +520,7 @@ private struct ReadyItemsTable: View {
                         .font(.caption)
                 }
                 .buttonStyle(.bordered)
-                .disabled(publishing || publishingId != nil)
+                .disabled(!mutationsEnabled || publishing || publishingId != nil)
             }
             .frame(width: 160, alignment: .trailing)
         }
@@ -485,6 +541,7 @@ private struct RevisionTable: View {
     let capabilityReady: Bool
     let publishingId: String?
     let publishing: Bool
+    let mutationsEnabled: Bool
     let selectedIDs: Set<String>
     let onPublish: (HandoffRevisionCandidate) -> Void
     let onToggleSelection: (String, Bool) -> Void
@@ -520,6 +577,7 @@ private struct RevisionTable: View {
             .toggleStyle(.checkbox)
             .labelsHidden()
             .frame(width: 22)
+            .disabled(!mutationsEnabled)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
@@ -554,7 +612,9 @@ private struct RevisionTable: View {
                         .font(.caption)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!capabilityReady || publishing || publishingId != nil)
+                .disabled(
+                    !mutationsEnabled || !capabilityReady || publishing || publishingId != nil
+                )
             }
             .frame(width: 115, alignment: .trailing)
         }

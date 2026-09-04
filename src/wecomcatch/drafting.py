@@ -98,6 +98,11 @@ def fill_conversation_draft(
         raise DraftOperationError("conversation_filtered", "已排除的会话不能填入草稿")
     if not target["title"].strip():
         raise DraftOperationError("conversation_identity_missing", "会话标题不可用")
+    if target.get("identity_ambiguous") and not use_current_selection:
+        raise DraftOperationError(
+            "conversation_identity_ambiguous",
+            "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+        )
 
     config = config or load_config()
     applications = config["application_names"]
@@ -119,6 +124,51 @@ def fill_conversation_draft(
             ) from error
         if window_state and window_state["changed"]:
             time.sleep(0.4)
+        if live_row_index is not None and not use_current_selection:
+            live_row_index = int(live_row_index)
+            if not 0 <= live_row_index < DRAFT_EXPANDED_CONVERSATION_LIMIT:
+                raise DraftOperationError(
+                    "conversation_not_available",
+                    "会话位置超出当前前 250 个会话范围；请重新定位或手动打开",
+                    retryable=True,
+                )
+            live_scope_limit = DRAFT_RECENT_CONVERSATION_LIMIT
+            if live_row_index >= DRAFT_EXTENDED_CONVERSATION_LIMIT:
+                live_scope_limit = DRAFT_EXPANDED_CONVERSATION_LIMIT
+            elif live_row_index >= DRAFT_RECENT_CONVERSATION_LIMIT:
+                live_scope_limit = DRAFT_EXTENDED_CONVERSATION_LIMIT
+            try:
+                payload = read_conversation_rows(
+                    applications,
+                    visible_only=False,
+                    max_rows=live_scope_limit,
+                )
+            except RuntimeError as error:
+                raise DraftOperationError(
+                    "conversation_snapshot_failed",
+                    f"无法读取企微前 {live_scope_limit} 个会话",
+                    retryable=True,
+                ) from error
+            candidates = conversation_candidates_from_rows(payload)
+            if len(_same_title_candidates(candidates, target)) > 1:
+                raise DraftOperationError(
+                    "conversation_identity_ambiguous",
+                    "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                )
+            try:
+                current_candidate = resolve_conversation_candidate(candidates, target)
+            except RuntimeError as error:
+                raise DraftOperationError(
+                    "conversation_changed",
+                    f"当前前 {live_scope_limit} 个会话已发生变化；请重新定位或手动打开后重试",
+                    retryable=True,
+                ) from error
+            if int(current_candidate["row_index"]) != live_row_index:
+                raise DraftOperationError(
+                    "conversation_changed",
+                    f"当前前 {live_scope_limit} 个会话已发生变化；请重新定位或手动打开后重试",
+                    retryable=True,
+                )
         if live_row_index is None or use_current_selection:
             try:
                 if use_current_selection:
@@ -153,6 +203,11 @@ def fill_conversation_draft(
                         retryable=True,
                     ) from error
             else:
+                if len(_same_title_candidates(candidates, target)) > 1:
+                    raise DraftOperationError(
+                        "conversation_identity_ambiguous",
+                        "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                    )
                 try:
                     resolved = resolve_conversation_candidate(candidates, target)
                 except RuntimeError as error:
@@ -181,6 +236,11 @@ def fill_conversation_draft(
                                 retryable=True,
                             ) from None
                         candidates = conversation_candidates_from_rows(payload)
+                        if len(_same_title_candidates(candidates, target)) > 1:
+                            raise DraftOperationError(
+                                "conversation_identity_ambiguous",
+                                "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
+                            ) from error
                         try:
                             resolved = resolve_conversation_candidate(candidates, target)
                             break
@@ -202,7 +262,6 @@ def fill_conversation_draft(
                         "存在同名会话；请先在企微手动打开目标会话，再使用当前会话校验",
                     )
                 live_row_index = int(resolved["row_index"])
-                live_expected_subtitle = resolved.get("subtitle")
         if not use_current_selection:
             if not 0 <= int(live_row_index) < DRAFT_EXPANDED_CONVERSATION_LIMIT:
                 raise DraftOperationError(
@@ -215,7 +274,7 @@ def fill_conversation_draft(
                     int(live_row_index),
                     applications,
                     expected_title=target["title"],
-                    expected_subtitle=live_expected_subtitle,
+                    expected_subtitle=None,
                 )
             except RuntimeError as error:
                 live_scope_limit = DRAFT_RECENT_CONVERSATION_LIMIT
@@ -239,7 +298,7 @@ def fill_conversation_draft(
         "draftLength": result["draft_length"],
         "targetVerified": False,
         "teacherVerificationRequired": True,
-        "messageSent": False,
+        "messageSent": result["message_sent"],
         "authorizationVersion": DRAFT_AUTHORIZATION_VERSION,
     }
 
@@ -343,28 +402,24 @@ def match_recent_conversations(
         except ValueError:
             matches.append({"conversationId": conversation_id, "status": "not_found"})
             continue
+        if target.get("is_filtered"):
+            matches.append({"conversationId": conversation_id, "status": "not_found"})
+            continue
+        if target.get("identity_ambiguous") or len(_same_title_candidates(candidates, target)) > 1:
+            matches.append({"conversationId": conversation_id, "status": "ambiguous"})
+            continue
         try:
             candidate = resolve_conversation_candidate(candidates, target)
         except RuntimeError as error:
             status = "ambiguous" if "ambiguous" in str(error).casefold() else "not_found"
             matches.append({"conversationId": conversation_id, "status": status})
             continue
-        normalized_title = " ".join(str(candidate.get("title") or "").split()).casefold()
-        same_title = [
-            item
-            for item in candidates
-            if " ".join(str(item.get("title") or "").split()).casefold() == normalized_title
-        ]
-        expected_subtitle = candidate.get("subtitle") if len(same_title) > 1 else None
-        if len(same_title) > 1 and not expected_subtitle:
-            matches.append({"conversationId": conversation_id, "status": "ambiguous"})
-            continue
         matches.append(
             {
                 "conversationId": conversation_id,
                 "status": "ready",
                 "rowIndex": int(candidate["row_index"]),
-                "expectedSubtitle": expected_subtitle,
+                "expectedSubtitle": None,
             }
         )
     return {
@@ -415,6 +470,14 @@ def fill_current_composer(text: str, expected_title: str, application_names: lis
             code,
             messages.get(code, "未能安全填入企微草稿"),
             retryable=code in {"composer_not_found", "conversation_mismatch"},
+        )
+    if (
+        payload.get("message_sent") is not False
+        or payload.get("send_action_available") is not False
+    ):
+        raise DraftOperationError(
+            "draft_helper_unsafe_result",
+            "草稿操作器未能明确证明消息保持未发送，已停止操作",
         )
     return payload
 

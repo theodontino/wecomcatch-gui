@@ -12,7 +12,11 @@ make release-check RELEASE_RECORD=docs/release-evidence/0.8.0-beta.1.md
 make release-check RELEASE_RECORD=docs/release-evidence/0.8.0.md
 ```
 
-该目标运行 lint、Python tests、privacy、Swift tests、`.app` 构建与签名检查、隔离 API-only backend 烟测、协议 snapshot/conformance，并在最后按版本口径验证发布记录。记录尚未完成时，最后一步应失败；这表示版本还不能发布，不表示自动测试失败。烟测使用临时 loopback 端口和 `/private/tmp` 下的临时数据库/exchange 目录，不终止或复用正在运行的 WCG。
+该目标运行 lint、Python tests、privacy、Swift tests、假企微安全烟测、`.app` 构建与签名检查、隔离 API-only backend 烟测、协议 snapshot/conformance，并在最后按版本口径验证发布记录。记录尚未完成时，最后一步应失败；这表示版本还不能发布，不表示自动测试失败。烟测使用临时 loopback 端口和 `/private/tmp` 下的临时数据库/exchange 目录，不终止或复用正在运行的 WCG。
+
+记录必须包含实际参与验证的 Student Track 与协议仓完整提交。checker 会核对两个相邻 checkout
+干净且与记录一致，并要求证据文件名、版本、tag/HEAD 和构建出的 App 指向同一候选。正式候选
+须显式设置 `CODESIGN_IDENTITY`，并在记录中填写实际 `Signing Team ID`；ad-hoc App 只能用于 beta。
 
 beta 允许把尚未完成的真实使用项目原样留空，并只能标记为 prerelease；正式版必须全部签收。
 release checker 按版本号中的连字符识别 prerelease，并要求 beta 记录显式写

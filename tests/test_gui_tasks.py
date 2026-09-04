@@ -419,6 +419,68 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
         self.assertTrue(operation_lock.acquire(blocking=False))
         operation_lock.release()
 
+    def test_pipeline_task_does_not_start_when_initial_checkpoint_cannot_persist(self):
+        runner_calls = 0
+
+        def runner(_limit):
+            nonlocal runner_calls
+            runner_calls += 1
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            operation_lock = threading.Lock()
+            with patch.object(manager, "_persist_task_locked", return_value=False):
+                with self.assertRaisesRegex(ValueError, "task_checkpoint_persist_failed"):
+                    manager.start_pipeline_task(
+                        "triage-publish",
+                        runner,
+                        operation_lock=operation_lock,
+                    )
+
+        self.assertEqual(0, runner_calls)
+        self.assertEqual([], manager.snapshot())
+        self.assertTrue(operation_lock.acquire(blocking=False))
+        operation_lock.release()
+
+    def test_pipeline_stops_if_a_completed_checkpoint_cannot_persist(self):
+        runner_calls = 0
+
+        def runner(_limit):
+            nonlocal runner_calls
+            runner_calls += 1
+            return {
+                "completedDelta": 1,
+                "remainingCount": 3,
+                "readyCount": 1,
+                "hasMore": True,
+                "progressToken": "checkpoint-1",
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = GuiTaskManager(storage_dir=Path(directory) / "gui-tasks")
+            operation_lock = threading.Lock()
+            with patch.object(
+                manager,
+                "_persist_task_locked",
+                side_effect=[True, True, False],
+            ):
+                task = manager.start_pipeline_task(
+                    "triage-publish",
+                    runner,
+                    operation_lock=operation_lock,
+                    continuous=True,
+                )
+                finished = self._wait_until_finished(manager, task["id"])
+
+        self.assertEqual(1, runner_calls)
+        self.assertEqual("failed", finished["status"])
+        self.assertEqual("task_checkpoint_persist_failed", finished["errorCode"])
+        self.assertFalse(finished["restartable"])
+        self.assertEqual(1, finished["completedCount"])
+        self.assertTrue(operation_lock.acquire(blocking=False))
+        operation_lock.release()
+
     def test_bounded_triage_pipeline_honors_limit_across_checkpoints(self):
         checkpoint_limits = []
         completed = 0
@@ -565,9 +627,7 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
                 task = manager.start_cli_task("sync-start")
                 deadline = time.monotonic() + 1
                 while time.monotonic() < deadline:
-                    running = next(
-                        item for item in manager.snapshot() if item["id"] == task["id"]
-                    )
+                    running = next(item for item in manager.snapshot() if item["id"] == task["id"])
                     if running.get("jobId") == "archive-fictional-stop":
                         break
                     time.sleep(0.01)

@@ -100,17 +100,26 @@ jobs:
         run: swift test --package-path macos
 
       - name: Build the macOS app
+        env:
+          CODESIGN_IDENTITY: '-'
         run: |
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           ./macos/scripts/build_app.sh
 
       - name: Run packaged-app smoke
-        run: build/venv/bin/python scripts/smoke_packaged_app.py build/wcg-app/WCGApp.app
+        run: >-
+          build/venv/bin/python scripts/smoke_packaged_app.py
+          build/wcg-app/WCGApp.app
+          --expected-version "${{ steps.release_meta.outputs.version }}"
 
       - name: Validate release evidence
         env:
           EVIDENCE_PATH: ${{ steps.release_meta.outputs.evidence_path }}
-        run: build/venv/bin/python scripts/check_release_record.py "$EVIDENCE_PATH"
+        run: >-
+          build/venv/bin/python scripts/check_release_record.py "$EVIDENCE_PATH"
+          --project-root .
+          --app build/wcg-app/WCGApp.app
+          --skip-cross-repo
 
       - name: Create app archive
         id: archive

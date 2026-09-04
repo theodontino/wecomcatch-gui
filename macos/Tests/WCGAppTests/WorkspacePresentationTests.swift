@@ -95,6 +95,43 @@ final class WorkspacePresentationTests: XCTestCase {
         )
     }
 
+    func testStaleHandoffSnapshotIsReadOnlyAndPublishesOnlyVisibleReadyIDs() {
+        XCTAssertFalse(
+            HandoffSnapshotPolicy.isWritable(
+                hasConfirmedSnapshot: true,
+                isLoading: false,
+                errorMessage: "刷新失败"
+            )
+        )
+        XCTAssertEqual(
+            HandoffSnapshotPolicy.publishableReadyIDs(
+                ["ready-a", "ready-b"],
+                hasConfirmedSnapshot: true,
+                isLoading: false,
+                errorMessage: "刷新失败",
+                limit: 200
+            ),
+            []
+        )
+        XCTAssertTrue(
+            HandoffSnapshotPolicy.isWritable(
+                hasConfirmedSnapshot: true,
+                isLoading: false,
+                errorMessage: nil
+            )
+        )
+        XCTAssertEqual(
+            HandoffSnapshotPolicy.publishableReadyIDs(
+                ["ready-a", "ready-b", "ready-c"],
+                hasConfirmedSnapshot: true,
+                isLoading: false,
+                errorMessage: nil,
+                limit: 2
+            ),
+            ["ready-a", "ready-b"]
+        )
+    }
+
     private func task(_ json: String) throws -> TaskInfo {
         try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
     }

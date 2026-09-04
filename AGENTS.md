@@ -156,7 +156,7 @@ pre-commit 钩子（`.pre-commit-config.yaml`，安装 `make hooks`）每次 com
 - 新增 `pyproject.toml` 中的 dev 依赖前，在本节追加该依赖的用途；不要悄悄 `pip install` 一个工具就进 commit。
 - `pyproject.toml` 的 `app` extra 只包含 PyInstaller，用于把 API-only FastAPI 后端放入 SwiftUI `.app`；普通运行和测试不依赖它。
 - 新检查先放进 `make ci-local` 验证收益、稳定后再考虑晋升到 CI 或 pre-commit；默认单检查 < 30s。
-- `make release-check` 是发布专用重型闸门：在 `ci-local` 之外运行 Swift tests、一次 `.app` 构建、跨仓协议 conformance，并要求版本化人工使用记录已签收；不得放入日常 CI 或 pre-commit。
+- `make release-check` 是发布专用重型闸门：在 `ci-local` 之外运行 Swift tests、假企微安全烟测、一次 `.app` 构建、跨仓协议 conformance，并把证据绑定到实际 tag、产品 checkout 与制品。beta 可显式保留 `Manual acceptance: pending`，正式版必须完成版本化人工使用签收；不得放入日常 CI 或 pre-commit。
 - 修改本节列出的任何文件（CI / pre-commit / Makefile / privacy 脚本）时，同步检查本节是否需要更新；**不允许**文档与代码漂移。
 
 ## 发布前闸门

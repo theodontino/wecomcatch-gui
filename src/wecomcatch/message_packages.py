@@ -24,6 +24,14 @@ MAX_MESSAGES_PER_SEGMENT = 80
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
+class MessagePackageError(ValueError):
+    """A saved archive package cannot be rebuilt for a safe, item-scoped reason."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 @contextmanager
 def _connect_archive():
     connection = sqlite3.connect(DATABASE_PATH)
@@ -91,7 +99,12 @@ def list_candidate_message_packages(
                        m.message_type, m.content, m.confidence, m.sequence_order,
                        m.created_at
                 FROM messages m
-                WHERE m.rowid>? {conversation_clause}
+                WHERE m.rowid>?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversation_current_state filtered
+                      WHERE filtered.id=m.conversation_id AND filtered.is_filtered!=0
+                  )
+                  {conversation_clause}
                 ORDER BY m.rowid
                 LIMIT ?""",
             parameters,
@@ -101,7 +114,7 @@ def list_candidate_message_packages(
         if conversation_ids:
             placeholders = ",".join("?" for _item in conversation_ids)
             state_rows = connection.execute(
-                f"""SELECT id, title, archive_status, message_count
+                f"""SELECT id, title, archive_status, message_count, is_filtered
                      FROM conversation_current_state WHERE id IN ({placeholders})""",
                 conversation_ids,
             ).fetchall()
@@ -178,11 +191,18 @@ def source_profile() -> dict:
     }
 
 
-def load_archived_message_package(message_ids: list[str], conversation_id: str) -> dict:
+def load_archived_message_package(
+    message_ids: list[str],
+    conversation_id: str,
+    *,
+    source_id: str = "",
+) -> dict:
     """Rebuild one previously saved package for an explicit user retry."""
     normalized_ids = list(dict.fromkeys(str(item) for item in message_ids if item))
     if not normalized_ids:
-        raise ValueError("message package has no source messages")
+        raise MessagePackageError(
+            "source_messages_unavailable", "message package has no source messages"
+        )
     placeholders = ",".join("?" for _item in normalized_ids)
     with _connect_archive() as connection:
         rows = connection.execute(
@@ -196,15 +216,26 @@ def load_archived_message_package(message_ids: list[str], conversation_id: str) 
             normalized_ids,
         ).fetchall()
         state = connection.execute(
-            """SELECT id, title, archive_status, message_count
+            """SELECT id, title, archive_status, message_count, is_filtered
                FROM conversation_current_state WHERE id=?""",
             (conversation_id,),
         ).fetchone()
     if len(rows) != len(normalized_ids):
-        raise ValueError("one or more source messages are no longer available")
+        raise MessagePackageError(
+            "source_messages_unavailable",
+            "one or more source messages are no longer available",
+        )
     if any(row["conversation_id"] != conversation_id for row in rows):
-        raise ValueError("source messages do not belong to the saved conversation")
+        raise MessagePackageError(
+            "source_message_mismatch",
+            "source messages do not belong to the saved conversation",
+        )
     state_payload = dict(state) if state else {}
+    if state_payload.get("is_filtered"):
+        raise MessagePackageError(
+            "conversation_filtered",
+            "filtered conversations cannot enter message packages",
+        )
     messages = []
     for row in rows:
         item = dict(row)
@@ -219,7 +250,10 @@ def load_archived_message_package(message_ids: list[str], conversation_id: str) 
             item["source_watermark"],
         )
     )
-    return _package(messages, source_profile())
+    source = source_profile()
+    if source_id:
+        source = {**source, "id": str(source_id)}
+    return _package(messages, source)
 
 
 def count_candidate_message_packages(after_watermark: int) -> int:

@@ -5,6 +5,10 @@ struct WorkspaceHomeView: View {
     @State private var isLoading = false
     @State private var loadError: String?
 
+    private var effectiveLoadError: String? {
+        loadError ?? appModel.coreLoadError
+    }
+
     private var activeTask: TaskInfo? {
         appModel.backgroundTasks.first {
             $0.isActive && ["sync-start", "export", "roster-gate", "triage-publish"].contains($0.command)
@@ -23,7 +27,7 @@ struct WorkspaceHomeView: View {
                 switch CoreLoadDisposition.resolve(
                     isLoading: isLoading,
                     hasContent: appModel.lastOverview != nil,
-                    errorMessage: loadError
+                    errorMessage: effectiveLoadError
                 ) {
                 case .loading:
                     WCGCard {
@@ -44,7 +48,7 @@ struct WorkspaceHomeView: View {
                         Task { await loadCoreState() }
                     }
                 case .content:
-                    if let loadError {
+                    if let loadError = effectiveLoadError {
                         AmberBanner(
                             text: "本次刷新失败，继续显示上次确认状态",
                             description: loadError,

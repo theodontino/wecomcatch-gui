@@ -25,12 +25,30 @@ class GuiApiSecurityTest(unittest.TestCase):
             gui_api, "GUI_DATABASE_PATH", Path(self.temp.name) / "gui.sqlite3"
         )
         self.api_path_patch.start()
+        self.archive_path_patch = patch.object(
+            gui_api, "DATABASE_PATH", Path(self.temp.name) / "archive.sqlite3"
+        )
+        self.archive_path_patch.start()
+        self.database_path_patch = patch.object(
+            database, "DATABASE_PATH", Path(self.temp.name) / "archive.sqlite3"
+        )
+        self.database_path_patch.start()
+        self.message_package_path_patch = patch.object(
+            message_packages,
+            "DATABASE_PATH",
+            Path(self.temp.name) / "archive.sqlite3",
+        )
+        self.message_package_path_patch.start()
+        database.initialize()
         self.client = TestClient(
             create_app(static_directory=Path(self.temp.name) / "missing", allow_test_client=True)
         )
 
     def tearDown(self):
         self.client.close()
+        self.message_package_path_patch.stop()
+        self.database_path_patch.stop()
+        self.archive_path_patch.stop()
         self.api_path_patch.stop()
         self.path_patch.stop()
         self.temp.cleanup()
@@ -76,6 +94,88 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual("configure_student_track", detail["recommendedAction"])
         self.assertFalse(detail["retryable"])
 
+    def test_roster_binding_suggestions_stay_in_current_unfiltered_source(self):
+        current_source = gui_api.source_profile()["id"]
+        snapshot = {
+            "version": "synthetic-directory-source-scope",
+            "source": "synthetic-st",
+            "scope": {},
+            "classes": [],
+            "semesters": [],
+            "sessions": [],
+            "students": [{"id": "student-1", "name": "虚构学生甲"}],
+        }
+        gui_database.save_directory_snapshot(snapshot)
+        database.record_scan(
+            [
+                {
+                    "id": "chat-filtered",
+                    "title": "虚构过滤会话",
+                    "subtitle": "",
+                    "identity_hint": "chat-filtered",
+                    "row_index": 1,
+                    "archive_filter": {"excluded": True},
+                }
+            ],
+            "synthetic-scan",
+        )
+        suggestions = [
+            {
+                "id": "current-valid",
+                "status": "pending",
+                "sourceId": current_source,
+                "conversationId": "chat-valid",
+                "conversationTitle": "虚构学生甲家长",
+                "studentId": "student-1",
+                "snapshotVersion": snapshot["version"],
+            },
+            {
+                "id": "current-filtered",
+                "status": "pending",
+                "sourceId": current_source,
+                "conversationId": "chat-filtered",
+                "conversationTitle": "虚构过滤会话",
+                "studentId": "student-1",
+                "snapshotVersion": snapshot["version"],
+            },
+            {
+                "id": "foreign",
+                "status": "pending",
+                "sourceId": "source-foreign",
+                "conversationId": "chat-foreign",
+                "conversationTitle": "虚构外部来源会话",
+                "studentId": "student-1",
+                "snapshotVersion": snapshot["version"],
+            },
+        ]
+        gui_database.save_setting("rosterBindingSuggestions", suggestions)
+
+        status = self.client.get("/api/v1/directory/refresh-status")
+        self.assertEqual(200, status.status_code)
+        self.assertEqual(["current-valid"], [item["id"] for item in status.json()["suggestions"]])
+        self.assertEqual(1, status.json()["pendingSuggestionCount"])
+
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        foreign = self.client.post(
+            "/api/v1/directory/binding-suggestions/foreign/accept",
+            headers=headers,
+        )
+        self.assertEqual(404, foreign.status_code)
+        filtered = self.client.post(
+            "/api/v1/directory/binding-suggestions/current-filtered/accept",
+            headers=headers,
+        )
+        self.assertEqual(409, filtered.status_code)
+        self.assertEqual("conversation_filtered", filtered.json()["detail"]["code"])
+
+        accepted = self.client.post(
+            "/api/v1/directory/binding-suggestions/current-valid/accept",
+            headers=headers,
+        )
+        self.assertEqual(200, accepted.status_code)
+        self.assertEqual(current_source, accepted.json()["mapping"]["sourceId"])
+
     def test_doctor_endpoint_returns_structured_report(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
@@ -92,11 +192,14 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(report, response.json())
 
     def test_triage_endpoint_forwards_bounded_pagination(self):
-        with patch.object(gui_api, "list_triage_segments", return_value=[]) as listing:
+        with (
+            patch.object(gui_api, "list_triage_segments", return_value=[]) as listing,
+            patch.object(gui_api, "_filtered_conversation_ids", return_value=set()),
+        ):
             response = self.client.get("/api/v1/triage?status=needs_triage&limit=100&offset=200")
 
         self.assertEqual(200, response.status_code)
-        listing.assert_called_once_with(status="needs_triage", limit=100, offset=200)
+        listing.assert_called_once_with(status="needs_triage", source_id="wecom-local")
 
     def test_triage_endpoint_rejects_excessive_page_size(self):
         response = self.client.get("/api/v1/triage?limit=501")
@@ -163,12 +266,14 @@ class GuiApiSecurityTest(unittest.TestCase):
         archive_path = Path(self.temp.name) / "archive.sqlite3"
         with sqlite3.connect(archive_path) as connection:
             connection.execute(
-                """CREATE TABLE conversation_current_state (
-                    id TEXT PRIMARY KEY, title TEXT NOT NULL, is_filtered INTEGER NOT NULL
-                )"""
+                """INSERT INTO conversation_registry
+                   (registry_id, identity_hint, first_seen_at, is_filtered)
+                   VALUES ('chat-1', 'synthetic-chat-1', '2026-01-01T00:00:00+00:00', 0)"""
             )
             connection.execute(
-                "INSERT INTO conversation_current_state VALUES ('chat-1', '虚构家长', 0)"
+                """INSERT INTO conversation_observations
+                   (scan_id, registry_id, observed_title, observed_at)
+                   VALUES ('scan-1', 'chat-1', '虚构家长', '2026-01-01T00:00:00+00:00')"""
             )
         gui_database.save_directory_snapshot(
             {
@@ -463,10 +568,15 @@ class GuiApiSecurityTest(unittest.TestCase):
     def test_preference_recovery_preview_is_read_only_and_aggregate_only(self):
         with (
             patch.object(gui_api, "_require_cached_directory", return_value={"students": []}),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(gui_api, "_filtered_conversation_ids", return_value=set()),
             patch.object(
                 gui_api,
                 "list_triage_segment_references",
-                return_value=[{"id": "segment-1"}, {"id": "segment-2"}],
+                return_value=[
+                    {"id": "segment-1", "conversationId": "chat-1"},
+                    {"id": "segment-2", "conversationId": "chat-2"},
+                ],
             ),
             patch.object(
                 gui_api,
@@ -538,6 +648,7 @@ class GuiApiSecurityTest(unittest.TestCase):
                 },
             ),
             patch.object(gui_api, "_require_cached_directory", return_value={"students": []}),
+            patch.object(gui_api, "source_profile", return_value={"id": "source-test"}),
             patch.object(
                 gui_api,
                 "_preference_recovery_candidates",
@@ -570,7 +681,7 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(0, response.json()["unchanged"])
         self.assertEqual(0, response.json()["remaining"])
         triage.assert_called_once()
-        publish.assert_called_once_with("segment-1")
+        publish.assert_called_once_with("segment-1", expected_source_id="source-test")
 
     def test_draft_endpoint_returns_structured_operation_failure(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
@@ -593,7 +704,10 @@ class GuiApiSecurityTest(unittest.TestCase):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
         error = gui_api.ExceptionActionError("项目当前不能暂缓")
-        with patch.object(gui_api, "defer_segment", side_effect=error):
+        with (
+            patch.object(gui_api, "_require_segment_in_current_scope", return_value={}),
+            patch.object(gui_api, "defer_segment", side_effect=error),
+        ):
             response = self.client.post(
                 "/api/v1/exceptions/segment-1/defer",
                 headers=headers,
@@ -691,8 +805,8 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertFalse(response.json()["hasMore"])
         self.assertEqual(
             [
-                call(status="pending_triage"),
-                call(status="pending_triage"),
+                call(status="pending_triage", source_id="source-1"),
+                call(status="pending_triage", source_id="source-1"),
             ],
             list_segments.call_args_list,
         )
@@ -717,7 +831,7 @@ class GuiApiSecurityTest(unittest.TestCase):
             for index in range(1, 4)
         ]
 
-        def archived_package(message_ids, conversation_id):
+        def archived_package(message_ids, conversation_id, source_id=""):
             index = int(conversation_id.rsplit("-", 1)[1])
             return {
                 "id": f"segment-{index}",
@@ -808,7 +922,7 @@ class GuiApiSecurityTest(unittest.TestCase):
             for index in (1, 2)
         ]
 
-        def archived_package(message_ids, conversation_id):
+        def archived_package(message_ids, conversation_id, source_id=""):
             index = int(conversation_id.rsplit("-", 1)[1])
             return {
                 "id": f"segment-{index}",
@@ -1207,7 +1321,7 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
         self.assertEqual(2, packages.call_count)
 
-    def test_empty_roster_scope_still_archives_all_stale_live_work(self):
+    def test_empty_roster_snapshot_preserves_stale_work_and_watermarks(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
         root = Path(self.temp.name)
@@ -1245,6 +1359,8 @@ class GuiApiSecurityTest(unittest.TestCase):
                             "UPDATE triage_segments SET status='ready_delivery' WHERE id=?",
                             (package_id,),
                         )
+            gui_database.save_roster_gate_watermark("source-1", 77)
+            gui_api._save_roster_conversation_watermarks("source-1", {"stale-pending": 55})
             with (
                 patch.object(
                     gui_api,
@@ -1256,14 +1372,18 @@ class GuiApiSecurityTest(unittest.TestCase):
             ):
                 response = self.client.post("/api/v1/roster-gate/run", headers=headers)
 
-        self.assertEqual(200, response.status_code)
-        self.assertEqual(2, response.json()["staleArchived"])
-        self.assertFalse(response.json()["hasMore"])
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("roster_snapshot_empty", response.json()["detail"]["code"])
         packages.assert_not_called()
         self.assertEqual(
-            "archived_only", gui_database.get_triage_segment("stale-pending")["status"]
+            "pending_triage", gui_database.get_triage_segment("stale-pending")["status"]
         )
-        self.assertEqual("archived_only", gui_database.get_triage_segment("stale-ready")["status"])
+        self.assertEqual("ready_delivery", gui_database.get_triage_segment("stale-ready")["status"])
+        self.assertEqual(77, gui_database.get_roster_gate_watermark("source-1"))
+        self.assertEqual(
+            {"stale-pending": 55},
+            gui_api._roster_conversation_watermarks(gui_database.load_settings(), "source-1"),
+        )
 
     def test_deferred_pending_and_ready_items_are_not_consumed_by_background_pipeline(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
@@ -1376,9 +1496,13 @@ class GuiApiSecurityTest(unittest.TestCase):
         exchange_root = Path(self.temp.name) / "exchange"
         real_publish = gui_api.publish_segment
 
-        def defer_after_selection(segment_id: str):
+        def defer_after_selection(segment_id: str, *, expected_source_id: str = ""):
             gui_database.set_segment_exception_state(segment_id, deferred=True)
-            return real_publish(segment_id, exchange_root)
+            return real_publish(
+                segment_id,
+                exchange_root,
+                expected_source_id=expected_source_id,
+            )
 
         manager = GuiTaskManager(storage_dir=Path(self.temp.name) / "race-tasks")
         with (
@@ -1529,6 +1653,11 @@ class GuiApiSecurityTest(unittest.TestCase):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
         with (
+            patch.object(
+                gui_api,
+                "_require_segment_in_current_scope",
+                return_value={"id": "segment-1", "sourceId": "wecom-local"},
+            ),
             patch.object(gui_api, "detect_revision_candidates", return_value=[]),
             patch.object(gui_api, "handoff_overview") as overview,
             patch.object(
@@ -1546,12 +1675,20 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual("published", response.json()["status"])
         overview.assert_not_called()
-        publish.assert_called_once_with("segment-1")
+        publish.assert_called_once_with("segment-1", expected_source_id="wecom-local")
 
     def test_explicit_batch_publish_blocks_revision_candidates_per_item(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]
         headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
         with (
+            patch.object(
+                gui_api,
+                "_require_segments_in_current_scope",
+                return_value=[
+                    {"id": "blocked", "sourceId": "wecom-local"},
+                    {"id": "normal", "sourceId": "wecom-local"},
+                ],
+            ),
             patch.object(
                 gui_api,
                 "detect_revision_candidates",
@@ -1590,7 +1727,13 @@ class GuiApiSecurityTest(unittest.TestCase):
             patch.object(
                 gui_api,
                 "_latest_directory_snapshot",
-                return_value=({"version": "directory-v1", "students": []}, {"createdAt": ""}),
+                return_value=(
+                    {
+                        "version": "directory-v1",
+                        "students": [{"id": "student-1", "name": "合成学生"}],
+                    },
+                    {"createdAt": ""},
+                ),
             ),
             patch.object(
                 gui_api,
@@ -1620,6 +1763,27 @@ class GuiApiSecurityTest(unittest.TestCase):
 
         self.assertEqual(409, response.status_code)
         self.assertEqual("pipeline_busy", response.json()["detail"]["code"])
+        self.assertEqual("system", response.json()["detail"]["scope"])
+
+    def test_pipeline_start_surfaces_checkpoint_persistence_failure(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        with patch.object(
+            gui_api.TASKS,
+            "start_pipeline_task",
+            side_effect=ValueError("task_checkpoint_persist_failed"),
+        ):
+            response = self.client.post(
+                "/api/v1/tasks/triage-publish",
+                headers=headers,
+                json={"limit": 1},
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual(
+            "task_checkpoint_persist_failed",
+            response.json()["detail"]["code"],
+        )
         self.assertEqual("system", response.json()["detail"]["scope"])
 
     def test_manual_handoff_writes_share_the_background_pipeline_lock(self):
@@ -1671,6 +1835,7 @@ class GuiApiSecurityTest(unittest.TestCase):
         publish_revision.assert_called_once_with(
             "package-1.r2",
             expected_fingerprint=fingerprint,
+            expected_source_id="wecom-local",
         )
 
 
@@ -1698,6 +1863,71 @@ class ModelAssignmentSafetyTest(unittest.TestCase):
 
 
 class MessagePackageApiTest(unittest.TestCase):
+    def test_roster_reconciliation_ignores_foreign_and_filtered_segments(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
+            previous = {
+                "version": "directory-old",
+                "source": "synthetic",
+                "scope": {},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": [],
+            }
+            current = {
+                **previous,
+                "version": "directory-new",
+                "students": [{"id": "student-1", "name": "张三"}],
+            }
+            gui_database.save_directory_snapshot(current)
+
+            def save_segment(segment_id, source_id, conversation_id):
+                gui_database.save_triage_segment(
+                    {
+                        "id": segment_id,
+                        "sourceId": source_id,
+                        "sourceWatermark": 1,
+                        "conversation": {
+                            "id": conversation_id,
+                            "title": "张三家长",
+                        },
+                        "messages": [{"id": f"message-{segment_id}"}],
+                        "fingerprint": f"synthetic-{segment_id}",
+                    },
+                    {
+                        "decision": "low_value",
+                        "studentNames": [],
+                        "relevantMessageIds": [f"message-{segment_id}"],
+                        "reasonCodes": ["generic_acknowledgement"],
+                    },
+                    current,
+                )
+
+            save_segment("foreign", "source-b", "chat-foreign")
+            save_segment("filtered", "source-1", "chat-filtered")
+            save_segment("visible", "source-1", "chat-visible")
+            with (
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(
+                    gui_api,
+                    "_filtered_conversation_ids",
+                    return_value={"chat-filtered"},
+                ),
+            ):
+                result = gui_api._reconcile_roster_bindings(
+                    previous,
+                    current,
+                    "auto_exact",
+                )
+
+            self.assertEqual(1, result["automaticBindingsCreated"])
+            suggestion = gui_database.load_settings()["rosterBindingSuggestions"][0]
+            self.assertEqual("source-1", suggestion["sourceId"])
+            self.assertEqual("chat-visible", suggestion["conversationId"])
+
     def test_new_roster_student_creates_archived_identity_binding_suggestion(self):
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -1745,7 +1975,11 @@ class MessagePackageApiTest(unittest.TestCase):
                 previous,
             )
 
-            result = gui_api._reconcile_roster_bindings(previous, current, "suggest")
+            with (
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(gui_api, "_filtered_conversation_ids", return_value=set()),
+            ):
+                result = gui_api._reconcile_roster_bindings(previous, current, "suggest")
             self.assertEqual(1, result["newStudentCount"])
             self.assertEqual(1, result["suggestionsCreated"])
             suggestion = gui_database.load_settings()["rosterBindingSuggestions"][0]
@@ -1810,7 +2044,11 @@ class MessagePackageApiTest(unittest.TestCase):
                     )
 
             published_segment("package-1", "chat-1", 1)
-            result = gui_api._reconcile_roster_bindings(previous, current, "auto_exact")
+            with (
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(gui_api, "_filtered_conversation_ids", return_value=set()),
+            ):
+                result = gui_api._reconcile_roster_bindings(previous, current, "auto_exact")
             self.assertEqual(1, result["automaticBindingsCreated"])
             self.assertEqual(
                 ["student-1"],
@@ -1821,7 +2059,11 @@ class MessagePackageApiTest(unittest.TestCase):
                 connection.execute("DELETE FROM source_identity_mappings")
             gui_database.save_setting("rosterBindingSuggestions", [])
             published_segment("package-2", "chat-2", 2)
-            result = gui_api._reconcile_roster_bindings(previous, current, "auto_exact")
+            with (
+                patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+                patch.object(gui_api, "_filtered_conversation_ids", return_value=set()),
+            ):
+                result = gui_api._reconcile_roster_bindings(previous, current, "auto_exact")
             self.assertEqual(0, result["automaticBindingsCreated"])
             self.assertEqual(2, result["suggestionsCreated"])
             self.assertEqual(

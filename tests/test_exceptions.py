@@ -9,9 +9,17 @@ from unittest.mock import patch
 from wecomcatch import exceptions, gui_database
 
 
-def _seed_segment(segment_id: str, *, decision: str, status: str, reason_codes: list,
-                  conversation_id: str = "chat-1", conversation_title: str = "测试会话",
-                  trashed_at: str = None, deferred_at: str = None) -> None:
+def _seed_segment(
+    segment_id: str,
+    *,
+    decision: str,
+    status: str,
+    reason_codes: list,
+    conversation_id: str = "chat-1",
+    conversation_title: str = "测试会话",
+    trashed_at: str = None,
+    deferred_at: str = None,
+) -> None:
     """Insert a triage segment directly into the GUI database."""
     with gui_database.connect_gui() as connection:
         connection.execute(
@@ -21,12 +29,21 @@ def _seed_segment(segment_id: str, *, decision: str, status: str, reason_codes: 
                 classifier, created_at, updated_at, deferred_at, trashed_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                segment_id, "src-1", 0, conversation_id, conversation_title,
-                '["message-1"]', f"fp-{segment_id}", decision, status,
+                segment_id,
+                "src-1",
+                0,
+                conversation_id,
+                conversation_title,
+                '["message-1"]',
+                f"fp-{segment_id}",
+                decision,
+                status,
                 json.dumps(reason_codes, ensure_ascii=False),
                 "semantic-feedback-triage-v3",
-                "2026-07-22T09:00:00+08:00", "2026-07-22T09:00:00+08:00",
-                deferred_at, trashed_at,
+                "2026-07-22T09:00:00+08:00",
+                "2026-07-22T09:00:00+08:00",
+                deferred_at,
+                trashed_at,
             ),
         )
 
@@ -77,16 +94,25 @@ class ExceptionCenterTest(unittest.TestCase):
         )
 
     def test_list_exceptions_groups_into_four_buckets(self):
-        _seed_segment("seg-1", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
-        _seed_segment("seg-2", decision="other_important", status="needs_triage",
-                      reason_codes=["model_failed:timeout"])
-        _seed_segment("seg-3", decision="low_value", status="ready_delivery",
-                      reason_codes=["advertising"])
-        _seed_segment("seg-4", decision="uncertain", status="ready_delivery",
-                      reason_codes=["database_error"])
-        _seed_segment("seg-5", decision="student_related", status="ready_delivery",
-                      reason_codes=[])
+        _seed_segment(
+            "seg-1",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
+        _seed_segment(
+            "seg-2",
+            decision="other_important",
+            status="needs_triage",
+            reason_codes=["model_failed:timeout"],
+        )
+        _seed_segment(
+            "seg-3", decision="low_value", status="ready_delivery", reason_codes=["advertising"]
+        )
+        _seed_segment(
+            "seg-4", decision="uncertain", status="ready_delivery", reason_codes=["database_error"]
+        )
+        _seed_segment("seg-5", decision="student_related", status="ready_delivery", reason_codes=[])
 
         result = exceptions.list_exceptions(limit=200)
         self.assertEqual(5, result["total"])
@@ -95,19 +121,30 @@ class ExceptionCenterTest(unittest.TestCase):
         self.assertEqual(1, result["counts"]["trash"])
         self.assertEqual(1, result["counts"]["system_blocking"])
         labels = {item["id"]: item["category"] for item in result["items"]}
-        self.assertEqual({
-            "seg-1": "needs_human",
-            "seg-2": "retryable",
-            "seg-3": "trash",
-            "seg-4": "system_blocking",
-            "seg-5": "needs_human",
-        }, labels)
+        self.assertEqual(
+            {
+                "seg-1": "needs_human",
+                "seg-2": "retryable",
+                "seg-3": "trash",
+                "seg-4": "system_blocking",
+                "seg-5": "needs_human",
+            },
+            labels,
+        )
 
     def test_list_exceptions_filters_by_category(self):
-        _seed_segment("seg-1", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
-        _seed_segment("seg-2", decision="other_important", status="needs_triage",
-                      reason_codes=["model_failed:timeout"])
+        _seed_segment(
+            "seg-1",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
+        _seed_segment(
+            "seg-2",
+            decision="other_important",
+            status="needs_triage",
+            reason_codes=["model_failed:timeout"],
+        )
         needs_human = exceptions.list_exceptions(category="needs_human", limit=200)
         self.assertEqual(1, needs_human["total"])
         self.assertEqual("seg-1", needs_human["items"][0]["id"])
@@ -115,10 +152,18 @@ class ExceptionCenterTest(unittest.TestCase):
         self.assertEqual(1, needs_human["counts"]["retryable"])
 
     def test_list_exceptions_counts_full_scope_when_rows_are_limited(self):
-        _seed_segment("seg-1", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
-        _seed_segment("seg-2", decision="other_important", status="needs_triage",
-                      reason_codes=["model_failed:timeout"])
+        _seed_segment(
+            "seg-1",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
+        _seed_segment(
+            "seg-2",
+            decision="other_important",
+            status="needs_triage",
+            reason_codes=["model_failed:timeout"],
+        )
 
         result = exceptions.list_exceptions(limit=1)
 
@@ -128,13 +173,26 @@ class ExceptionCenterTest(unittest.TestCase):
         self.assertEqual(1, result["counts"]["retryable"])
 
     def test_list_exceptions_scope_excludes_trashed_and_deferred_by_default(self):
-        _seed_segment("seg-active", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
-        _seed_segment("seg-trashed", decision="low_value", status="ready_delivery",
-                      reason_codes=["advertising"], trashed_at="2026-07-22T10:00:00+08:00")
-        _seed_segment("seg-deferred", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"],
-                      deferred_at="2026-07-22T10:00:00+08:00")
+        _seed_segment(
+            "seg-active",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
+        _seed_segment(
+            "seg-trashed",
+            decision="low_value",
+            status="ready_delivery",
+            reason_codes=["advertising"],
+            trashed_at="2026-07-22T10:00:00+08:00",
+        )
+        _seed_segment(
+            "seg-deferred",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+            deferred_at="2026-07-22T10:00:00+08:00",
+        )
 
         active = exceptions.list_exceptions(scope="active", limit=200)
         active_ids = {item["id"] for item in active["items"]}
@@ -159,8 +217,12 @@ class ExceptionCenterTest(unittest.TestCase):
             exceptions.list_exceptions(category="bogus")
 
     def test_defer_and_resume_segment_round_trip(self):
-        _seed_segment("seg-1", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
+        _seed_segment(
+            "seg-1",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
         deferred = exceptions.defer_segment("seg-1")
         self.assertIsNotNone(deferred["deferred_at"])
         self.assertIsNone(deferred["trashed_at"])
@@ -169,28 +231,38 @@ class ExceptionCenterTest(unittest.TestCase):
         self.assertIsNone(resumed["deferred_at"])
         self.assertIsNone(resumed["trashed_at"])
 
-    def test_trash_segment_moves_to_archived_only_and_restore_undoes(self):
-        _seed_segment("seg-1", decision="student_related", status="ready_delivery",
-                      reason_codes=["advertising"])
+    def test_trash_and_restore_preserve_the_exact_workflow_status(self):
+        _seed_segment(
+            "seg-1",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["advertising"],
+        )
         trashed = exceptions.trash_segment("seg-1")
-        self.assertEqual("archived_only", trashed["status"])
+        self.assertEqual("ready_delivery", trashed["status"])
         self.assertIsNotNone(trashed["trashed_at"])
 
         restored = exceptions.restore_segment("seg-1")
-        self.assertEqual("needs_triage", restored["status"])
+        self.assertEqual("ready_delivery", restored["status"])
         self.assertIsNone(restored["trashed_at"])
 
     def test_trash_bulk_ignores_missing_ids(self):
-        _seed_segment("seg-1", decision="low_value", status="ready_delivery",
-                      reason_codes=["advertising"])
-        _seed_segment("seg-2", decision="low_value", status="ready_delivery",
-                      reason_codes=["advertising"])
+        _seed_segment(
+            "seg-1", decision="low_value", status="ready_delivery", reason_codes=["advertising"]
+        )
+        _seed_segment(
+            "seg-2", decision="low_value", status="ready_delivery", reason_codes=["advertising"]
+        )
         result = exceptions.trash_segments(["seg-1", "seg-missing", "seg-2"])
         self.assertEqual(2, result["updated"])
 
     def test_actions_reject_ineligible_segment_without_mutating_it(self):
-        _seed_segment("seg-human", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
+        _seed_segment(
+            "seg-human",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
         with self.assertRaises(exceptions.ExceptionActionError) as raised:
             exceptions.trash_segment("seg-human")
         self.assertEqual("exception_action_not_allowed", raised.exception.code)
@@ -200,20 +272,26 @@ class ExceptionCenterTest(unittest.TestCase):
         self.assertEqual("ready_delivery", unchanged["status"])
         self.assertIsNone(unchanged["trashedAt"])
 
-        _seed_segment("seg-trash", decision="low_value", status="ready_delivery",
-                      reason_codes=["advertising"])
+        _seed_segment(
+            "seg-trash", decision="low_value", status="ready_delivery", reason_codes=["advertising"]
+        )
         exceptions.trash_segment("seg-trash")
         with self.assertRaises(exceptions.ExceptionActionError):
             exceptions.defer_segment("seg-trash")
         trashed = gui_database.get_triage_segment("seg-trash")
-        self.assertEqual("archived_only", trashed["status"])
+        self.assertEqual("ready_delivery", trashed["status"])
         self.assertIsNone(trashed["deferredAt"])
 
     def test_bulk_action_validates_before_partial_mutation(self):
-        _seed_segment("seg-valid", decision="low_value", status="ready_delivery",
-                      reason_codes=["advertising"])
-        _seed_segment("seg-invalid", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
+        _seed_segment(
+            "seg-valid", decision="low_value", status="ready_delivery", reason_codes=["advertising"]
+        )
+        _seed_segment(
+            "seg-invalid",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
         with self.assertRaises(exceptions.ExceptionActionError):
             exceptions.trash_segments(["seg-valid", "seg-invalid"])
         self.assertEqual("ready_delivery", gui_database.get_triage_segment("seg-valid")["status"])
@@ -224,10 +302,18 @@ class ExceptionCenterTest(unittest.TestCase):
             exceptions.defer_segment("nope")
 
     def test_find_retryable_segment_ids_only_returns_retryable(self):
-        _seed_segment("seg-retry", decision="other_important", status="needs_triage",
-                      reason_codes=["model_failed:timeout"])
-        _seed_segment("seg-human", decision="student_related", status="ready_delivery",
-                      reason_codes=["duplicate_exact_name"])
+        _seed_segment(
+            "seg-retry",
+            decision="other_important",
+            status="needs_triage",
+            reason_codes=["model_failed:timeout"],
+        )
+        _seed_segment(
+            "seg-human",
+            decision="student_related",
+            status="ready_delivery",
+            reason_codes=["duplicate_exact_name"],
+        )
         safe = exceptions.find_retryable_segment_ids(["seg-retry", "seg-human", "seg-missing"])
         self.assertEqual(["seg-retry"], safe)
 

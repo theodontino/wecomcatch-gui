@@ -42,6 +42,7 @@ struct PipelineView: View {
     @State private var historyItems: [TriageSegment] = []
     @State private var historyHasMore = false
     @State private var historyLoading = false
+    @State private var historyLoadError: String?
     @State private var directory: DirectoryResponse?
     @State private var view: PipelineSubview = .screen
     @State private var historyStatus: String = ""
@@ -221,6 +222,16 @@ struct PipelineView: View {
         return appModel.activePipelineOperation ?? "处理中"
     }
 
+    private var rosterGateCountText: String {
+        if rosterGateTask?.status == "complete" {
+            return "完整队列已建立"
+        }
+        if let pending = pipelineStats?.gatePending {
+            return "\(pending) 个可能新增"
+        }
+        return pipelineStats == nil ? "等待检查" : "运行初筛后确认"
+    }
+
     // MARK: - 三个步骤切换按钮
 
     @ViewBuilder
@@ -232,9 +243,7 @@ struct PipelineView: View {
                 symbolColor: .blue,
                 title: "确定性初筛",
                 subtitle: "按花名册一次性扫描归档，不调用任何模型。",
-                countText: rosterGateTask?.status == "complete"
-                    ? "完整队列已建立"
-                    : (pipelineStats != nil ? "\(pipelineStats?.gatePending ?? 0) 个可能新增" : "等待检查"),
+                countText: rosterGateCountText,
                 countHighlight: false,
                 active: view == .screen
             ) {
@@ -767,6 +776,14 @@ struct PipelineView: View {
             .padding(10)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
 
+            if let historyLoadError {
+                AmberBanner(
+                    text: "历史记录刷新失败，继续显示上次确认结果",
+                    description: historyLoadError,
+                    slim: true
+                )
+            }
+
             queueList(showActions: false)
 
             if historyLoading {
@@ -917,7 +934,7 @@ struct PipelineView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(retrying == item.id)
+                .disabled(retrying != nil || pipelineBusy)
             }
 
         case "delivery_failed":
@@ -936,7 +953,7 @@ struct PipelineView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(retrying == item.id)
+                .disabled(retrying != nil || pipelineBusy)
             }
 
         default:
@@ -1154,10 +1171,12 @@ struct PipelineView: View {
             await MainActor.run {
                 historyItems = reset ? page : historyItems + page
                 historyHasMore = page.count == 100
+                historyLoadError = nil
                 historyLoading = false
             }
         } catch {
             await MainActor.run {
+                historyLoadError = error.localizedDescription
                 historyLoading = false
                 notify(error.localizedDescription)
             }
@@ -1258,6 +1277,15 @@ struct PipelineView: View {
 
     @MainActor
     private func retryTriage(_ item: TriageSegment) async {
+        guard retrying == nil, !pipelineBusy else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        guard appModel.beginPipelineOperation("pipeline-item-retry") else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("pipeline-item-retry") }
         retrying = item.id
         defer { retrying = nil }
         do {
@@ -1284,6 +1312,15 @@ struct PipelineView: View {
 
     @MainActor
     private func retryDelivery(_ item: TriageSegment) async {
+        guard retrying == nil, !pipelineBusy else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        guard appModel.beginPipelineOperation("pipeline-item-retry") else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("pipeline-item-retry") }
         retrying = item.id
         defer { retrying = nil }
         do {

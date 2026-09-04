@@ -77,7 +77,7 @@ FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得�
 
 ### 5. 假企微安全烟测
 
-仅在草稿/Accessibility 桥接发生变化时运行：
+开发过程中仅在草稿/Accessibility 桥接发生变化时单独运行；`make release-check` 会在每个发布候选上再跑一次：
 
 ```bash
 tests/fixtures/fake_wecom/run_smoke.sh
@@ -131,6 +131,9 @@ evidence 后上传 ZIP。正式 tag 会被拒绝；正式稳定包必须在持�
 Mac 上构建。
 协议 snapshot/conformance 需要相邻协议仓与 Student Track checkout，继续由本地
 `make release-check` 和签收记录证明，不向 workflow 增加跨仓 PAT。
+checker 还会核对证据文件名、项目版本、实际 tag/HEAD、`.app` 内版本和签名类别；本地完整
+检查会把记录中的 Student Track 与协议仓完整提交绑定到相邻的干净 checkout。正式版另要求
+协议仓兼容矩阵已登记三个既有协议面，以及实际 App 的 Developer ID Team ID 与记录一致。
 
 ## 真实数据核对
 
