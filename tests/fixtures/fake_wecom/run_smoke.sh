@@ -6,6 +6,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../../.." && pwd)"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/wcc-e2e-fake-wecom.XXXXXX")"
 FAKE_APP="$TMP_ROOT/WCGFakeWeCom.app"
 FAKE_PID=""
+export WCG_FAKE_STATE_PATH="$TMP_ROOT/fake-state.json"
 if [[ "${WCG_FAKE_REORDER_ONCE:-0}" == "1" ]]; then
     export WCG_FAKE_REORDER_TRIGGER="$TMP_ROOT/reorder.trigger"
 fi
@@ -121,6 +122,9 @@ rows = read_conversation_rows(APPLICATIONS)
 limited_rows = read_conversation_rows(APPLICATIONS, max_rows=2)
 bounded_scan = scan_conversation_rows(APPLICATIONS, max_rows=2)
 messages = read_visible_messages(APPLICATIONS)
+state_path = Path(os.environ["WCG_FAKE_STATE_PATH"])
+assert state_path.exists(), "fake WeCom observable state was not created"
+state_before_draft = json.loads(state_path.read_text(encoding="utf-8"))
 
 try:
     fill_current_composer("不应写入错误会话", "虚构学生乙家长", APPLICATIONS)
@@ -130,6 +134,8 @@ else:
     raise AssertionError("wrong conversation title was unexpectedly accepted")
 
 first = fill_current_composer("虚构草稿，仅供测试", "虚构学生甲家长", APPLICATIONS)
+messages_after_draft = read_visible_messages(APPLICATIONS)
+state_after_draft = json.loads(state_path.read_text(encoding="utf-8"))
 
 try:
     fill_current_composer("不应覆盖原草稿", "虚构学生甲家长", APPLICATIONS)
@@ -172,6 +178,7 @@ summary = {
     "boundedScanObservedRows": bounded_scan["observed_row_count"],
     "boundedScanCoverageComplete": bounded_scan["coverage_complete"],
     "visibleMessageCount": len(messages.get("rows", [])),
+    "messageCountAfterDraft": len(messages_after_draft.get("rows", [])),
     "draftLength": first["draft_length"],
     "wrongConversationCode": wrong_conversation_code,
     "existingDraftCode": existing_draft_code,
@@ -179,7 +186,11 @@ summary = {
     "unreadSecondRestoreNoop": unread_noop["already_unread"],
     "unreadCommunicationAction": unread_restore["communication_action"],
     "recipientVerification": "teacher_before_send",
-    "messageSent": False,
+    "messageSent": first["message_sent"],
+    "sendActionAvailable": first["send_action_available"],
+    "sendCountBeforeDraft": state_before_draft["sendCount"],
+    "sendCountAfterDraft": state_after_draft["sendCount"],
+    "draftStillPresent": existing_draft_code == "existing_draft_present",
 }
 print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
 assert summary["conversationCount"] == 3
@@ -188,10 +199,16 @@ assert summary["boundedScanScope"] == "prefix"
 assert summary["boundedScanObservedRows"] == 2
 assert summary["boundedScanCoverageComplete"] is True
 assert summary["visibleMessageCount"] == 2
+assert summary["messageCountAfterDraft"] == summary["visibleMessageCount"]
 assert summary["wrongConversationCode"] == "conversation_mismatch"
 assert summary["existingDraftCode"] == "existing_draft_present"
 assert summary["unreadRestored"] is True
 assert summary["unreadSecondRestoreNoop"] is True
 assert summary["unreadCommunicationAction"] is False
 assert summary["recipientVerification"] == "teacher_before_send"
+assert summary["messageSent"] is False
+assert summary["sendActionAvailable"] is False
+assert summary["sendCountBeforeDraft"] == 0
+assert summary["sendCountAfterDraft"] == summary["sendCountBeforeDraft"]
+assert summary["draftStillPresent"] is True
 PY

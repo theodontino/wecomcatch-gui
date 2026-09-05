@@ -423,7 +423,7 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     func testRefreshBackgroundTasksConnectionError() async {
-        // 连接错误时静默失败，不崩溃，不改 backgroundTasks
+        // 连接错误时保留上次任务，并提供可展示的明确错误。
         MockURLProtocol.handler = { _ in
             throw URLError(.cannotConnectToHost)
         }
@@ -438,6 +438,7 @@ final class AppModelTests: XCTestCase {
         // 连接失败时应保留原 backgroundTasks
         XCTAssertEqual(appModel.backgroundTasks.count, 1)
         XCTAssertEqual(appModel.backgroundTasks[0].id, "task-test-001")
+        XCTAssertNotNil(appModel.coreLoadError)
     }
 
     @MainActor
@@ -820,13 +821,14 @@ final class AppModelTests: XCTestCase {
     func testPageLabels() {
         XCTAssertEqual(Page.overview.label, "概览")
         XCTAssertEqual(Page.exceptions.label, "异常中心")
+        XCTAssertEqual(Page.search.label, "搜索（实验）")
         XCTAssertEqual(Page.settings.label, "设置")
         XCTAssertEqual(Page.about.label, "关于")
     }
 
     func testPageAllCases() {
-        // 验证 11 个页面（处理流水线提升为一级导航，候选消息包独立）
-        XCTAssertEqual(Page.allCases.count, 11)
+        // 五个主导航根页面之外，内部步骤和实验工具仍保留独立路由。
+        XCTAssertEqual(Page.allCases.count, 12)
     }
 
     func testPageSystemImages() {

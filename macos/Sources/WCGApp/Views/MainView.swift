@@ -19,6 +19,7 @@ struct MainView: View {
 /// 详情容器：根据当前页面切换内容
 struct DetailContainer: View {
     @Environment(AppModel.self) private var appModel
+    @AppStorage(ExperimentalToolsPreference.key) private var experimentalToolsEnabled = false
 
     var body: some View {
         Group {
@@ -33,6 +34,13 @@ struct DetailContainer: View {
                     // 全局活动条：同步、摘要和流水线任务跨页均可见。
                     GlobalActivityBar(activity: appModel.globalActivity) {
                         appModel.currentPage = appModel.globalActivityDestination
+                    }
+                    if appModel.currentPage.sidebarRoot == .pipeline {
+                        ProcessingNavigationBar()
+                    } else if appModel.currentPage != appModel.currentPage.sidebarRoot {
+                        RouteContextBar(page: appModel.currentPage) {
+                            appModel.currentPage = appModel.currentPage.sidebarRoot
+                        }
                     }
                     pageView
                 }
@@ -60,7 +68,7 @@ struct DetailContainer: View {
     private var pageView: some View {
         switch appModel.currentPage {
         case .overview:
-            OverviewView()
+            WorkspaceHomeView()
         case .pipeline:
             PipelineView(
                 notify: { appModel.notify($0) },
@@ -75,13 +83,27 @@ struct DetailContainer: View {
         case .exceptions:
             ExceptionsView(notify: { appModel.notify($0) })
         case .summaries:
-            SummaryCenterView(notify: { appModel.notify($0) })
+            if experimentalToolsEnabled {
+                SummaryCenterView(notify: { appModel.notify($0) })
+            } else {
+                ExperimentalToolsDisabledView()
+            }
+        case .search:
+            if experimentalToolsEnabled {
+                SummaryCenterView(initialSection: "search", notify: { appModel.notify($0) })
+            } else {
+                ExperimentalToolsDisabledView()
+            }
         case .reports:
-            SummaryCenterView(initialSection: "reports", notify: { appModel.notify($0) })
+            if experimentalToolsEnabled {
+                SummaryCenterView(initialSection: "reports", notify: { appModel.notify($0) })
+            } else {
+                ExperimentalToolsDisabledView()
+            }
         case .packages:
             MessagePackagesView()
         case .settings:
-            SettingsView()
+            SettingsRootView()
         case .about:
             AboutView()
         }

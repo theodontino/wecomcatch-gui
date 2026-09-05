@@ -172,15 +172,24 @@ identifiers, message IDs, credentials and raw model output. Completed and failed
 records are retained for 180 days. The explicit review-data `DELETE` action also
 removes these audit records.
 
-For the WCG v0.7.0-beta.1 beta, the recommended downstream pair is Student Track v1.1.4.
-The handoff v1 fields, directory structure and atomic write order are stable across
-this release pair; revision publishing still requires a fresh Student Track
-capability directory before WCG publishes a package.
+WCG 0.8 Core Recovery keeps Student Track integration optional. Local archive,
+sync history and review remain usable without Student Track 1.4 or a Communication
+Policy API. When Student Track integration is configured, WCG continues to use the
+existing handoff/receipt v1, approved draft package and authenticated read-only
+directory API. Revision publishing still requires a fresh Student Track capability
+directory before WCG publishes a package.
 
 Release sign-off uses [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md). The normal
 developer/user workflow supplies the real-use evidence; no second production
 exercise is required. Record only aggregate counts, safe error codes and manual
-recovery steps in the versioned evidence file.
+recovery steps in the versioned evidence file. A beta record may leave real-use
+items unchecked and must remain a prerelease; a formal record must sign off every
+required stage. Pushing a tag does not create a Release. For a beta, after the tag
+and evidence are ready, manually dispatch the prerelease workflow with that existing
+tag; it builds and smokes an ad-hoc app on macOS before creating the prerelease and
+uploading its ZIP. A stable release must instead be built on a trusted Mac with the
+same Developer ID identity used by previous stable packages; the hosted prerelease
+workflow deliberately rejects a formal tag.
 The neutral relay root defaults to
 `~/Library/Application Support/WCC Student Track Exchange` and can be changed
 with `WECOMCATCH_ST_EXCHANGE_ROOT`. WCG writes only `v1/packages`; Student Track

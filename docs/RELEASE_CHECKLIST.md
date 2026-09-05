@@ -4,13 +4,30 @@
 
 ## 自动门禁
 
-在相邻目录准备 `student-track-wcg-protocols` 与 `student-track` checkout，然后运行：
+在相邻目录准备 `student-track-wcg-protocols` 与 `student-track` checkout，并显式选择本次记录：
 
 ```bash
-make release-check RELEASE_RECORD=docs/release-evidence/0.7.0-beta.1.md
+make release-check RELEASE_RECORD=docs/release-evidence/0.8.0-beta.1.md
+# 或正式候选：
+make release-check RELEASE_RECORD=docs/release-evidence/0.8.0.md
 ```
 
-该目标运行 lint、Python tests、privacy、Swift tests、`.app` 构建与签名检查、隔离 API-only backend 烟测、协议 snapshot/conformance，并在最后验证人工记录全部签收。记录尚未完成时，最后一步应失败；这表示版本还不能发布，不表示自动测试失败。烟测使用临时 loopback 端口和 `/private/tmp` 下的临时数据库/exchange 目录，不终止或复用正在运行的 WCG。
+该目标运行 lint、Python tests、privacy、Swift tests、假企微安全烟测、`.app` 构建与签名检查、隔离 API-only backend 烟测、协议 snapshot/conformance，并在最后按版本口径验证发布记录。记录尚未完成时，最后一步应失败；这表示版本还不能发布，不表示自动测试失败。烟测使用临时 loopback 端口和 `/private/tmp` 下的临时数据库/exchange 目录，不终止或复用正在运行的 WCG。
+
+记录必须包含实际参与验证的 Student Track 与协议仓完整提交。checker 会核对两个相邻 checkout
+干净且与记录一致，并要求证据文件名、版本、tag/HEAD 和构建出的 App 指向同一候选。正式候选
+须显式设置 `CODESIGN_IDENTITY`，并在记录中填写实际 `Signing Team ID`；ad-hoc App 只能用于 beta。
+
+beta 允许把尚未完成的真实使用项目原样留空，并只能标记为 prerelease；正式版必须全部签收。
+release checker 按版本号中的连字符识别 prerelease，并要求 beta 记录显式写
+`Manual acceptance: pending` 或 `complete`。`pending` 只表示真实使用仍在继续，不会把空项视为
+已完成；正式版仍会因任一未签收项而停止。不要为了通过 checker 提前勾选。
+
+发布 beta 时先创建并核对已有 prerelease tag，再人工运行 `Build and create GitHub prerelease`
+workflow 并输入该 tag。tag push 不会创建空 Release。workflow 在 tag 的精确提交上重跑单仓门禁、
+构建和 packaged smoke，校验同名 evidence 后上传 ad-hoc ZIP；跨仓协议 conformance 只认本地
+已签收记录，不依赖跨仓 PAT。正式 tag 会被该 workflow 拒绝；正式 ZIP 必须在持有连续
+Developer ID 身份的可信 Mac 上构建并单独发布。
 
 ## 实际使用签收
 

@@ -424,6 +424,7 @@ int main(int argc, const char *argv[]) {
         BOOL getWindowSize = NO;
         BOOL setWindowSize = NO;
         BOOL restoreConversationUnread = NO;
+        BOOL activateApplication = NO;
         double requestedConversationScroll = -1;
         double requestedWindowWidth = 0;
         double requestedWindowHeight = 0;
@@ -435,7 +436,9 @@ int main(int argc, const char *argv[]) {
         NSMutableArray<NSString *> *names = [NSMutableArray array];
         for (NSInteger index = 1; index < argc; index++) {
             NSString *argument = [NSString stringWithUTF8String:argv[index]];
-            if ([argument isEqualToString:@"--conversation-row"] && index + 1 < argc) {
+            if ([argument isEqualToString:@"--activate"]) {
+                activateApplication = YES;
+            } else if ([argument isEqualToString:@"--conversation-row"] && index + 1 < argc) {
                 requestedRow = [[NSString stringWithUTF8String:argv[++index]] integerValue];
             } else if ([argument isEqualToString:@"--list-conversations"]) {
                 listConversations = YES;
@@ -496,6 +499,12 @@ int main(int argc, const char *argv[]) {
         }
         NSRunningApplication *application = FindApplication(names);
         if (!application) return Emit(@{ @"ok": @NO, @"error": @"WeCom was not found" }, 2);
+
+        if (activateApplication) {
+            [application unhide];
+            [application activateWithOptions:NSApplicationActivateAllWindows];
+            [NSThread sleepForTimeInterval:0.12];
+        }
 
         AXUIElementRef appElement = AXUIElementCreateApplication(application.processIdentifier);
         AXUIElementRef mainWindow = LargestWindow(appElement);

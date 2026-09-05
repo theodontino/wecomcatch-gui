@@ -21,6 +21,41 @@ class NavigationGuardTest(unittest.TestCase):
                 select_existing_conversation(-1, ["WeCom"])
             run.assert_not_called()
 
+    def test_conversation_selection_activates_before_validated_click(self):
+        completed = CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout='{"ok": true, "selected_row": 4}',
+            stderr="",
+        )
+        with (
+            patch(
+                "wecomcatch.navigation.build_navigation_tool", return_value=Path("/tmp/axnavigate")
+            ),
+            patch("wecomcatch.navigation.subprocess.run", return_value=completed) as run,
+        ):
+            select_existing_conversation(
+                4,
+                ["WeCom"],
+                expected_title="虚构家长",
+                expected_subtitle="虚构预览",
+            )
+
+        self.assertEqual(
+            [
+                "/tmp/axnavigate",
+                "--activate",
+                "--conversation-row",
+                "4",
+                "--expected-title",
+                "虚构家长",
+                "--expected-subtitle",
+                "虚构预览",
+                "WeCom",
+            ],
+            run.call_args.args[0],
+        )
+
     def test_rejects_scroll_outside_normalized_range(self):
         with self.assertRaisesRegex(RuntimeError, "0..1"):
             scroll_message_history(1.1, ["WeCom"])
@@ -120,7 +155,7 @@ class NavigationGuardTest(unittest.TestCase):
             ],
             run.call_args.args[0],
         )
-        self.assertEqual(20, run.call_args.kwargs["timeout"])
+        self.assertEqual(60, run.call_args.kwargs["timeout"])
 
     def test_bounded_scan_passes_prefix_limit_to_native_helper(self):
         completed = CompletedProcess(

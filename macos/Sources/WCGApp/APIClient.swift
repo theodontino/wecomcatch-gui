@@ -237,11 +237,23 @@ final class APIClient {
     // MARK: - 3. 任务与事件（2 个路由）
 
     /// POST /api/v1/tasks/{command} — 启动 CLI 任务
-    func startTask(command: String, scanMode: String? = nil) async throws -> TaskInfo {
-        let body = command == "sync-start" && scanMode != nil
-            ? SyncTaskStartBody(scanMode: scanMode!)
-            : nil
+    func startTask(
+        command: String,
+        scanMode: String? = nil,
+        continuous: Bool? = nil,
+        limit: Int? = nil
+    ) async throws -> TaskInfo {
+        let body = TaskStartBody(
+            scanMode: command == "sync-start" ? scanMode : nil,
+            continuous: command == "triage-publish" ? continuous : nil,
+            limit: command == "triage-publish" ? limit : nil
+        )
         return try await post("api/v1/tasks/\(encoded(command))", body: body)
+    }
+
+    /// POST /api/v1/tasks/{task_id}/stop — 只请求在后端安全检查点停止。
+    func stopTask(taskId: String) async throws -> TaskInfo {
+        try await post("api/v1/tasks/\(encoded(taskId))/stop")
     }
 
     /// GET /api/v1/events — SSE 事件流，支持断线重连与 Last-Event-ID 续传。
@@ -923,8 +935,10 @@ private struct CSRFResponse: Decodable {
     let token: String
 }
 
-private struct SyncTaskStartBody: Encodable {
-    let scanMode: String
+private struct TaskStartBody: Encodable {
+    let scanMode: String?
+    let continuous: Bool?
+    let limit: Int?
 }
 
 private struct TriageRunBody: Encodable {

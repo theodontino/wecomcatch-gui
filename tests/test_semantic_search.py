@@ -151,6 +151,23 @@ class SemanticSearchTest(unittest.TestCase):
             empty = semantic_search.search_messages("明天", {"scope": "feedback_only"})
         self.assertEqual([], empty["items"])
 
+    def test_fts_miss_falls_back_to_scoped_content_search(self):
+        semantic_search.run_index_update()
+        with semantic_search._connect() as connection:
+            semantic_search._prepare_candidate_rowids(
+                connection,
+                "all",
+                "",
+                "",
+                "",
+                {"m3"},
+                None,
+            )
+            connection.execute("DELETE FROM messages_fts WHERE message_id='m3'")
+            found = semantic_search._fts_candidates(connection, "明天请")
+
+        self.assertEqual(["m3"], [item["message_id"] for item in found])
+
     def test_embedding_check_only_discovers_and_loads_existing_loopback_model(self):
         profile = {
             "id": "embedding",

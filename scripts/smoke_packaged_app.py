@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
 import signal
 import socket
 import subprocess
@@ -35,11 +36,21 @@ def _get(port: int, path: str) -> tuple[int, Optional[dict]]:
         return error.code, json.loads(body) if body else None
 
 
-def smoke(app: Path) -> None:
+def smoke(app: Path, expected_version: str = "") -> None:
     app = app.resolve()
     resources = app / "Contents" / "Resources"
     helpers = app / "Contents" / "Library" / "Helpers"
+    info_plist = app / "Contents" / "Info.plist"
     backend = resources / "Backend" / "WCGBackend"
+    try:
+        with info_plist.open("rb") as handle:
+            packaged_version = str(plistlib.load(handle).get("WCGFullVersion") or "")
+    except (OSError, ValueError, TypeError) as error:
+        raise RuntimeError("packaged app version metadata is unavailable") from error
+    if not packaged_version:
+        raise RuntimeError("packaged app version metadata is unavailable")
+    if expected_version and packaged_version != expected_version:
+        raise RuntimeError("packaged app version does not match the release candidate")
     if not backend.is_file() or not os.access(backend, os.X_OK):
         raise RuntimeError("packaged backend is missing or not executable")
     for helper in HELPERS:
@@ -94,6 +105,8 @@ def smoke(app: Path) -> None:
 
             if identity is None or identity.get("service") != "wecomcatch-gui":
                 raise RuntimeError("packaged backend identity is incompatible")
+            if identity.get("appVersion") != packaged_version:
+                raise RuntimeError("packaged backend version does not match the release candidate")
             root_status, _ = _get(port, "/")
             if root_status != 404:
                 raise RuntimeError("packaged backend unexpectedly serves a root web page")
@@ -114,8 +127,9 @@ def smoke(app: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("app", type=Path)
+    parser.add_argument("--expected-version", default="")
     args = parser.parse_args()
-    smoke(args.app)
+    smoke(args.app, args.expected_version)
     print(f"release-check: packaged API-only smoke passed: {args.app}")
     return 0
 

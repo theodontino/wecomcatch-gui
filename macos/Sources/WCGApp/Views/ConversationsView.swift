@@ -29,6 +29,11 @@ struct ConversationsView: View {
     @State private var directionPreview: DirectionRepairPreview?
     @State private var directionTask: TaskInfo?
     @State private var directionStarting = false
+    @State private var conversationsLoading = true
+    @State private var conversationsError: String?
+    @State private var messagesError: String?
+    @State private var operationsError: String?
+    @State private var directionPreviewError: String?
 
     private var filtered: [Conversation] {
         let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -51,6 +56,29 @@ struct ConversationsView: View {
                 )
             }
             .padding(24)
+
+            if let conversationsError {
+                CoreLoadFailureCard(title: "会话证据读取失败", message: conversationsError) {
+                    Task { await loadConversations() }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 16)
+            } else if conversationsLoading && conversations.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取会话证据…").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 16)
+            }
+
+            if let operationsError {
+                CoreLoadFailureCard(title: "受控操作状态读取失败", message: operationsError) {
+                    Task { await loadOperations() }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 16)
+            }
 
             DraftPackageSection(
                 conversations: conversations,
@@ -108,6 +136,12 @@ struct ConversationsView: View {
                 // 右侧：消息流
                 VStack(alignment: .leading, spacing: 0) {
                     if let selected {
+                        if let messagesError {
+                            CoreLoadFailureCard(title: "消息证据读取失败", message: messagesError) {
+                                Task { await openConversation(selected) }
+                            }
+                            .padding(16)
+                        }
                         MessagePane(
                             conversation: selected,
                             messages: messages,
@@ -124,7 +158,7 @@ struct ConversationsView: View {
                                 Task { await fillDraft(useCurrentSelection: false) }
                             }
                         )
-                    } else {
+                    } else if !conversationsLoading {
                         EmptyState(
                             title: "选择一个会话",
                             body: "右侧会显示消息证据、时间和稳定消息 ID。"
@@ -181,6 +215,16 @@ struct ConversationsView: View {
                             .foregroundStyle(
                                 directionPreview.unknownTextMessages == 0 ? Color.secondary : Color.orange
                             )
+                    } else if let directionPreviewError {
+                        HStack(spacing: 8) {
+                            Text(directionPreviewError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
+                            Button("重试") { Task { await loadDirectionPreview() } }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
                     } else {
                         Text("正在读取覆盖状态…").font(.caption).foregroundStyle(.secondary)
                     }
@@ -198,8 +242,12 @@ struct ConversationsView: View {
     }
 
     private func loadDirectionPreview() async {
-        do { directionPreview = try await appModel.apiClient.fetchDirectionRepairPreview() }
-        catch { }
+        do {
+            directionPreview = try await appModel.apiClient.fetchDirectionRepairPreview()
+            directionPreviewError = nil
+        } catch {
+            directionPreviewError = error.localizedDescription
+        }
     }
 
     private func startDirectionRepair() async {
@@ -213,11 +261,14 @@ struct ConversationsView: View {
 
     /// 加载会话列表
     private func loadConversations() async {
+        await MainActor.run { conversationsLoading = true }
         do {
             let refreshed = try await appModel.apiClient.fetchConversations(limit: 250, offset: 0)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 conversations = refreshed
+                conversationsError = nil
+                conversationsLoading = false
                 if let selectedID = selected?.id {
                     selected = refreshed.first(where: { $0.id == selectedID })
                 }
@@ -229,7 +280,10 @@ struct ConversationsView: View {
                 }
             }
         } catch {
-            // 静默失败：列表为空已能提示
+            await MainActor.run {
+                conversationsError = error.localizedDescription
+                conversationsLoading = false
+            }
         }
     }
 
@@ -237,6 +291,7 @@ struct ConversationsView: View {
     private func openConversation(_ conversation: Conversation) async {
         await MainActor.run {
             loadingMessages = true
+            messagesError = nil
             messages = []
             draft = ""
             requiresCurrentSelection = false
@@ -253,12 +308,14 @@ struct ConversationsView: View {
             await MainActor.run {
                 guard selected?.id == conversation.id else { return }
                 loadingMessages = false
+                messagesError = error.localizedDescription
             }
         }
     }
 
     private func clearSelectionState() {
         messages = []
+        messagesError = nil
         draft = ""
         loadingMessages = false
         requiresCurrentSelection = false
@@ -266,9 +323,16 @@ struct ConversationsView: View {
     }
 
     private func loadOperations() async {
-        guard let settings = try? await appModel.apiClient.fetchSettings() else { return }
-        await MainActor.run {
-            operations = settings.operations ?? operations
+        do {
+            let settings = try await appModel.apiClient.fetchSettings()
+            await MainActor.run {
+                operations = settings.operations ?? operations
+                operationsError = nil
+            }
+        } catch {
+            await MainActor.run {
+                operationsError = error.localizedDescription
+            }
         }
     }
 

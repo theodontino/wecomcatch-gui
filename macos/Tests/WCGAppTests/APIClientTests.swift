@@ -27,7 +27,7 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(identity.service, "wecomcatch-gui")
         XCTAssertEqual(identity.apiVersion, "v1")
-        XCTAssertEqual(identity.appVersion, "0.7.0-beta.1")
+        XCTAssertEqual(identity.appVersion, "0.8.0-beta.1")
         XCTAssertEqual(identity.pid, 4242)
     }
 
@@ -98,6 +98,68 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(task.id, "task-quick")
         XCTAssertEqual(task.scanMode, nil)
+    }
+
+    func testTriagePublishStartsBackendTaskWithBoundedOptions() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (
+                    makeResponse(url: request.url!),
+                    #"{"token":"pipeline-token"}"#.data(using: .utf8)!
+                )
+            }
+            capturedRequest = request
+            return (
+                makeResponse(url: request.url!),
+                #"{"id":"task-triage","command":"triage-publish","status":"running","continuous":false,"remainingCount":12}"#.data(using: .utf8)!
+            )
+        }
+
+        let task = try await APIClient(baseURL: testBaseURL).startTask(
+            command: "triage-publish",
+            continuous: false,
+            limit: 100
+        )
+
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.url?.path, "/api/v1/tasks/triage-publish")
+        XCTAssertEqual(request.httpMethod, "POST")
+        let body = try XCTUnwrap(extractBody(from: request))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["continuous"] as? Bool, false)
+        XCTAssertEqual(json["limit"] as? Int, 100)
+        XCTAssertNil(json["scanMode"])
+        XCTAssertEqual(task.remainingCount, 12)
+    }
+
+    func testStopTaskUsesSafeStopEndpointAndDecodesCheckpointState() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (
+                    makeResponse(url: request.url!),
+                    #"{"token":"stop-token"}"#.data(using: .utf8)!
+                )
+            }
+            capturedRequest = request
+            return (
+                makeResponse(url: request.url!),
+                #"{"id":"task-triage","command":"triage-publish","status":"running","phase":"stopping","stopRequested":true,"remainingCount":7}"#.data(using: .utf8)!
+            )
+        }
+
+        let task = try await APIClient(baseURL: testBaseURL).stopTask(taskId: "task-triage")
+
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.url?.path, "/api/v1/tasks/task-triage/stop")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-CSRF-Token"), "stop-token")
+        XCTAssertEqual(task.phase, "stopping")
+        XCTAssertEqual(task.stopRequested, true)
+        XCTAssertFalse(task.canStop)
     }
 
     func testTriageSegmentsSendBoundedPagination() async throws {

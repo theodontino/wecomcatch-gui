@@ -80,7 +80,11 @@ class DraftPackageTest(unittest.TestCase):
                     ),
                 )
 
-            preview = draft_packages.preview_draft_package(build_package())
+            preview = draft_packages.preview_draft_package(
+                build_package(),
+                source_id="test-source",
+                excluded_conversation_ids=set(),
+            )
 
         self.assertFalse(preview["messageSent"])
         self.assertEqual(
@@ -88,10 +92,12 @@ class DraftPackageTest(unittest.TestCase):
         )
         self.assertEqual("test-conversation-1", preview["items"][0]["conversationId"])
         self.assertEqual(
-            [{
-                "conversationId": "test-conversation-1",
-                "conversationTitle": "测试会话",
-            }],
+            [
+                {
+                    "conversationId": "test-conversation-1",
+                    "conversationTitle": "测试会话",
+                }
+            ],
             preview["items"][0]["conversationCandidates"],
         )
         self.assertNotIn("text", preview["items"][0])
@@ -128,15 +134,105 @@ class DraftPackageTest(unittest.TestCase):
                             "2099-01-02T03:00:00Z",
                         ),
                     )
-            preview = draft_packages.preview_draft_package(build_package())
+            preview = draft_packages.preview_draft_package(
+                build_package(),
+                source_id="test-source",
+                excluded_conversation_ids=set(),
+            )
             self.assertEqual("mapping_ambiguous", preview["items"][0]["status"])
             with self.assertRaisesRegex(draft_packages.DraftPackageError, "多个企微会话"):
-                draft_packages.assert_draft_student_mapping("test-student-1", "test-conversation-1")
+                draft_packages.assert_draft_student_mapping(
+                    "test-student-1",
+                    "test-conversation-1",
+                    source_id="test-source",
+                )
             draft_packages.assert_draft_student_mapping(
                 "test-student-1",
                 "test-conversation-1",
+                source_id="test-source",
                 allow_explicit_ambiguous=True,
             )
+
+    def test_preview_and_mapping_guard_ignore_foreign_source(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
+            gui_database.initialize_gui_database()
+            with gui_database.connect_gui() as connection:
+                connection.execute(
+                    """INSERT INTO source_identity_mappings
+                       (source_id, conversation_id, identity_kind, identity_key,
+                        conversation_title, student_id, student_business_id, student_name,
+                        snapshot_version, confirmed_at, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')""",
+                    (
+                        "foreign-source",
+                        "foreign-conversation",
+                        "conversation",
+                        "foreign-conversation",
+                        "虚构外部来源会话",
+                        "test-student-1",
+                        "TEST-001",
+                        "张三",
+                        "test-snapshot",
+                        "2099-01-02T03:00:00Z",
+                    ),
+                )
+
+            preview = draft_packages.preview_draft_package(
+                build_package(),
+                source_id="current-source",
+                excluded_conversation_ids=set(),
+            )
+            with self.assertRaises(draft_packages.DraftPackageError) as raised:
+                draft_packages.assert_draft_student_mapping(
+                    "test-student-1",
+                    "foreign-conversation",
+                    source_id="current-source",
+                )
+
+        self.assertEqual("mapping_missing", preview["items"][0]["status"])
+        self.assertEqual([], preview["items"][0]["conversationCandidates"])
+        self.assertEqual("student_mapping_missing", raised.exception.code)
+
+    def test_preview_hides_mapping_for_filtered_conversation(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
+            gui_database.initialize_gui_database()
+            with gui_database.connect_gui() as connection:
+                connection.execute(
+                    """INSERT INTO source_identity_mappings
+                       (source_id, conversation_id, identity_kind, identity_key,
+                        conversation_title, student_id, student_business_id, student_name,
+                        snapshot_version, confirmed_at, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')""",
+                    (
+                        "current-source",
+                        "filtered-conversation",
+                        "conversation",
+                        "filtered-conversation",
+                        "虚构已排除会话",
+                        "test-student-1",
+                        "TEST-001",
+                        "张三",
+                        "test-snapshot",
+                        "2099-01-02T03:00:00Z",
+                    ),
+                )
+
+            preview = draft_packages.preview_draft_package(
+                build_package(),
+                source_id="current-source",
+                excluded_conversation_ids={"filtered-conversation"},
+            )
+
+        self.assertEqual("mapping_missing", preview["items"][0]["status"])
+        self.assertIsNone(preview["items"][0]["conversationId"])
+        self.assertEqual([], preview["items"][0]["conversationCandidates"])
+        self.assertNotIn("虚构已排除会话", json.dumps(preview, ensure_ascii=False))
 
 
 if __name__ == "__main__":

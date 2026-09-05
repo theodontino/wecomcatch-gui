@@ -1,7 +1,7 @@
 .PHONY: init doctor sync sync-status export status repair-time gui gui-install \
-        test clean-build lint format privacy ci-local release-check hooks precommit-run
+        test clean-build lint format privacy ci-local fake-wecom-smoke release-check hooks precommit-run
 
-RELEASE_RECORD ?= docs/release-evidence/0.7.0-beta.1.md
+RELEASE_RECORD ?= docs/release-evidence/0.8.0-beta.1.md
 PROTOCOL_REPO ?= ../student-track-wcg-protocols
 STUDENT_TRACK_REPO ?= ../student-track
 
@@ -71,15 +71,23 @@ ci-local: lint test privacy
 	@echo
 	@echo "ci-local: Python 与 SwiftUI 核心闸门通过。"
 
+fake-wecom-smoke:
+	PYTHON_BIN=$(PYTHON_TEST_BIN) tests/fixtures/fake_wecom/run_smoke.sh
+
 release-check: ci-local
 	swift test --package-path macos
+	$(MAKE) fake-wecom-smoke
 	./macos/scripts/build_app.sh
 	$(PYTHON_TEST_BIN) scripts/smoke_packaged_app.py build/wcg-app/WCGApp.app
 	test -f "$(PROTOCOL_REPO)/scripts/protocol_tool.py"
 	python3 "$(PROTOCOL_REPO)/scripts/protocol_tool.py" check --student-track "$(STUDENT_TRACK_REPO)" --wcg .
 	python3 "$(PROTOCOL_REPO)/scripts/protocol_tool.py" conformance --student-track "$(STUDENT_TRACK_REPO)" --wcg .
-	$(PYTHON_TEST_BIN) scripts/check_release_record.py "$(RELEASE_RECORD)"
-	@echo "release-check: 自动门禁与人工证据均通过。"
+	$(PYTHON_TEST_BIN) scripts/check_release_record.py "$(RELEASE_RECORD)" \
+		--project-root . \
+		--app build/wcg-app/WCGApp.app \
+		--student-track "$(STUDENT_TRACK_REPO)" \
+		--protocol-repo "$(PROTOCOL_REPO)"
+	@echo "release-check: 自动门禁与版本对应的证据口径均通过。"
 
 clean-build:
 	rm -rf build

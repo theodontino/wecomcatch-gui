@@ -10,6 +10,7 @@ from wecomcatch.handoff import (
     _valid_receipt,
     detect_revision_candidates,
     handoff_evidence_fingerprint,
+    handoff_overview,
     publish_ready,
     publish_revision,
     publish_segment,
@@ -58,6 +59,23 @@ def segment():
 
 
 class HandoffTests(unittest.TestCase):
+    @patch("wecomcatch.handoff.load_archived_message_package")
+    @patch("wecomcatch.handoff.get_triage_segment")
+    def test_publish_rechecks_deferred_state_before_building_package(
+        self, get_segment, load_package
+    ):
+        get_segment.return_value = {
+            **segment(),
+            "deferredAt": "2026-09-04T00:00:00+00:00",
+            "trashedAt": None,
+        }
+
+        with self.assertRaises(HandoffError) as raised:
+            publish_segment("segment-1")
+
+        self.assertEqual("segment_paused", raised.exception.code)
+        load_package.assert_not_called()
+
     def test_revision_fingerprint_ignores_identity_and_producer_metadata(self):
         first = {
             **{
@@ -137,6 +155,36 @@ class HandoffTests(unittest.TestCase):
         build_package.assert_not_called()
         upsert_candidate.assert_not_called()
 
+    @patch("wecomcatch.handoff.build_handoff_package")
+    @patch("wecomcatch.handoff.list_triage_segment_references")
+    @patch("wecomcatch.handoff.list_handoff_lineage")
+    def test_revision_detection_excludes_deferred_segment(
+        self,
+        list_lineage,
+        list_references,
+        build_package,
+    ):
+        list_lineage.return_value = [
+            {
+                "packageId": "segment-1",
+                "rootPackageId": "segment-1",
+                "revisionNumber": 1,
+                "segmentId": "segment-1",
+                "evidenceFingerprint": "old-fingerprint",
+            }
+        ]
+        list_references.return_value = [
+            {
+                "id": "segment-1",
+                "status": "ready_delivery",
+                "deferredAt": "2026-09-04T00:00:00+00:00",
+                "trashedAt": None,
+            }
+        ]
+
+        self.assertEqual([], detect_revision_candidates())
+        build_package.assert_not_called()
+
     @patch("wecomcatch.handoff.upsert_handoff_revision_candidate")
     @patch("wecomcatch.handoff.build_handoff_package")
     @patch("wecomcatch.handoff.list_triage_segment_references")
@@ -148,14 +196,16 @@ class HandoffTests(unittest.TestCase):
         build_package,
         upsert_candidate,
     ):
-        list_lineage.return_value = [{
-            "packageId": "segment-1",
-            "rootPackageId": "segment-1",
-            "parentPackageId": None,
-            "revisionNumber": 1,
-            "segmentId": "segment-1",
-            "evidenceFingerprint": "old-fingerprint",
-        }]
+        list_lineage.return_value = [
+            {
+                "packageId": "segment-1",
+                "rootPackageId": "segment-1",
+                "parentPackageId": None,
+                "revisionNumber": 1,
+                "segmentId": "segment-1",
+                "evidenceFingerprint": "old-fingerprint",
+            }
+        ]
         list_references.return_value = [
             {
                 "id": "segment-1",
@@ -266,6 +316,69 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(1, result["remainingReady"])
         publish_segment_mock.assert_called_once_with("normal", None)
         overview.assert_not_called()
+
+    @patch("wecomcatch.handoff.publish_segment")
+    @patch("wecomcatch.handoff.list_triage_segment_references")
+    @patch("wecomcatch.handoff.detect_revision_candidates", return_value=[])
+    def test_publish_ready_excludes_paused_items_from_selection_and_remaining(
+        self,
+        _detect_candidates,
+        list_references,
+        publish_segment_mock,
+    ):
+        active = {"id": "active", "deferredAt": None, "trashedAt": None}
+        deferred = {
+            "id": "deferred",
+            "deferredAt": "2026-09-04T00:00:00+00:00",
+            "trashedAt": None,
+        }
+        trashed = {
+            "id": "trashed",
+            "deferredAt": None,
+            "trashedAt": "2026-09-04T00:00:00+00:00",
+        }
+        list_references.side_effect = [
+            [deferred, active, trashed],
+            [deferred, active, trashed],
+        ]
+        publish_segment_mock.return_value = {"status": "published", "packageId": "active"}
+
+        result = publish_ready(25)
+
+        self.assertEqual(1, result["attempted"])
+        self.assertEqual(1, result["remainingReady"])
+        publish_segment_mock.assert_called_once_with("active", None)
+
+    @patch("wecomcatch.handoff.latest_directory_supports", return_value=False)
+    @patch("wecomcatch.handoff.detect_revision_candidates", return_value=[])
+    @patch("wecomcatch.handoff.list_triage_segments")
+    def test_handoff_overview_excludes_paused_ready_items(
+        self, list_segments, _detect_candidates, _supports
+    ):
+        list_segments.return_value = [
+            {
+                **segment(),
+                "conversationTitle": "活动合成会话",
+                "students": [],
+                "updatedAt": "2026-09-04T00:00:00+00:00",
+                "deferredAt": None,
+                "trashedAt": None,
+            },
+            {
+                **segment(),
+                "id": "deferred",
+                "conversationTitle": "暂缓合成会话",
+                "students": [],
+                "updatedAt": "2026-09-04T00:00:00+00:00",
+                "deferredAt": "2026-09-04T00:00:00+00:00",
+                "trashedAt": None,
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="wcc-handoff-overview-") as directory:
+            result = handoff_overview(Path(directory))
+
+        self.assertEqual(1, result["readyCount"])
+        self.assertEqual(["segment-1"], [item["id"] for item in result["readyItems"]])
 
     def test_receipt_requires_the_current_package_identity_and_safe_outcome(self):
         digest = "a" * 64

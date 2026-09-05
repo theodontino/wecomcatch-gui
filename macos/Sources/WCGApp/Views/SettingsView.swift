@@ -10,6 +10,7 @@ struct SettingsView: View {
     // GET /api/v1/settings 原始响应
     @State private var data: SettingsResponse?
     @State private var loading: Bool = true
+    @State private var loadError: String?
 
     // 卡片 1：附加工具模型
     @State private var cloudModelEnabled: Bool = false
@@ -101,18 +102,30 @@ struct SettingsView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(saving)
+                        .disabled(!SettingsLoadPolicy.canSave(
+                            hasConfirmedSettings: data != nil,
+                            isSaving: saving
+                        ))
                     )
                 )
 
-                if loading {
+                if let loadError {
+                    CoreLoadFailureCard(
+                        title: data == nil ? "设置读取失败" : "设置刷新失败，继续显示上次确认内容",
+                        message: loadError
+                    ) {
+                        Task { await loadSettings() }
+                    }
+                }
+
+                if loading && data == nil {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("正在加载设置…").foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(40)
-                } else {
+                } else if data != nil {
                     settingsSectionHeader(
                         title: "常用设置",
                         subtitle: "附加工具、Student Track 与受控草稿能力"
@@ -875,10 +888,12 @@ struct SettingsView: View {
             await MainActor.run {
                 data = response
                 apply(response)
+                loadError = nil
                 loading = false
             }
         } catch {
             await MainActor.run {
+                loadError = error.localizedDescription
                 loading = false
                 appModel.notify(error.localizedDescription)
             }
@@ -958,6 +973,7 @@ struct SettingsView: View {
 
     /// 保存主配置（卡片 1 + 隐私字段）
     private func saveMainSettings() async {
+        guard data != nil else { return }
         await MainActor.run { saving = true }
         do {
             let request = SettingsSaveRequest(
@@ -1201,5 +1217,11 @@ struct SettingsView: View {
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+}
+
+enum SettingsLoadPolicy {
+    static func canSave(hasConfirmedSettings: Bool, isSaving: Bool) -> Bool {
+        hasConfirmedSettings && !isSaving
     }
 }

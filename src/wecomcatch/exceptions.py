@@ -211,6 +211,8 @@ def list_exceptions(
     category: str = "",
     scope: str = "active",
     limit: int = 100,
+    source_id: str = "",
+    excluded_conversation_ids: set[str] | None = None,
 ) -> dict:
     """Return a structured exception list, summary counts, and category hints.
 
@@ -226,11 +228,14 @@ def list_exceptions(
         raise ValueError(f"category must be one of {sorted(VALID_CATEGORIES)}")
     safe_limit = max(1, min(int(limit), 200))
 
-    candidates = list_triage_segments()
+    candidates = list_triage_segments(source_id=source_id)
+    excluded_conversation_ids = excluded_conversation_ids or set()
     rows = []
     counts: dict[str, int] = {key: 0 for key in VALID_CATEGORIES}
     matching_total = 0
     for segment in candidates:
+        if segment.get("conversationId") in excluded_conversation_ids:
+            continue
         status = segment.get("status") or ""
         if status in {"delivered", "handoff_published"} and scope != "all":
             continue
@@ -324,7 +329,7 @@ _ACTION_LABELS = {
     "defer": "暂缓",
     "resume": "恢复",
     "trash": "归档到垃圾桶",
-    "restore": "撤销归档",
+    "restore": "移出垃圾桶",
 }
 
 
@@ -348,29 +353,41 @@ def _validate_action(segment: dict, action: str) -> None:
     category = classify_segment(segment)
     deferred = bool(segment.get("deferredAt"))
     trashed = bool(segment.get("trashedAt"))
+    terminal = (segment.get("status") or "") in {"delivered", "handoff_published"}
     allowed = False
     reason = "当前状态不允许此操作"
 
     if action == "defer":
-        allowed = category in {"needs_human", "retryable"} and not deferred and not trashed
+        allowed = (
+            category in {"needs_human", "retryable"}
+            and not deferred
+            and not trashed
+            and not terminal
+        )
         if deferred:
             reason = "项目已经暂缓"
         elif trashed:
             reason = "已归档项目不能暂缓"
         elif category not in {"needs_human", "retryable"}:
             reason = "系统阻塞或垃圾桶项目不能暂缓"
+        elif terminal:
+            reason = "已发布项目不能暂缓"
     elif action == "resume":
         allowed = deferred
         if not deferred:
             reason = "项目当前没有暂缓状态"
     elif action == "trash":
-        allowed = category in {"trash", "retryable"} and not trashed and not deferred
+        allowed = (
+            category in {"trash", "retryable"} and not trashed and not deferred and not terminal
+        )
         if trashed:
             reason = "项目已经在垃圾桶中"
         elif deferred:
             reason = "已暂缓项目请先恢复，再决定是否归档"
         elif category not in {"trash", "retryable"}:
             reason = "需要人工确认或系统阻塞项目不能直接归档"
+        elif terminal:
+            reason = "已发布项目不能归档"
     elif action == "restore":
         allowed = trashed
         if not trashed:
@@ -381,7 +398,9 @@ def _validate_action(segment: dict, action: str) -> None:
         raise ExceptionActionError(f"无法{label}：{reason}")
 
 
-def _validated_segments(segment_ids: Iterable[str], action: str) -> list[str]:
+def _validated_segments(
+    segment_ids: Iterable[str], action: str, expected_source_id: str = ""
+) -> list[str]:
     """Validate all existing IDs before a bulk mutation starts.
 
     Missing IDs retain the existing bulk API behavior (they are ignored by the
@@ -391,7 +410,7 @@ def _validated_segments(segment_ids: Iterable[str], action: str) -> list[str]:
     normalized = _normalized_segment_ids(segment_ids)
     if not normalized:
         return normalized
-    by_id = {item.get("id"): item for item in list_triage_segments()}
+    by_id = {item.get("id"): item for item in list_triage_segments(source_id=expected_source_id)}
     for segment_id in normalized:
         segment = by_id.get(segment_id)
         if segment is not None:
@@ -399,9 +418,9 @@ def _validated_segments(segment_ids: Iterable[str], action: str) -> list[str]:
     return normalized
 
 
-def _validated_segment(segment_id: str, action: str) -> str:
+def _validated_segment(segment_id: str, action: str, expected_source_id: str = "") -> str:
     segment = next(
-        iter(list_triage_segments(segment_id=segment_id)),
+        iter(list_triage_segments(segment_id=segment_id, source_id=expected_source_id)),
         None,
     )
     if segment is None:
@@ -411,45 +430,71 @@ def _validated_segment(segment_id: str, action: str) -> str:
     return segment_id
 
 
-def defer_segment(segment_id: str) -> dict:
+def defer_segment(segment_id: str, *, expected_source_id: str = "") -> dict:
     """Mark a segment as deferred (暂缓). Reversible via ``resume_segment``."""
-    return set_segment_exception_state(_validated_segment(segment_id, "defer"), deferred=True)
+    return set_segment_exception_state(
+        _validated_segment(segment_id, "defer", expected_source_id),
+        deferred=True,
+        expected_source_id=expected_source_id,
+    )
 
 
-def resume_segment(segment_id: str) -> dict:
+def resume_segment(segment_id: str, *, expected_source_id: str = "") -> dict:
     """Clear the deferred flag (恢复)."""
-    return set_segment_exception_state(_validated_segment(segment_id, "resume"), deferred=False)
-
-
-def trash_segment(segment_id: str) -> dict:
-    """Move a segment to the trash (归档). Reversible via ``restore_segment``."""
-    return set_segment_exception_state(_validated_segment(segment_id, "trash"), trashed=True)
-
-
-def restore_segment(segment_id: str) -> dict:
-    """Pull a trashed segment back out (撤销归档)."""
-    return set_segment_exception_state(_validated_segment(segment_id, "restore"), trashed=False)
-
-
-def defer_segments(segment_ids: list) -> dict:
-    return bulk_set_segment_exception_state(
-        _validated_segments(segment_ids, "defer"), deferred=True
+    return set_segment_exception_state(
+        _validated_segment(segment_id, "resume", expected_source_id),
+        deferred=False,
+        expected_source_id=expected_source_id,
     )
 
 
-def resume_segments(segment_ids: list) -> dict:
-    return bulk_set_segment_exception_state(
-        _validated_segments(segment_ids, "resume"), deferred=False
+def trash_segment(segment_id: str, *, expected_source_id: str = "") -> dict:
+    """Pause a segment in the trash while preserving its workflow status."""
+    return set_segment_exception_state(
+        _validated_segment(segment_id, "trash", expected_source_id),
+        trashed=True,
+        expected_source_id=expected_source_id,
     )
 
 
-def trash_segments(segment_ids: list) -> dict:
-    return bulk_set_segment_exception_state(_validated_segments(segment_ids, "trash"), trashed=True)
+def restore_segment(segment_id: str, *, expected_source_id: str = "") -> dict:
+    """Clear the trash flag and return to the preserved workflow status."""
+    return set_segment_exception_state(
+        _validated_segment(segment_id, "restore", expected_source_id),
+        trashed=False,
+        expected_source_id=expected_source_id,
+    )
 
 
-def restore_segments(segment_ids: list) -> dict:
+def defer_segments(segment_ids: list, *, expected_source_id: str = "") -> dict:
     return bulk_set_segment_exception_state(
-        _validated_segments(segment_ids, "restore"), trashed=False
+        _validated_segments(segment_ids, "defer", expected_source_id),
+        deferred=True,
+        expected_source_id=expected_source_id,
+    )
+
+
+def resume_segments(segment_ids: list, *, expected_source_id: str = "") -> dict:
+    return bulk_set_segment_exception_state(
+        _validated_segments(segment_ids, "resume", expected_source_id),
+        deferred=False,
+        expected_source_id=expected_source_id,
+    )
+
+
+def trash_segments(segment_ids: list, *, expected_source_id: str = "") -> dict:
+    return bulk_set_segment_exception_state(
+        _validated_segments(segment_ids, "trash", expected_source_id),
+        trashed=True,
+        expected_source_id=expected_source_id,
+    )
+
+
+def restore_segments(segment_ids: list, *, expected_source_id: str = "") -> dict:
+    return bulk_set_segment_exception_state(
+        _validated_segments(segment_ids, "restore", expected_source_id),
+        trashed=False,
+        expected_source_id=expected_source_id,
     )
 
 

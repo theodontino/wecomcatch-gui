@@ -1,5 +1,5 @@
-import socket
 import json
+import socket
 import unittest
 from unittest.mock import Mock, patch
 
@@ -8,6 +8,7 @@ from wecomcatch.feedback_triage import (
     is_grounded_feedback_preference_answer,
 )
 from wecomcatch.triage import (
+    TriageSystemError,
     exact_name_candidates,
     roster_whitelist_gate,
     run_semantic_triage,
@@ -234,9 +235,11 @@ class SemanticTriageTest(unittest.TestCase):
         }
         with patch("wecomcatch.triage.ModelKeychain.load", return_value="secret"), \
              patch("wecomcatch.triage.urlopen", side_effect=socket.timeout) as urlopen:
-            result = run_semantic_triage(profile, self.package, [])
+            with self.assertRaises(TriageSystemError) as raised:
+                run_semantic_triage(profile, self.package, [])
         self.assertEqual(1, urlopen.call_count)
-        self.assertEqual(["model_failed:timeout"], result["reasonCodes"])
+        self.assertEqual("model_timeout", raised.exception.code)
+        self.assertTrue(raised.exception.retryable)
 
     def test_local_failure_uses_one_configured_cloud_fallback(self):
         profile = {
@@ -311,6 +314,64 @@ class SemanticTriageTest(unittest.TestCase):
         self.assertNotEqual(first_payload["messages"], second_payload["messages"])
         self.assertIn("M001", first_payload["messages"][1]["content"])
         self.assertNotIn('"id": "m1"', first_payload["messages"][1]["content"])
+
+    def test_valid_business_uncertain_is_not_a_system_failure(self):
+        profile = {
+            "id": "triage",
+            "enabled": True,
+            "baseUrl": "http://127.0.0.1:1234/v1",
+            "model": "small",
+        }
+        response = Mock()
+        response.read.return_value = json.dumps({
+            "choices": [{"message": {"content": json.dumps({
+                "decision": "uncertain",
+                "studentNames": [],
+                "relevantMessageIds": [],
+                "reasonCodes": ["ambiguous_context"],
+            })}}],
+        }).encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        with patch("wecomcatch.triage.urlopen", return_value=response):
+            result = run_semantic_triage(profile, self.package, [])
+
+        self.assertEqual("uncertain", result["decision"])
+        self.assertEqual(["ambiguous_context"], result["reasonCodes"])
+
+    def test_repeated_unknown_reference_becomes_typed_system_error(self):
+        profile = {
+            "id": "triage",
+            "enabled": True,
+            "baseUrl": "http://127.0.0.1:1234/v1",
+            "model": "small",
+        }
+
+        def invalid_response():
+            response = Mock()
+            response.read.return_value = json.dumps({
+                "choices": [{"message": {"content": json.dumps({
+                    "decision": "student_related",
+                    "studentNames": [],
+                    "relevantMessageIds": ["M999"],
+                    "reasonCodes": [
+                        "feedback_category_learning_progress",
+                        "feedback_priority_medium",
+                    ],
+                })}}],
+            }).encode()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            return response
+
+        with patch(
+            "wecomcatch.triage.urlopen",
+            side_effect=[invalid_response(), invalid_response()],
+        ):
+            with self.assertRaises(TriageSystemError) as raised:
+                run_semantic_triage(profile, self.package, [])
+
+        self.assertEqual("model_invalid_message_reference", raised.exception.code)
 
 
 if __name__ == "__main__":

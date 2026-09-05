@@ -1285,8 +1285,16 @@ def get_conversation_state(conversation_id: str) -> dict:
             """,
             (conversation_id,),
         ).fetchone()
+        identity_rows = connection.execute(
+            "SELECT title FROM conversation_current_state"
+        ).fetchall()
     if row is None:
         raise ValueError("conversation not found")
+    normalized_title = " ".join(str(row["title"] or "").split()).casefold()
+    matching_title_count = sum(
+        " ".join(str(identity_row["title"] or "").split()).casefold() == normalized_title
+        for identity_row in identity_rows
+    )
     return {
         "id": row["id"],
         "title": row["title"] or "",
@@ -1296,6 +1304,7 @@ def get_conversation_state(conversation_id: str) -> dict:
         "visible_time": row["visible_time"],
         "unread_count_hint": int(row["unread_count_hint"] or 0),
         "is_filtered": bool(row["is_filtered"]),
+        "identity_ambiguous": matching_title_count > 1,
     }
 
 

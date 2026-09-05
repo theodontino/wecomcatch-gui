@@ -41,26 +41,16 @@ struct WCGApp: App {
         // Dock 角标：显示待处理分诊项数
         .commands {
             CommandGroup(replacing: .sidebar) {
-                Button("概览") { appModel.currentPage = .overview }
+                Button("工作台") { appModel.currentPage = .overview }
                     .keyboardShortcut("1", modifiers: .command)
                 Button("处理流水线") { appModel.currentPage = .pipeline }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("同步与日志") { appModel.currentPage = .sync }
+                Button("会话证据") { appModel.currentPage = .conversations }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("已归档会话") { appModel.currentPage = .conversations }
-                    .keyboardShortcut("4", modifiers: .command)
                 Button("中转包") { appModel.currentPage = .handoff }
-                    .keyboardShortcut("5", modifiers: .command)
-                Button("异常中心") { appModel.currentPage = .exceptions }
-                    .keyboardShortcut("6", modifiers: .command)
-                Button("摘要") { appModel.currentPage = .summaries }
-                    .keyboardShortcut("7", modifiers: .command)
-                Button("报告") { appModel.currentPage = .reports }
-                    .keyboardShortcut("8", modifiers: .command)
-                Button("候选消息包") { appModel.currentPage = .packages }
-                    .keyboardShortcut("9", modifiers: .command)
+                    .keyboardShortcut("4", modifiers: .command)
                 Button("设置") { appModel.currentPage = .settings }
-                    .keyboardShortcut("0", modifiers: .command)
+                    .keyboardShortcut("5", modifiers: .command)
             }
             CommandMenu("主题") {
                 Button("跟随系统") { theme = "system" }

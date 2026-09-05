@@ -44,13 +44,33 @@ class HandoffError(RuntimeError):
         self.code = code
 
 
-def build_handoff_package(segment_id: str) -> dict:
+def _is_active_handoff_item(item: dict) -> bool:
+    return not item.get("deferredAt") and not item.get("trashedAt")
+
+
+def _assert_segment_publishable(segment_id: str, expected_source_id: str = "") -> dict:
     segment = get_triage_segment(segment_id)
+    if expected_source_id and segment["sourceId"] != expected_source_id:
+        raise HandoffError("source_mismatch", "segment does not belong to the current source")
+    if not _is_active_handoff_item(segment):
+        raise HandoffError("segment_paused", "deferred or trashed segments cannot be published")
     if segment["status"] not in {"ready_delivery", "delivery_failed", "handoff_published"}:
         raise HandoffError("invalid_state", "only ready segments can be published")
+    return segment
+
+
+def build_handoff_package(segment_id: str, *, expected_source_id: str = "") -> dict:
+    segment = _assert_segment_publishable(segment_id, expected_source_id)
     try:
-        archived = load_archived_message_package(segment["messageIds"], segment["conversationId"])
+        archived = load_archived_message_package(
+            segment["messageIds"],
+            segment["conversationId"],
+            source_id=segment["sourceId"],
+        )
     except ValueError as error:
+        error_code = getattr(error, "code", "source_messages_unavailable")
+        if error_code == "conversation_filtered":
+            raise HandoffError(error_code, str(error)) from error
         # Historical/diagnostic rows can outlive the archived message they once
         # referenced. Isolate that item instead of turning a batch into a 500.
         record_delivery(
@@ -151,9 +171,14 @@ def _revision_diff(previous: dict, current: dict) -> dict:
     }
 
 
-def publish_segment(segment_id: str, root: Path | None = None) -> dict:
+def publish_segment(
+    segment_id: str,
+    root: Path | None = None,
+    *,
+    expected_source_id: str = "",
+) -> dict:
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
-    package = build_handoff_package(segment_id)
+    package = build_handoff_package(segment_id, expected_source_id=expected_source_id)
     source_id = package["source"]["id"]
     directory = root / "v1" / "packages" / source_id
     package_path = directory / f"{package['packageId']}.json"
@@ -190,30 +215,52 @@ def publish_segment(segment_id: str, root: Path | None = None) -> dict:
                 raise HandoffError("package_conflict", message)
             digest = existing_digest
         if not marker_path.exists():
+            _assert_segment_publishable(segment_id, expected_source_id)
             _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
+        _assert_segment_publishable(segment_id, expected_source_id)
         record_delivery(segment_id, package["packageId"], "handoff_published", "local_file")
         return _publish_result(package, digest, "duplicate", root)
 
+    _assert_segment_publishable(segment_id, expected_source_id)
     _atomic_write(package_path, raw)
+    _assert_segment_publishable(segment_id, expected_source_id)
     _atomic_write(marker_path, f"{digest}\n".encode("ascii"))
     record_delivery(segment_id, package["packageId"], "handoff_published", "local_file")
     return _publish_result(package, digest, "published", root)
 
 
-def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
-    revision_candidates = detect_revision_candidates(root)
+def publish_ready(
+    limit: int = 100,
+    root: Path | None = None,
+    *,
+    source_id: str = "",
+    excluded_conversation_ids: set[str] | None = None,
+) -> dict:
+    revision_candidates = detect_revision_candidates(root, source_id=source_id)
     revision_segment_ids = {item["segmentId"] for item in revision_candidates}
-    ready_references = list_triage_segment_references({"ready_delivery"})
+    ready_references = [
+        item
+        for item in list_triage_segment_references({"ready_delivery"}, source_id=source_id)
+        if _is_active_handoff_item(item)
+        and item.get("conversationId") not in (excluded_conversation_ids or set())
+    ]
     selected = [item for item in ready_references if item["id"] not in revision_segment_ids][
         : max(1, min(limit, 200))
     ]
     results, errors = [], []
     for segment in selected:
         try:
-            results.append(publish_segment(segment["id"], root))
+            if source_id:
+                results.append(publish_segment(segment["id"], root, expected_source_id=source_id))
+            else:
+                results.append(publish_segment(segment["id"], root))
         except HandoffError as error:
             errors.append({"packageId": segment["id"], "code": error.code})
-    remaining_ready = len(list_triage_segment_references({"ready_delivery"}))
+    remaining_ready = sum(
+        _is_active_handoff_item(item)
+        and item.get("conversationId") not in (excluded_conversation_ids or set())
+        for item in list_triage_segment_references({"ready_delivery"}, source_id=source_id)
+    )
     ready_ids = {item["id"] for item in ready_references}
     blocked_revisions = len(revision_segment_ids & ready_ids)
     return {
@@ -231,6 +278,8 @@ def publish_ready(limit: int = 100, root: Path | None = None) -> dict:
 def detect_revision_candidates(
     root: Path | None = None,
     segment_ids: set[str] | None = None,
+    *,
+    source_id: str = "",
 ) -> list[dict]:
     """Detect changed evidence without repeatedly hydrating the whole queue.
 
@@ -248,7 +297,7 @@ def detect_revision_candidates(
     # A revision is a changed re-evaluation of the same deterministic source
     # segment. A later segment from the same conversation is new evidence with
     # its own package ID and must not become a correction of every older package.
-    segment_references = list_triage_segment_references()
+    segment_references = list_triage_segment_references(source_id=source_id)
     references_by_id = {item["id"]: item for item in segment_references}
     target_ids = set(segment_ids or ())
     package_cache: dict[str, dict] = {}
@@ -261,12 +310,19 @@ def detect_revision_candidates(
             if (
                 current_segment is None
                 or current_segment["status"] not in revision_statuses
+                or not _is_active_handoff_item(current_segment)
                 or (target_ids and current_segment["id"] not in target_ids)
             ):
                 continue
             segment_id = current_segment["id"]
             if segment_id not in package_cache:
-                package_cache[segment_id] = build_handoff_package(segment_id)
+                if source_id:
+                    package_cache[segment_id] = build_handoff_package(
+                        segment_id,
+                        expected_source_id=source_id,
+                    )
+                else:
+                    package_cache[segment_id] = build_handoff_package(segment_id)
                 fingerprint_cache[segment_id] = handoff_evidence_fingerprint(
                     package_cache[segment_id]
                 )
@@ -304,6 +360,8 @@ def publish_revision(
     package_id: str,
     root: Path | None = None,
     expected_fingerprint: str = "",
+    *,
+    expected_source_id: str = "",
 ) -> dict:
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
     if not latest_directory_supports(REVISION_CAPABILITY):
@@ -319,7 +377,11 @@ def publish_revision(
         raise HandoffError("invalid_state", "revision is not awaiting publication")
     if candidate["status"] == "candidate":
         refreshed = next(
-            (item for item in detect_revision_candidates(root) if item["packageId"] == package_id),
+            (
+                item
+                for item in detect_revision_candidates(root, source_id=expected_source_id)
+                if item["packageId"] == package_id
+            ),
             None,
         )
         if refreshed is None:
@@ -333,7 +395,10 @@ def publish_revision(
                 "revision_changed",
                 "revision evidence changed after confirmation; review the refreshed candidate",
             )
-    package = build_handoff_package(candidate["segmentId"])
+    package = build_handoff_package(
+        candidate["segmentId"],
+        expected_source_id=expected_source_id,
+    )
     current_fingerprint = handoff_evidence_fingerprint(package)
     if (
         candidate["status"] == "candidate"
@@ -481,7 +546,11 @@ def _build_replay_package(segment: dict) -> dict:
     """Mirror build_handoff_package but accept `delivered` segments."""
     if segment["status"] != "delivered":
         raise HandoffError("invalid_state", "replay only applies to delivered segments")
-    archived = load_archived_message_package(segment["messageIds"], segment["conversationId"])
+    archived = load_archived_message_package(
+        segment["messageIds"],
+        segment["conversationId"],
+        source_id=segment["sourceId"],
+    )
     package = {
         "contractVersion": CONTRACT_VERSION,
         "packageId": segment["id"],
@@ -507,7 +576,12 @@ def _build_replay_package(segment: dict) -> dict:
     return package
 
 
-def handoff_overview(root: Path | None = None) -> dict:
+def handoff_overview(
+    root: Path | None = None,
+    *,
+    source_id: str = "",
+    excluded_conversation_ids: set[str] | None = None,
+) -> dict:
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
     packages = []
     package_root = root / "v1" / "packages"
@@ -522,6 +596,8 @@ def handoff_overview(root: Path | None = None) -> dict:
                 package = json.loads(package_path.read_text(encoding="utf-8"))
                 validate_handoff_package(package)
             except (OSError, ValueError, HandoffError):
+                continue
+            if source_id and package["source"]["id"] != source_id:
                 continue
             package_sha256 = hashlib.sha256(package_path.read_bytes()).hexdigest()
             try:
@@ -556,12 +632,14 @@ def handoff_overview(root: Path | None = None) -> dict:
                     "evidenceFingerprint": evidence_fingerprint,
                 }
             )
-    revision_candidates = detect_revision_candidates(root)
+    revision_candidates = detect_revision_candidates(root, source_id=source_id)
     revision_segment_ids = {item["segmentId"] for item in revision_candidates}
     ready_items = [
         item
-        for item in list_triage_segments(status="ready_delivery")
+        for item in list_triage_segments(status="ready_delivery", source_id=source_id)
         if item["id"] not in revision_segment_ids
+        and _is_active_handoff_item(item)
+        and item.get("conversationId") not in (excluded_conversation_ids or set())
     ]
     ready_summary = []
     for item in ready_items:

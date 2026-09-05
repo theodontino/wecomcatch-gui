@@ -169,6 +169,24 @@ struct TaskInfo: Codable {
     let stopReason: String?
     let fullScanRecommended: Bool?
     let recommendationReasons: [String]?
+    let jobId: String?
+    let remainingCount: Int?
+    let checkpointCount: Int?
+    let pageCount: Int?
+    let gatedCount: Int?
+    let staleArchivedCount: Int?
+    let readyCount: Int?
+    let readyRemainingCount: Int?
+    let attentionCount: Int?
+    let needsAttentionCount: Int?
+    let publishedCount: Int?
+    let archivedCount: Int?
+    let deliveryFailedCount: Int?
+    let revisionPendingCount: Int?
+    let runId: String?
+    let continuous: Bool?
+    let stopRequested: Bool?
+    let restartable: Bool?
     let result: TaskResult?
     let results: [TaskResultItem]?
     let failures: [TaskFailure]?
@@ -200,7 +218,47 @@ extension TaskInfo: Equatable {
             && lhs.stopReason == rhs.stopReason
             && lhs.fullScanRecommended == rhs.fullScanRecommended
             && lhs.recommendationReasons == rhs.recommendationReasons
+            && lhs.jobId == rhs.jobId
+            && lhs.remainingCount == rhs.remainingCount
+            && lhs.checkpointCount == rhs.checkpointCount
+            && lhs.pageCount == rhs.pageCount
+            && lhs.gatedCount == rhs.gatedCount
+            && lhs.staleArchivedCount == rhs.staleArchivedCount
+            && lhs.readyCount == rhs.readyCount
+            && lhs.readyRemainingCount == rhs.readyRemainingCount
+            && lhs.attentionCount == rhs.attentionCount
+            && lhs.needsAttentionCount == rhs.needsAttentionCount
+            && lhs.publishedCount == rhs.publishedCount
+            && lhs.archivedCount == rhs.archivedCount
+            && lhs.deliveryFailedCount == rhs.deliveryFailedCount
+            && lhs.revisionPendingCount == rhs.revisionPendingCount
+            && lhs.runId == rhs.runId
+            && lhs.continuous == rhs.continuous
+            && lhs.stopRequested == rhs.stopRequested
+            && lhs.restartable == rhs.restartable
             && lhs.operationalState == rhs.operationalState
+    }
+}
+
+extension TaskInfo {
+    var isActive: Bool {
+        ["queued", "pending", "running"].contains(status)
+    }
+
+    var canStop: Bool {
+        isActive && stopRequested != true && phase != "stopping"
+    }
+
+    var displayTitle: String {
+        switch command {
+        case "sync-start": return "企微同步"
+        case "export": return "归档导出"
+        case "roster-gate": return "确定性初筛"
+        case "triage-publish": return "LLM 筛选与中转发布"
+        case "summarize-batch": return "实验摘要"
+        case "semantic-index": return "实验索引"
+        default: return command
+        }
     }
 }
 

@@ -146,12 +146,17 @@ def validate_draft_package(payload: object) -> dict:
     }
 
 
-def _conversation_mappings_for_student(connection, student_id: str) -> list[dict]:
+def _conversation_mappings_for_student(
+    connection,
+    student_id: str,
+    source_id: str,
+) -> list[dict]:
     rows = connection.execute(
         """SELECT conversation_id, conversation_title, student_business_id, student_name
-           FROM source_identity_mappings WHERE student_id=? AND status='valid'
+           FROM source_identity_mappings
+           WHERE student_id=? AND source_id=? AND status='valid'
            ORDER BY conversation_id, confirmed_at DESC""",
-        (student_id,),
+        (student_id, source_id),
     ).fetchall()
     mappings = {}
     for conversation_id, conversation_title, business_id, student_name in rows:
@@ -167,13 +172,27 @@ def _conversation_mappings_for_student(connection, student_id: str) -> list[dict
     return list(mappings.values())
 
 
-def preview_draft_package(payload: object) -> dict:
+def preview_draft_package(
+    payload: object,
+    *,
+    source_id: str,
+    excluded_conversation_ids: set[str],
+) -> dict:
     package = validate_draft_package(payload)
     initialize_gui_database()
     preview_items = []
     with connect_gui() as connection:
         for item in package["items"]:
-            mappings = _conversation_mappings_for_student(connection, item["studentRef"]["id"])
+            mappings = _conversation_mappings_for_student(
+                connection,
+                item["studentRef"]["id"],
+                source_id,
+            )
+            mappings = [
+                mapping
+                for mapping in mappings
+                if mapping["conversationId"] not in excluded_conversation_ids
+            ]
             status = (
                 "ready"
                 if len(mappings) == 1
@@ -220,11 +239,12 @@ def assert_draft_student_mapping(
     student_id: str,
     conversation_id: str,
     *,
+    source_id: str,
     allow_explicit_ambiguous: bool = False,
 ) -> None:
     initialize_gui_database()
     with connect_gui() as connection:
-        mappings = _conversation_mappings_for_student(connection, student_id)
+        mappings = _conversation_mappings_for_student(connection, student_id, source_id)
     if not mappings:
         raise DraftPackageError("student_mapping_missing", "该学生没有已确认的企微会话映射")
     if len(mappings) != 1:

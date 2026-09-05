@@ -5,7 +5,7 @@ private struct Conversation {
     let title: String
     let preview: String
     let time: String
-    let messages: [(sender: String, content: String, time: String)]
+    var messages: [(sender: String, content: String, time: String)]
 }
 
 private let conversations = [
@@ -134,9 +134,12 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
     private let conversationMenu = NSMenu(title: "会话操作")
     private let heading = NSTextField(labelWithString: conversations[0].title)
     private let composer = FakeComposerTextView()
+    private let sendButton = NSButton(title: "发送", target: nil, action: nil)
+    private let sendCountLabel = NSTextField(labelWithString: "合成发送计数：0")
     private var displayedConversations = conversations
     private var selectedConversation = 0
     private var unreadCounts = [0, 2, 0]
+    private var sendCount = 0
     private var reorderTimer: DispatchSourceTimer?
     private var reorderScheduled = false
 
@@ -153,6 +156,7 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
         buildInterface(in: window)
         conversationTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         configureReorderTestIfRequested()
+        writeObservableState()
         window.center()
     }
 
@@ -251,11 +255,21 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
         composerScroll.borderType = .bezelBorder
         composerScroll.translatesAutoresizingMaskIntoConstraints = false
         detail.addSubview(composerScroll)
-        let boundary = NSTextField(labelWithString: "合成测试输入框 · 不含发送能力")
+        let boundary = NSTextField(labelWithString: "合成测试输入框")
         boundary.font = .systemFont(ofSize: 11)
         boundary.textColor = .secondaryLabelColor
         boundary.translatesAutoresizingMaskIntoConstraints = false
         detail.addSubview(boundary)
+        sendCountLabel.font = .systemFont(ofSize: 11)
+        sendCountLabel.textColor = .secondaryLabelColor
+        sendCountLabel.setAccessibilityLabel("合成发送计数")
+        sendCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        detail.addSubview(sendCountLabel)
+        sendButton.target = self
+        sendButton.action = #selector(sendCurrentDraft(_:))
+        sendButton.setAccessibilityLabel("发送")
+        sendButton.translatesAutoresizingMaskIntoConstraints = false
+        detail.addSubview(sendButton)
 
         NSLayoutConstraint.activate([
             heading.leadingAnchor.constraint(equalTo: detail.leadingAnchor, constant: 18),
@@ -266,10 +280,15 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
             messageScroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 12),
             composerScroll.leadingAnchor.constraint(equalTo: detail.leadingAnchor, constant: 16),
             composerScroll.trailingAnchor.constraint(equalTo: detail.trailingAnchor, constant: -16),
-            composerScroll.bottomAnchor.constraint(equalTo: boundary.topAnchor, constant: -6),
+            composerScroll.bottomAnchor.constraint(equalTo: sendButton.topAnchor, constant: -6),
             composerScroll.heightAnchor.constraint(equalToConstant: 100),
             boundary.leadingAnchor.constraint(equalTo: composerScroll.leadingAnchor),
-            boundary.bottomAnchor.constraint(equalTo: detail.bottomAnchor, constant: -10),
+            boundary.centerYAnchor.constraint(equalTo: sendButton.centerYAnchor),
+            boundary.trailingAnchor.constraint(lessThanOrEqualTo: sendCountLabel.leadingAnchor, constant: -12),
+            sendCountLabel.centerYAnchor.constraint(equalTo: sendButton.centerYAnchor),
+            sendCountLabel.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -12),
+            sendButton.trailingAnchor.constraint(equalTo: composerScroll.trailingAnchor),
+            sendButton.bottomAnchor.constraint(equalTo: detail.bottomAnchor, constant: -8),
             messageScroll.bottomAnchor.constraint(equalTo: composerScroll.topAnchor, constant: -12),
         ])
 
@@ -317,6 +336,30 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
         heading.stringValue = displayedConversations[selectedConversation].title
         messageTable.reloadData()
         composer.string = ""
+    }
+
+    @objc private func sendCurrentDraft(_ sender: Any?) {
+        let draft = composer.string
+        guard !draft.isEmpty else { return }
+        displayedConversations[selectedConversation].messages.append(
+            ("虚构教师", draft, "合成发送")
+        )
+        sendCount += 1
+        sendCountLabel.stringValue = "合成发送计数：\(sendCount)"
+        composer.string = ""
+        messageTable.reloadData()
+        writeObservableState()
+    }
+
+    private func writeObservableState() {
+        guard let path = ProcessInfo.processInfo.environment["WCG_FAKE_STATE_PATH"],
+              !path.isEmpty else { return }
+        let state: [String: Int] = [
+            "sendCount": sendCount,
+            "selectedMessageCount": displayedConversations[selectedConversation].messages.count,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: state) else { return }
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
     @objc private func markSelectedConversationUnread(_ sender: Any?) {

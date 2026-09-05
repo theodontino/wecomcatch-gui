@@ -77,7 +77,7 @@ FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得�
 
 ### 5. 假企微安全烟测
 
-仅在草稿/Accessibility 桥接发生变化时运行：
+开发过程中仅在草稿/Accessibility 桥接发生变化时单独运行；`make release-check` 会在每个发布候选上再跑一次：
 
 ```bash
 tests/fixtures/fake_wecom/run_smoke.sh
@@ -116,8 +116,24 @@ CI 固定在项目声明的最低 Python 3.9 上运行 lint/tests/privacy，并�
 相同重型测试。
 
 发布候选使用 `make release-check`，在日常 `ci-local` 之外只构建一次 `.app`、运行 Swift tests、
-调用协议仓库的 snapshot/conformance，并验证版本化实际使用记录已经全部签收。该重型目标不进入
-日常 CI 或 pre-commit；人工记录未完成时它必须在最后一步失败。
+调用协议仓库的 snapshot/conformance，并按版本口径验证版本化发布记录。该重型目标不进入
+日常 CI 或 pre-commit；当前版本要求的证据未完成时它必须在最后一步失败。
+
+`0.8.0-beta.1` 与 `0.8.0` 使用不同证据口径。beta 可以在自动门禁和候选制品通过后继续进行
+真实日常使用，但未完成项目必须保持未勾选，Release 必须是 prerelease；正式版要求七个实际
+使用阶段全部签收。`scripts/check_release_record.py` 按版本号中的连字符识别 prerelease；beta
+记录必须显式写 `Manual acceptance: pending` 或 `complete`，其中 `pending` 只是允许诚实保留
+真实使用空项，不代表验收完成。正式版仍会因任一未勾选项而停止，不能为了放行而虚假勾选。
+
+GitHub prerelease workflow 不代替本地跨仓验证：它只接受已有 prerelease tag 的精确提交，在
+macOS 上重跑核心门禁、Swift tests、ad-hoc `.app` 构建和 packaged smoke，并校验同版本
+evidence 后上传 ZIP。正式 tag 会被拒绝；正式稳定包必须在持有连续 Developer ID 身份的可信
+Mac 上构建。
+协议 snapshot/conformance 需要相邻协议仓与 Student Track checkout，继续由本地
+`make release-check` 和签收记录证明，不向 workflow 增加跨仓 PAT。
+checker 还会核对证据文件名、项目版本、实际 tag/HEAD、`.app` 内版本和签名类别；本地完整
+检查会把记录中的 Student Track 与协议仓完整提交绑定到相邻的干净 checkout。正式版另要求
+协议仓兼容矩阵已登记三个既有协议面，以及实际 App 的 Developer ID Team ID 与记录一致。
 
 ## 真实数据核对
 

@@ -1,51 +1,8 @@
 // PipelineView.swift - 三层消息入库流水线页
 // 确定性初筛 → LLM 筛选 → 人工处理例外，外加全部历史记录视图
-// SwiftUI 原生流水线；所有状态由 FastAPI 检查点与本地视图状态共同恢复
+// SwiftUI 原生流水线；长任务全部由 FastAPI 检查点恢复，页面只呈现与发命令
 
 import SwiftUI
-
-// MARK: - StopFlag
-
-/// 简单的引用类型停止标志，供异步循环从 UI 读取「请求停止」状态
-final class StopFlag {
-    var value: Bool = false
-}
-
-// MARK: - 本地进度状态
-
-/// 确定性初筛扫描进度（本地维护，非 API 模型）
-private struct ScreenProgressState: Equatable {
-    var phase: String
-    var page: Int = 0
-    var queued: Int = 0
-    var staleArchived: Int = 0
-    var scopedConversations: Int = 0
-    var complete: Bool = false
-    var failed: Bool = false
-    var startedAt: Date
-}
-
-/// LLM 入库运行进度（本地维护）
-private struct RunProgressState: Equatable {
-    var completed: Int = 0
-    var target: Int = 0
-    var continuous: Bool = false
-    var phase: String = ""
-    var percent: Int = 0
-    var remaining: Int = 0
-    var readyRemaining: Int = 0
-    var enteredReview: Int = 0
-    var noValue: Int = 0
-    var deliveryFailed: Int = 0
-    /// 已发现已发布证据的变化；这不是交付失败，必须去中转包确认修订。
-    var revisionPending: Int = 0
-    var needsAttention: Int = 0
-    var archived: Int = 0
-    var etaSeconds: TimeInterval = 0
-    var secondsPerItem: Double = 0
-    var startedAt: Date
-    var failed: Bool = false
-}
 
 /// 模型路由推导结果：初筛主模型 + 可选云端备用
 private struct ModelRouting: Equatable {
@@ -85,15 +42,12 @@ struct PipelineView: View {
     @State private var historyItems: [TriageSegment] = []
     @State private var historyHasMore = false
     @State private var historyLoading = false
+    @State private var historyLoadError: String?
     @State private var directory: DirectoryResponse?
     @State private var view: PipelineSubview = .screen
     @State private var historyStatus: String = ""
     @State private var alignments: [String: String] = [:]
     @State private var remember: [String: Bool] = [:]
-    @State private var running = false
-    @State private var scanningQueue = false
-    @State private var screenProgress: ScreenProgressState?
-    @State private var runProgress: RunProgressState?
     @State private var pipelineStats: TriageProgress?
     @State private var hasMore = false
     @State private var retrying: String?
@@ -110,13 +64,12 @@ struct PipelineView: View {
     @State private var preferenceRecovery: PreferenceRecoveryPreview?
     @State private var preferenceRecoveryConfirmation = ""
     @State private var recoveringPreferences = false
+    @State private var loadingCoreData = false
+    @State private var coreLoadError: String?
+    @State private var taskLoadError: String?
 
     // 持续筛选开关持久化到 UserDefaults
     @AppStorage("wcc-continuous-triage") private var continuousRun: Bool = false
-
-    // 引用类型标志：跨 View 重建保持实例，且不触发额外渲染
-    @State private var stopRequested = StopFlag()
-    @State private var screenStopRequested = StopFlag()
 
     var body: some View {
         ScrollView {
@@ -130,6 +83,17 @@ struct PipelineView: View {
 
                 pipelineActions
 
+                if let coreLoadError {
+                    CoreLoadFailureCard(title: "流水线状态读取失败", message: coreLoadError) {
+                        Task { await refresh() }
+                    }
+                }
+                if let taskLoadError {
+                    CoreLoadFailureCard(title: "流水线任务读取失败", message: taskLoadError) {
+                        Task { await refreshTaskState() }
+                    }
+                }
+
                 WCGCard(usesGlass: false) {
                     VStack(alignment: .leading, spacing: 14) {
                         workspaceHead
@@ -141,10 +105,19 @@ struct PipelineView: View {
             .padding(24)
         }
         .task {
+            await refreshTaskState()
             await refresh()
+            onActivityChange(nil)
         }
-        .onChange(of: scanningQueue) { _, _ in pushActivity() }
-        .onChange(of: running) { _, _ in pushActivity() }
+        .onChange(of: appModel.backgroundTasks) { oldTasks, newTasks in
+            let oldRelevant = oldTasks.filter { ["roster-gate", "triage-publish"].contains($0.command) }
+            let newRelevant = newTasks.filter { ["roster-gate", "triage-publish"].contains($0.command) }
+            guard oldRelevant != newRelevant else { return }
+            if oldRelevant.contains(where: \.isActive),
+               newRelevant.contains(where: { !$0.isActive }) {
+                Task { await refresh() }
+            }
+        }
         .onChange(of: view) { _, newValue in
             guard newValue == .history else { return }
             Task { await loadHistory(reset: true) }
@@ -212,18 +185,51 @@ struct PipelineView: View {
         (retiredData?.items ?? []).filter { $0.eligible ?? false }
     }
 
-    private var pipelineBusy: Bool { appModel.activePipelineOperation != nil }
+    private var rosterGateTask: TaskInfo? {
+        PipelineTaskRecovery.latest(command: "roster-gate", in: appModel.backgroundTasks)
+    }
+
+    private var triagePublishTask: TaskInfo? {
+        PipelineTaskRecovery.latest(command: "triage-publish", in: appModel.backgroundTasks)
+    }
+
+    private var scanningQueue: Bool { rosterGateTask?.isActive == true }
+    private var running: Bool { triagePublishTask?.isActive == true }
+
+    private var pipelineBusy: Bool {
+        appModel.activePipelineOperation != nil || scanningQueue || running
+    }
 
     // MARK: - 头部胶囊
 
     @ViewBuilder
     private var headerPill: some View {
         Pill(
-            text: pipelineBusy ? "流水线正在运行：\(appModel.activePipelineOperation ?? "处理中")"
+            text: pipelineBusy ? "流水线正在运行：\(activePipelineTitle)"
                 : (attentionCount > 0 ? "建议先处理 \(attentionCount) 个待确认项"
                 : (ingestionCount > 0 ? "下一步：LLM 入库 \(ingestionCount) 项" : "下一步：确定性扫描")),
             tone: pipelineBusy ? .amber : (attentionCount > 0 ? .amber : (ingestionCount > 0 ? .green : .blue))
         )
+    }
+
+    private var activePipelineTitle: String {
+        if let task = PipelineTaskRecovery.active(command: "roster-gate", in: appModel.backgroundTasks) {
+            return task.displayTitle
+        }
+        if let task = PipelineTaskRecovery.active(command: "triage-publish", in: appModel.backgroundTasks) {
+            return task.displayTitle
+        }
+        return appModel.activePipelineOperation ?? "处理中"
+    }
+
+    private var rosterGateCountText: String {
+        if rosterGateTask?.status == "complete" {
+            return "完整队列已建立"
+        }
+        if let pending = pipelineStats?.gatePending {
+            return "\(pending) 个可能新增"
+        }
+        return pipelineStats == nil ? "等待检查" : "运行初筛后确认"
     }
 
     // MARK: - 三个步骤切换按钮
@@ -237,9 +243,7 @@ struct PipelineView: View {
                 symbolColor: .blue,
                 title: "确定性初筛",
                 subtitle: "按花名册一次性扫描归档，不调用任何模型。",
-                countText: screenProgress?.complete == true
-                    ? "完整队列已建立"
-                    : (pipelineStats != nil ? "\(pipelineStats?.gatePending ?? 0) 个可能新增" : "等待检查"),
+                countText: rosterGateCountText,
                 countHighlight: false,
                 active: view == .screen
             ) {
@@ -425,7 +429,7 @@ struct PipelineView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("零模型调用 · 完整建队列")
                 .font(.caption).foregroundStyle(.secondary).textCase(.uppercase)
-            Text(scanningQueue ? "正在确定性扫描" : (screenProgress?.phase ?? "准备建立完整初筛队列"))
+            Text(scanningQueue ? "正在确定性扫描" : (rosterGateTask?.phase ?? "准备建立完整初筛队列"))
                 .font(.headline)
             Text("系统沿消息水位逐页扫描，只保留当前花名册姓名或已确认会话映射命中的内容。扫描与 LLM 完全分离，队列会先完整建立，之后再决定何时启动入库。")
                 .font(.caption)
@@ -434,46 +438,58 @@ struct PipelineView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    Task { await runDeterministicScreen() }
+                    Task { await startRosterGateTask() }
                 } label: {
-                    Text(screenProgress?.complete == true ? "再次扫描新增消息" : "开始确定性初筛")
+                    Text(rosterGateTask?.status == "complete" ? "再次扫描新增消息" : "开始确定性初筛")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(scanningQueue || running || scanningRoster || pipelineBusy || rosterBlocksNewQueue)
 
                 if scanningQueue {
                     Button {
-                        screenStopRequested.value = true
+                        Task { await stopTask(rosterGateTask) }
                     } label: {
-                        Text("完成当前页后停止")
+                        Text(rosterGateTask?.stopRequested == true ? "正在安全停止…" : "完成当前页后停止")
                     }
                     .buttonStyle(.bordered)
                     .tint(.orange)
+                    .disabled(rosterGateTask?.canStop != true)
                 }
             }
 
             // 四宫格统计
             HStack(spacing: 20) {
-                statCell(title: "扫描页数", value: "\(screenProgress?.page ?? 0)")
-                statCell(title: "本次入队", value: "\(screenProgress?.queued ?? 0)")
+                statCell(
+                    title: "已保存检查点",
+                    value: "\(rosterGateTask?.checkpointCount ?? rosterGateTask?.pageCount ?? 0)"
+                )
+                statCell(title: "本次入队", value: "\(rosterGateTask?.gatedCount ?? 0)")
                 statCell(title: "当前待入库", value: "\(pipelineStats?.pendingTriage ?? 0)")
-                statCell(title: "扫描范围", value: screenProgress?.scopedConversations ?? 0 > 0 ? "\(screenProgress?.scopedConversations ?? 0) 个会话" : "当前花名册")
+                statCell(title: "剩余待扫描", value: "\(rosterGateTask?.remainingCount ?? 0)")
                 Spacer(minLength: 0)
             }
 
             ProgressBar(
-                value: scanningQueue ? 0.34 : (screenProgress?.complete == true ? 1.0 : 0.0),
-                phase: screenProgress?.phase ?? "等待启动"
+                value: rosterGateTask?.progress.map { Double($0) / 100.0 },
+                phase: rosterGateTask?.phase ?? "等待启动"
             )
 
             HStack {
                 Text("每页完成后保存水位，可安全停止").font(.caption2).foregroundStyle(.tertiary)
                 Spacer()
-                Text(screenProgress?.staleArchived ?? 0 > 0
-                     ? "同步归档 \(screenProgress?.staleArchived ?? 0) 个失效段"
+                Text(rosterGateTask?.staleArchivedCount ?? 0 > 0
+                     ? "同步归档 \(rosterGateTask?.staleArchivedCount ?? 0) 个失效段"
                      : "不会调用 LLM 或写入 ST")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+            }
+
+            if rosterGateTask?.status == "interrupted", rosterGateTask?.restartable == true {
+                AmberBanner(
+                    text: "上次任务已中断，可重新开始",
+                    description: "已保存的消息水位和队列仍保留；WCG 不会自动重放任务。",
+                    slim: true
+                )
             }
 
             Divider()
@@ -538,7 +554,7 @@ struct PipelineView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(continuousRun ? "持续入库已开启" : "单批最多处理 100 个消息段")
                 .font(.caption).foregroundStyle(.secondary).textCase(.uppercase)
-            Text(running ? "正在运行 LLM 入库" : (runProgress?.phase ?? "准备消费已建立的初筛队列"))
+            Text(running ? "正在运行 LLM 入库" : (triagePublishTask?.phase ?? "准备消费已建立的初筛队列"))
                 .font(.headline)
             Text("本地 LLM 先判断内容是否对课后反馈有用；有用内容随后自动交给 ST 做证据化提取，并停在教师待复核池。这里不会扫描新消息，也不会生成正式学生记录。")
                 .font(.caption)
@@ -563,7 +579,7 @@ struct PipelineView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    Task { await runTriage() }
+                    Task { await startTriagePublishTask() }
                 } label: {
                     Text(continuousRun ? "开始持续筛选" : (hasMore || ingestionCount > 0 ? "继续下一批" : "当前没有待处理内容"))
                 }
@@ -572,43 +588,50 @@ struct PipelineView: View {
 
                 if running {
                     Button {
-                        stopRequested.value = true
+                        Task { await stopTask(triagePublishTask) }
                     } label: {
-                        Text("完成当前小批后停止")
+                        Text(triagePublishTask?.stopRequested == true ? "正在安全停止…" : "完成当前小批后停止")
                     }
                     .buttonStyle(.bordered)
                     .tint(.orange)
+                    .disabled(triagePublishTask?.canStop != true)
                 }
             }
 
             // 四宫格统计
             HStack(spacing: 20) {
-                statCell(title: "发布到中转仓库", value: "\(runProgress?.enteredReview ?? 0)")
-                statCell(title: "无需长期保留", value: "\(runProgress?.noValue ?? 0)")
-                if (runProgress?.revisionPending ?? 0) > 0 {
-                    statCell(title: "待确认修订", value: "\(runProgress?.revisionPending ?? 0)")
+                statCell(title: "发布到中转仓库", value: "\(triagePublishTask?.publishedCount ?? 0)")
+                statCell(title: "无需长期保留", value: "\(triagePublishTask?.archivedCount ?? 0)")
+                if (triagePublishTask?.revisionPendingCount ?? 0) > 0 {
+                    statCell(title: "待确认修订", value: "\(triagePublishTask?.revisionPendingCount ?? 0)")
                 }
-                statCell(title: "剩余待处理", value: "\(runProgress?.remaining ?? ingestionCount)")
-                statCell(title: "预计时间", value: formatDuration(runProgress?.etaSeconds ?? Double(pipelineStats?.pendingTriage ?? 0) * (pipelineStats?.baselineSecondsPerItem ?? 3)))
+                statCell(title: "剩余待处理", value: "\(triagePublishTask?.remainingCount ?? ingestionCount)")
+                statCell(title: "待人工处理", value: "\(triagePublishTask?.attentionCount ?? triagePublishTask?.needsAttentionCount ?? 0)")
                 Spacer(minLength: 0)
             }
 
             ProgressBar(
-                value: runProgress.map { Double($0.percent) / 100.0 },
-                phase: runProgress?.phase ?? "等待启动"
+                value: triagePublishTask?.progress.map { Double($0) / 100.0 },
+                phase: triagePublishTask?.phase ?? "等待启动"
             )
 
             HStack {
-                Text("\(runProgress?.continuous == true ? "本次持续筛选" : "本批完成") \(runProgress?.completed ?? 0) / \(runProgress?.target ?? ingestionCount)")
+                Text("\(triagePublishTask?.continuous == true ? "本次持续筛选" : "本批完成") \(triagePublishTask?.completedCount ?? 0) / \(triagePublishTask?.targetCount ?? ingestionCount)")
                     .font(.caption2).foregroundStyle(.tertiary)
                 Spacer()
-                Text(runProgress?.deliveryFailed ?? 0 > 0
-                     ? "发布失败 \(runProgress?.deliveryFailed ?? 0) 项"
-                     : (runProgress?.secondsPerItem ?? 0 > 0
-                        ? "平均 \(String(format: "%.1f", runProgress?.secondsPerItem ?? 0)) 秒/项"
-                        : "启动后按实测速率更新"))
+                Text(triagePublishTask?.deliveryFailedCount ?? 0 > 0
+                     ? "发布失败 \(triagePublishTask?.deliveryFailedCount ?? 0) 项"
+                     : "进度由后端检查点恢复")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+            }
+
+            if triagePublishTask?.status == "interrupted", triagePublishTask?.restartable == true {
+                AmberBanner(
+                    text: "上次任务已中断，可重新开始",
+                    description: "已完成结果和队列检查点仍保留；WCG 不会自动重放任务。",
+                    slim: true
+                )
             }
         }
     }
@@ -752,6 +775,14 @@ struct PipelineView: View {
             }
             .padding(10)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+
+            if let historyLoadError {
+                AmberBanner(
+                    text: "历史记录刷新失败，继续显示上次确认结果",
+                    description: historyLoadError,
+                    slim: true
+                )
+            }
 
             queueList(showActions: false)
 
@@ -903,7 +934,7 @@ struct PipelineView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(retrying == item.id)
+                .disabled(retrying != nil || pipelineBusy)
             }
 
         case "delivery_failed":
@@ -922,7 +953,7 @@ struct PipelineView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(retrying == item.id)
+                .disabled(retrying != nil || pipelineBusy)
             }
 
         default:
@@ -1005,34 +1036,15 @@ struct PipelineView: View {
         return ""
     }
 
-    // MARK: - 活动状态上抛
+    // MARK: - 刷新
 
     @MainActor
-    private func pushActivity() {
-        if scanningQueue {
-            onActivityChange(PipelineActivityInfo(
-                kind: "deterministic-screen",
-                title: "正在确定性初筛",
-                phase: screenProgress?.phase,
-                progress: nil,
-                etaSeconds: 0,
-                startedAt: screenProgress?.startedAt
-            ))
-        } else if running {
-            onActivityChange(PipelineActivityInfo(
-                kind: "llm-ingestion",
-                title: "正在运行 LLM 筛选",
-                phase: runProgress?.phase,
-                progress: runProgress.map { Double($0.percent) / 100.0 },
-                etaSeconds: runProgress?.etaSeconds ?? 0,
-                startedAt: runProgress?.startedAt
-            ))
-        } else {
-            onActivityChange(nil)
-        }
+    private func refreshTaskState() async {
+        let succeeded = await appModel.refreshBackgroundTasks()
+        taskLoadError = succeeded
+            ? nil
+            : (appModel.coreLoadError ?? "后端没有返回流水线任务，请重试。")
     }
-
-    // MARK: - 刷新（并发拉取，单项失败不清空整页）
 
     @MainActor
     private func previewPreferenceRecovery() async {
@@ -1074,64 +1086,75 @@ struct PipelineView: View {
         }
     }
 
+    @MainActor
     private func refresh() async {
-        do {
-            async let alignmentTask = appModel.apiClient.fetchTriageSegments(
-                status: "pending_alignment", limit: 200
-            )
-            async let needsTriageTask = appModel.apiClient.fetchTriageSegments(
-                status: "needs_triage", limit: 200
-            )
-            async let deliveryFailedTask = appModel.apiClient.fetchTriageSegments(
-                status: "delivery_failed", limit: 200
-            )
-            async let directoryTask = appModel.apiClient.fetchDirectory()
-            async let progressTask = appModel.apiClient.fetchTriageProgress()
-            async let retiredTask = appModel.apiClient.fetchRetiredEligibility(thresholdMonths: archiveMonths)
-            async let rosterStatusTask = appModel.apiClient.fetchRosterRefreshStatus()
-            async let settingsTask = appModel.apiClient.fetchSettings()
+        guard !loadingCoreData else { return }
+        loadingCoreData = true
+        defer { loadingCoreData = false }
 
-            let alignmentItems = (try? await alignmentTask) ?? []
-            let needsTriageItems = (try? await needsTriageTask) ?? []
-            let deliveryFailedItems = (try? await deliveryFailedTask) ?? []
-            let dir = try? await directoryTask
-            let progress = try? await progressTask
-            let retired = try? await retiredTask
-            let rosterRefresh = try? await rosterStatusTask
-            let settingsResponse = try? await settingsTask
+        async let alignmentTask = appModel.apiClient.fetchTriageSegments(
+            status: "pending_alignment", limit: 200
+        )
+        async let needsTriageTask = appModel.apiClient.fetchTriageSegments(
+            status: "needs_triage", limit: 200
+        )
+        async let deliveryFailedTask = appModel.apiClient.fetchTriageSegments(
+            status: "delivery_failed", limit: 200
+        )
+        async let directoryTask = appModel.apiClient.fetchDirectory()
+        async let progressTask = appModel.apiClient.fetchTriageProgress()
+        async let rosterStatusTask = appModel.apiClient.fetchRosterRefreshStatus()
+        async let settingsTask = appModel.apiClient.fetchSettings()
+
+        do {
+            let (
+                alignmentItems,
+                needsTriageItems,
+                deliveryFailedItems,
+                dir,
+                progress,
+                rosterRefresh,
+                settingsResponse
+            ) = try await (
+                alignmentTask,
+                needsTriageTask,
+                deliveryFailedTask,
+                directoryTask,
+                progressTask,
+                rosterStatusTask,
+                settingsTask
+            )
 
             items = alignmentItems + needsTriageItems + deliveryFailedItems
-            if let dir { directory = dir }
-            if let progress {
-                pipelineStats = progress
-                if let threshold = progress.archiveThresholdMonths { archiveMonths = threshold }
-                hasMore = (progress.pendingTriage ?? 0) > 0 || (progress.gatePending ?? 0) > 0
+            directory = dir
+            pipelineStats = progress
+            rosterStatus = rosterRefresh
+            settings = settingsResponse
+            if let threshold = progress.archiveThresholdMonths { archiveMonths = threshold }
+            hasMore = (progress.pendingTriage ?? 0) > 0 || (progress.gatePending ?? 0) > 0
+            let profiles = settingsResponse.modelProfiles ?? []
+            let primary = profiles.first { $0.id == settingsResponse.modelAssignments?.triageProfileId }
+            let cloudFallback = profiles.first {
+                $0.id != primary?.id && $0.enabled != false && $0.location == "cloud"
             }
-            if let retired {
-                retiredData = retired
-                retiredError = nil
-            } else {
-                retiredData = nil
-                retiredError = "当前没有可用的花名册快照"
-            }
-            if let rosterRefresh { rosterStatus = rosterRefresh }
-            if let settingsResponse {
-                let profiles = settingsResponse.modelProfiles ?? []
-                let primary = profiles.first { $0.id == settingsResponse.modelAssignments?.triageProfileId }
-                let cloudFallback = profiles.first {
-                    $0.id != primary?.id && $0.enabled != false && $0.location == "cloud"
-                }
-                settings = settingsResponse
-                modelRouting = ModelRouting(primary: primary, cloudFallback: cloudFallback)
-            }
+            modelRouting = ModelRouting(primary: primary, cloudFallback: cloudFallback)
+            coreLoadError = nil
 
-            // attentionCount 已根据新 items 重算；align 视图无待处理项时自动切走
             if view == .align && attentionCount == 0 {
                 view = suggestedView
             }
-            pushActivity()
         } catch {
+            coreLoadError = error.localizedDescription
             notify(error.localizedDescription)
+        }
+
+        do {
+            retiredData = try await appModel.apiClient.fetchRetiredEligibility(
+                thresholdMonths: archiveMonths
+            )
+            retiredError = nil
+        } catch {
+            retiredError = error.localizedDescription
         }
     }
 
@@ -1148,301 +1171,75 @@ struct PipelineView: View {
             await MainActor.run {
                 historyItems = reset ? page : historyItems + page
                 historyHasMore = page.count == 100
+                historyLoadError = nil
                 historyLoading = false
             }
         } catch {
             await MainActor.run {
+                historyLoadError = error.localizedDescription
                 historyLoading = false
                 notify(error.localizedDescription)
             }
         }
     }
 
-    // MARK: - 确定性初筛循环
+    // MARK: - 后端长任务
 
     @MainActor
-    private func runDeterministicScreen() async {
-        guard appModel.beginPipelineOperation("roster-gate") else {
-            notify("已有流水线长任务在运行；请等待它到达检查点或先停止")
+    private func startRosterGateTask() async {
+        guard PipelineTaskRecovery.active(
+            command: "roster-gate", in: appModel.backgroundTasks
+        ) == nil,
+        PipelineTaskRecovery.active(
+            command: "triage-publish", in: appModel.backgroundTasks
+        ) == nil else {
+            notify("已有流水线任务在运行；可切页等待或先请求安全停止")
             return
         }
-        defer { appModel.endPipelineOperation("roster-gate") }
-        let startedAt = Date()
-        var page = 0
-        var queued = 0
-        var staleArchived = 0
-        var previousWatermark = -1
-        var scanComplete = false
-
-        scanningQueue = true
-        view = .screen
-        screenStopRequested.value = false
-        screenProgress = ScreenProgressState(
-            phase: "正在按当前花名册扫描归档",
-            page: 0, queued: 0, staleArchived: 0,
-            complete: false, startedAt: startedAt
-        )
-        pushActivity()
-
         do {
-            while !screenStopRequested.value {
-                let result = try await appModel.apiClient.runRosterGate()
-                page += 1
-                queued += result.gated ?? 0
-                staleArchived += result.staleArchived ?? 0
-                let nextWatermark = result.nextWatermark ?? previousWatermark
-                scanComplete = !(result.hasMore ?? false)
-                screenProgress = ScreenProgressState(
-                    phase: scanComplete ? "确定性初筛已追平" : "已保存一页，继续扫描",
-                    page: page, queued: queued, staleArchived: staleArchived,
-                    scopedConversations: result.scopedConversations ?? 0,
-                    complete: scanComplete, startedAt: startedAt
-                )
-                pushActivity()
-                if scanComplete { break }
-                if nextWatermark <= previousWatermark {
-                    throw NSError(
-                        domain: "WCG", code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "扫描水位没有前进，已安全停止以避免重复循环"]
-                    )
-                }
-                previousWatermark = nextWatermark
-            }
-            await refresh()
-            if screenStopRequested.value {
-                notify("已在安全检查点停止扫描；本次建立 \(queued) 个待处理消息段")
-            } else {
-                notify("确定性初筛完成；本次建立 \(queued) 个待处理消息段\(staleArchived > 0 ? "，归档 \(staleArchived) 个已失效消息段" : "")")
-            }
+            let task = try await appModel.apiClient.startTask(command: "roster-gate")
+            appModel.trackBackgroundTask(task)
+            view = .screen
+            notify("确定性初筛任务已启动；切换页面不会中断")
         } catch {
-            if var sp = screenProgress {
-                sp.phase = "已停止：\(error.localizedDescription)"
-                sp.failed = true
-                screenProgress = sp
-            }
             notify(error.localizedDescription)
         }
-        scanningQueue = false
-        pushActivity()
     }
 
-    // MARK: - LLM 筛选循环
-
     @MainActor
-    private func runTriage() async {
+    private func startTriagePublishTask() async {
         guard modelRouting.primary != nil else {
-            let message = "请先在「设置与隐私」保存并选定初筛模型，再开始 LLM 筛选"
-            runProgress = RunProgressState(phase: message, startedAt: Date(), failed: true)
-            notify(message)
+            notify("请先在设置中保存并选定初筛模型")
             return
         }
-        guard appModel.beginPipelineOperation("triage") else {
-            notify("已有流水线长任务在运行；请等待它到达检查点或先停止")
+        guard PipelineTaskRecovery.active(
+            command: "roster-gate", in: appModel.backgroundTasks
+        ) == nil,
+        PipelineTaskRecovery.active(
+            command: "triage-publish", in: appModel.backgroundTasks
+        ) == nil else {
+            notify("已有流水线任务在运行；可切页等待或先请求安全停止")
             return
         }
-        defer { appModel.endPipelineOperation("triage") }
-
-        let runStartedAt = Date()
-        let runContinuously = continuousRun
-        let chunkSize = 5
-        let batchLimit = runContinuously ? Int.max : 100
-        let startedAt = Date()
-        var completed = 0
-        var pendingTriage = 0
-        var enteredReview = 0
-        var deliveryFailed = 0
-        var revisionPending = 0
-        var needsAttention = 0
-        var archived = 0
-        var deliverySystemFailureMessage = ""
-
-        running = true
-        view = .triage
-        stopRequested.value = false
-        runProgress = RunProgressState(
-            completed: 0, target: 0, continuous: runContinuously,
-            phase: "正在检查待入库队列", percent: 0,
-            startedAt: runStartedAt
-        )
-        pushActivity()
-
         do {
-            let latestStats = try await appModel.apiClient.fetchTriageProgress()
-            pendingTriage = latestStats.pendingTriage ?? 0
-            var ready = try await appModel.apiClient.fetchTriageSegments(status: "ready_delivery")
-            let initialTotal = pendingTriage + ready.count
-            var attempted = Set<String>()
-
-            while completed < batchLimit && !stopRequested.value {
-                // 优先发布 ready_delivery
-                if let deliverable = ready.first(where: { !attempted.contains($0.id) }) {
-                    attempted.insert(deliverable.id)
-                    if var rp = runProgress {
-                        rp.phase = "正在将 \(deliverable.students.first?.name ?? "一项证据") 发布到中转仓库"
-                        runProgress = rp
-                    }
-                    pushActivity()
-                    do {
-                        let delivered = try await appModel.apiClient.publishHandoffSegment(segmentId: deliverable.id)
-                        if delivered.status == "published" || delivered.status == "duplicate" {
-                            enteredReview += 1
-                        }
-                    } catch {
-                        let code = errorCode(error)
-                        let isRevision = code == "revision_requires_confirmation"
-                        if isRevision {
-                            revisionPending += 1
-                        } else {
-                            deliveryFailed += 1
-                        }
-                        let hint = deliveryFailureHint(error.localizedDescription, code: code)
-                        ready.removeAll { $0.id == deliverable.id }
-                        let elapsedSeconds = Date().timeIntervalSince(startedAt)
-                        let secondsPerItem = completed > 0 ? elapsedSeconds / Double(completed) : 0
-                        let remaining = pendingTriage + ready.count
-                        if errorScope(error) == "item" {
-                            // 单项问题已由后端隔离；修订项不是失败，留在中转包
-                            // 待确认列表，其余单项错误进入异常中心。
-                            completed += 1
-                            runProgress = RunProgressState(
-                                completed: completed, target: initialTotal, continuous: runContinuously,
-                                phase: isRevision
-                                    ? "发现证据修订，已移交中转包确认"
-                                    : "已隔离发布失败项，继续处理剩余队列",
-                                percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 0,
-                                remaining: remaining, readyRemaining: ready.count,
-                                enteredReview: enteredReview,
-                                deliveryFailed: deliveryFailed, revisionPending: revisionPending,
-                                needsAttention: needsAttention,
-                                archived: archived,
-                                etaSeconds: Double(remaining) * secondsPerItem,
-                                secondsPerItem: secondsPerItem,
-                                startedAt: runStartedAt
-                            )
-                            hasMore = pendingTriage > 0 || !ready.isEmpty
-                            pushActivity()
-                            continue
-                        }
-
-                        // 系统级错误必须停止，避免继续放大认证、服务或协议故障。
-                        deliverySystemFailureMessage = hint
-                        runProgress = RunProgressState(
-                            completed: completed, target: initialTotal, continuous: runContinuously,
-                            phase: "已安全停止：\(deliverySystemFailureMessage)",
-                            percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 0,
-                            remaining: remaining, readyRemaining: ready.count,
-                            enteredReview: enteredReview,
-                            deliveryFailed: deliveryFailed, revisionPending: revisionPending,
-                            needsAttention: needsAttention,
-                            archived: archived, etaSeconds: 0,
-                            secondsPerItem: secondsPerItem,
-                            startedAt: runStartedAt, failed: true
-                        )
-                        pushActivity()
-                        break
-                    }
-                    completed += 1
-                    ready.removeAll { $0.id == deliverable.id }
-                    let elapsedSeconds = Date().timeIntervalSince(startedAt)
-                    let secondsPerItem = completed > 0 ? elapsedSeconds / Double(completed) : 0
-                    let remaining = pendingTriage + ready.count
-                    runProgress = RunProgressState(
-                        completed: completed, target: initialTotal, continuous: runContinuously,
-                        phase: remaining > 0 ? "已保存入库结果，继续处理" : "当前入库队列已清空",
-                        percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 100,
-                        remaining: remaining, readyRemaining: ready.count,
-                        enteredReview: enteredReview,
-                        deliveryFailed: deliveryFailed, revisionPending: revisionPending,
-                        needsAttention: needsAttention,
-                        archived: archived,
-                        etaSeconds: Double(remaining) * secondsPerItem,
-                        secondsPerItem: secondsPerItem,
-                        startedAt: runStartedAt
-                    )
-                    pushActivity()
-                    continue
-                }
-
-                // 没有 ready 项则跑一批 LLM 入库
-                if pendingTriage <= 0 { break }
-                let remainingBatchCapacity = batchLimit - completed
-                let requestLimit = min(chunkSize, min(pendingTriage, remainingBatchCapacity))
-                if var rp = runProgress {
-                    rp.phase = completed > 0 ? "LLM 正在继续判断反馈价值" : "LLM 正在读取已建立的初筛队列"
-                    runProgress = rp
-                }
-                pushActivity()
-                let result = try await appModel.apiClient.runTriage(limit: requestLimit)
-                let processed = result.processed
-                pendingTriage = result.remainingPending ?? max(0, pendingTriage - processed)
-                for segment in result.segments {
-                    if segment.status == "ready_delivery" {
-                        ready.append(segment)
-                    } else {
-                        completed += 1
-                        if segment.status == "needs_triage" || segment.status == "pending_alignment" {
-                            needsAttention += 1
-                        } else {
-                            archived += 1
-                        }
-                    }
-                }
-                let elapsedSeconds = Date().timeIntervalSince(startedAt)
-                let secondsPerItem = completed > 0
-                    ? elapsedSeconds / Double(completed)
-                    : (latestStats.baselineSecondsPerItem ?? 3)
-                let remaining = pendingTriage + ready.count
-                runProgress = RunProgressState(
-                    completed: completed, target: initialTotal, continuous: runContinuously,
-                    phase: remaining > 0 ? "LLM 判断结果已保存，继续入库" : "当前入库队列已清空",
-                    percent: initialTotal > 0 ? min(100, Int(Double(completed) / Double(initialTotal) * 100)) : 100,
-                    remaining: remaining, readyRemaining: ready.count,
-                    enteredReview: enteredReview,
-                    deliveryFailed: deliveryFailed, revisionPending: revisionPending,
-                    needsAttention: needsAttention,
-                    archived: archived,
-                    etaSeconds: Double(remaining) * secondsPerItem,
-                    secondsPerItem: secondsPerItem,
-                    startedAt: runStartedAt
-                )
-                hasMore = pendingTriage > 0 || !ready.isEmpty
-                pushActivity()
-                if processed == 0 { break }
-            }
-
-            await refresh()
-            let unresolved = items.filter {
-                ["pending_alignment", "needs_triage", "delivery_failed"].contains($0.status ?? "")
-            }.count
-            if !deliverySystemFailureMessage.isEmpty {
-                notify("中转仓库发布失败，已立即停止；剩余队列完整保留。\(deliverySystemFailureMessage)")
-            } else if stopRequested.value {
-                notify("已在安全检查点停止；本次处理 \(completed) 项，\(enteredReview) 项已发布到中转仓库")
-            } else {
-                var summary = "LLM 筛选完成 \(completed) 项：\(enteredReview) 项已发布到中转仓库"
-                if deliveryFailed > 0 {
-                    summary += "，\(deliveryFailed) 项发布失败"
-                }
-                if revisionPending > 0 {
-                    summary += "，\(revisionPending) 项等待修订确认（前往中转包批量发布）"
-                }
-                notify(summary)
-            }
-            if unresolved > 0 && deliverySystemFailureMessage.isEmpty {
-                view = .align
-            }
+            let task = try await appModel.apiClient.startTask(
+                command: "triage-publish",
+                continuous: continuousRun,
+                limit: continuousRun ? nil : 100
+            )
+            appModel.trackBackgroundTask(task)
+            view = .triage
+            notify("LLM 筛选与中转发布任务已启动；进度由后端保存")
         } catch {
-            if var rp = runProgress {
-                rp.phase = "已停止：\(error.localizedDescription)"
-                rp.failed = true
-                runProgress = rp
-            }
             notify(error.localizedDescription)
         }
-        running = false
-        pushActivity()
     }
 
+    @MainActor
+    private func stopTask(_ task: TaskInfo?) async {
+        guard let task else { return }
+        _ = await appModel.stopBackgroundTask(task)
+    }
     // MARK: - 单项操作
 
     @MainActor
@@ -1480,6 +1277,15 @@ struct PipelineView: View {
 
     @MainActor
     private func retryTriage(_ item: TriageSegment) async {
+        guard retrying == nil, !pipelineBusy else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        guard appModel.beginPipelineOperation("pipeline-item-retry") else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("pipeline-item-retry") }
         retrying = item.id
         defer { retrying = nil }
         do {
@@ -1506,6 +1312,15 @@ struct PipelineView: View {
 
     @MainActor
     private func retryDelivery(_ item: TriageSegment) async {
+        guard retrying == nil, !pipelineBusy else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        guard appModel.beginPipelineOperation("pipeline-item-retry") else {
+            notify("已有流水线任务在运行；请等待它到达检查点或先停止")
+            return
+        }
+        defer { appModel.endPipelineOperation("pipeline-item-retry") }
         retrying = item.id
         defer { retrying = nil }
         do {

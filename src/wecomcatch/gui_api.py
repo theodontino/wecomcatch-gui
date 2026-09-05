@@ -113,6 +113,7 @@ from .handoff import (
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
 from .message_packages import (
+    MessagePackageError,
     count_candidate_message_packages,
     list_candidate_message_packages,
     load_archived_message_package,
@@ -136,6 +137,7 @@ from .summary_service import (
 )
 from .triage import (
     ROSTER_GATE_VERSION,
+    TriageSystemError,
     exact_name_candidates,
     run_semantic_triage,
 )
@@ -158,6 +160,12 @@ PROXY_HEADERS = {
 PIPELINE_OPERATION_LOCK = Lock()
 ROSTER_STALE_HOURS = 24
 ROSTER_EXPIRED_HOURS = 24 * 7
+ROSTER_CONVERSATION_WATERMARKS_SETTING = "rosterGateConversationWatermarksV1"
+ITEM_TRIAGE_ERROR_REASONS = {
+    "model_invalid_response": "model_failed:invalid_output",
+    "model_invalid_message_reference": "model_failed:invalid_message_reference",
+    "model_missing_evidence": "model_failed:missing_evidence",
+}
 
 
 @contextmanager
@@ -206,24 +214,151 @@ def _exclusive_pipeline_operation(function):
     return wrapped
 
 
+def _filtered_conversation_ids() -> set[str]:
+    with _connect_archive() as connection:
+        rows = connection.execute(
+            "SELECT id FROM conversation_current_state WHERE is_filtered!=0"
+        ).fetchall()
+    return {str(row["id"]) for row in rows}
+
+
+def _require_segment_in_current_scope(segment_id: str, source_id: str = "") -> dict:
+    current_source_id = source_id or source_profile()["id"]
+    try:
+        segment = get_triage_segment(segment_id, source_id=current_source_id)
+    except ValueError as error:
+        raise HTTPException(
+            404,
+            {
+                "code": "segment_not_found",
+                "scope": "item",
+                "retryable": False,
+                "message": "当前来源中不存在该项目",
+            },
+        ) from error
+    if segment["conversationId"] in _filtered_conversation_ids():
+        raise HTTPException(
+            409,
+            {
+                "code": "conversation_filtered",
+                "scope": "item",
+                "retryable": False,
+                "message": "已过滤会话不能进入筛选或中转流程",
+            },
+        )
+    return segment
+
+
+def _require_segments_in_current_scope(segment_ids: list[str], source_id: str) -> list[dict]:
+    filtered_ids = _filtered_conversation_ids()
+    segments = []
+    for segment_id in segment_ids:
+        try:
+            segment = get_triage_segment(segment_id, source_id=source_id)
+        except ValueError as error:
+            raise HTTPException(
+                404,
+                {
+                    "code": "segment_not_found",
+                    "scope": "item",
+                    "retryable": False,
+                    "message": "当前来源中不存在该项目",
+                },
+            ) from error
+        if segment["conversationId"] in filtered_ids:
+            raise HTTPException(
+                409,
+                {
+                    "code": "conversation_filtered",
+                    "scope": "item",
+                    "retryable": False,
+                    "message": "已过滤会话不能进入筛选或中转流程",
+                },
+            )
+        segments.append(segment)
+    return segments
+
+
+def _isolate_triage_item(segment: dict, reason_code: str) -> dict:
+    batch_update_triage_status(
+        [segment["id"]],
+        "needs_triage",
+        reason_code,
+        expected_source_id=segment["sourceId"],
+    )
+    return get_triage_segment(segment["id"], source_id=segment["sourceId"])
+
+
+def _complete_isolated_triage_retry(
+    segment: dict,
+    reason_code: str,
+    source_id: str,
+    run_id: str,
+    started_at: float,
+) -> dict:
+    saved = _isolate_triage_item(segment, reason_code)
+    duration_ms = _elapsed_ms(started_at)
+    counts = _pipeline_run_counts(source_id)
+    update_pipeline_run(
+        run_id,
+        "checkpoint",
+        processed_delta=1,
+        failed_delta=1,
+        duration_delta_ms=duration_ms,
+        **counts,
+    )
+    record_pipeline_event(
+        "triage_retry",
+        "blocked",
+        source_id=source_id,
+        run_id=run_id,
+        item_count=1,
+        duration_ms=duration_ms,
+        error_code=reason_code,
+        metrics={
+            **_pipeline_event_metrics(counts),
+            "processedCount": 1,
+            "unresolvedItemCount": 1,
+            "resultingStatus": saved["status"],
+        },
+    )
+    return saved
+
+
 def _elapsed_ms(started_at: float) -> int:
     return max(0, int(round((perf_counter() - started_at) * 1000)))
 
 
 def _pipeline_error_code(error: Exception) -> str:
     if isinstance(error, HTTPException):
+        detail = error.detail
+        if isinstance(detail, dict) and detail.get("code"):
+            return str(detail["code"])
         return f"http_{error.status_code}"
-    return type(error).__name__
+    return str(getattr(error, "code", type(error).__name__))
+
+
+def _triage_error_detail(error: TriageSystemError) -> dict:
+    return {
+        "code": error.code,
+        "scope": error.scope,
+        "retryable": error.retryable,
+        "message": str(error),
+    }
 
 
 def _pipeline_run_counts(source_id: str) -> dict:
-    counts = triage_incomplete_summary(source_id)
+    counts = triage_incomplete_summary(
+        source_id,
+        active_only=True,
+        excluded_conversation_ids=_filtered_conversation_ids(),
+    )
     return {
         "pending_count": counts["pendingTriage"],
         "ready_count": counts["readyDelivery"],
         "archived_count": counts["archivedOnly"] + counts["retiredArchived"],
-        "needs_triage_count": counts["needsTriage"],
-        "pending_alignment_count": counts["pendingAlignment"],
+        "needs_triage_count": counts["needsTriage"] + counts["deliveryFailed"],
+        "pending_alignment_count": counts["pendingAlignment"] + counts["otherReview"],
         "delivered_count": counts["delivered"],
     }
 
@@ -265,6 +400,90 @@ def _pipeline_has_unresolved_work(counts: dict) -> bool:
             counts["pending_alignment_count"],
         )
     )
+
+
+def _roster_conversation_watermarks(stored: dict, source_id: str) -> dict[str, int]:
+    payload = stored.get(ROSTER_CONVERSATION_WATERMARKS_SETTING) or {}
+    sources = payload.get("sources") if isinstance(payload, dict) else {}
+    raw = sources.get(source_id) if isinstance(sources, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for conversation_id, watermark in raw.items():
+        try:
+            result[str(conversation_id)] = max(0, int(watermark))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _initial_roster_conversation_watermark(source_id: str, conversation_id: str) -> int:
+    """Bridge existing global-cursor installs into per-conversation checkpoints."""
+    with _connect_gui() as connection:
+        row = connection.execute(
+            """SELECT MAX(source_watermark) AS source_watermark
+               FROM triage_segments WHERE source_id=? AND conversation_id=?""",
+            (source_id, conversation_id),
+        ).fetchone()
+    return int(row["source_watermark"] or 0)
+
+
+def _save_roster_conversation_watermarks(source_id: str, cursors: dict[str, int]) -> None:
+    stored = load_settings()
+    payload = stored.get(ROSTER_CONVERSATION_WATERMARKS_SETTING) or {}
+    sources = dict(payload.get("sources") or {}) if isinstance(payload, dict) else {}
+    sources[source_id] = {
+        str(conversation_id): max(0, int(watermark))
+        for conversation_id, watermark in cursors.items()
+    }
+    save_setting(
+        ROSTER_CONVERSATION_WATERMARKS_SETTING,
+        {"version": 1, "sources": sources},
+    )
+
+
+def _archive_stale_roster_segments(source_id: str, active_ids: set[str]) -> int:
+    """Remove no-longer-scoped work before the publish task can consume it."""
+    stale_statuses = {
+        "pending_triage",
+        "pending_alignment",
+        "other_review",
+        "needs_triage",
+        "ready_delivery",
+        "delivery_failed",
+    }
+    stale_archived = 0
+    with _connect_gui() as connection:
+        placeholders = ",".join("?" for _ in stale_statuses)
+        rows = connection.execute(
+            f"""SELECT id, conversation_id FROM triage_segments
+                WHERE status IN ({placeholders}) AND source_id=?
+                  AND deferred_at IS NULL AND trashed_at IS NULL""",
+            (*tuple(stale_statuses), source_id),
+        ).fetchall()
+        now = datetime.now(timezone.utc).isoformat()
+        for row in rows:
+            if row["conversation_id"] in active_ids:
+                continue
+            connection.execute(
+                "UPDATE triage_segments SET status='archived_only', updated_at=? WHERE id=?",
+                (now, row["id"]),
+            )
+            stale_archived += 1
+    return stale_archived
+
+
+def _existing_triage_fingerprints(fingerprints: list[str]) -> set[str]:
+    unique = list(dict.fromkeys(item for item in fingerprints if item))
+    if not unique:
+        return set()
+    placeholders = ",".join("?" for _ in unique)
+    with _connect_gui() as connection:
+        rows = connection.execute(
+            f"SELECT fingerprint FROM triage_segments WHERE fingerprint IN ({placeholders})",
+            unique,
+        ).fetchall()
+    return {str(row["fingerprint"]) for row in rows}
 
 
 def _scan_recommendation_response(recommendation: dict) -> dict:
@@ -336,7 +555,7 @@ class DraftFillRequest(BaseModel):
 
 class DraftLiveMatchRequest(BaseModel):
     conversationIds: list[str] = Field(min_length=1, max_length=100)
-    scope: str = Field(default="visible", pattern="^(visible|recent|extended|expanded)$")
+    scope: str = Field(default="visible", pattern="^(visible|recent|extended|expanded|auto)$")
 
 
 class DeleteDataRequest(BaseModel):
@@ -482,6 +701,8 @@ class ExceptionSegmentIdsRequest(BaseModel):
 
 class TaskStartRequest(BaseModel):
     scanMode: Optional[str] = Field(default=None, pattern="^(quick|full)$")
+    continuous: Optional[bool] = None
+    limit: Optional[int] = Field(default=None, ge=1, le=10000)
 
 
 class DirectionRepairRequest(BaseModel):
@@ -651,6 +872,28 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/tasks/{command}")
     def start_task(command: str, payload: Optional[TaskStartRequest] = None):
         try:
+            if command in {"roster-gate", "triage-publish"}:
+                if payload is not None and payload.scanMode is not None:
+                    raise HTTPException(400, "scan mode is only valid for sync-start")
+                continuous = (
+                    True
+                    if command == "roster-gate"
+                    else bool(payload.continuous)
+                    if payload is not None
+                    else False
+                )
+                limit = payload.limit if payload is not None and payload.limit is not None else 100
+                if command == "roster-gate":
+                    runner = _roster_gate_task_checkpoint
+                else:
+                    runner = _triage_publish_task_checkpoint
+                return TASKS.start_pipeline_task(
+                    command,
+                    runner,
+                    operation_lock=PIPELINE_OPERATION_LOCK,
+                    continuous=continuous,
+                    limit=limit,
+                )
             restore_unread = unread_operation_settings().get("restoreUnreadEnabled", False)
             kwargs = {"restore_unread": restore_unread}
             scan_mode = payload.scanMode if payload is not None else None
@@ -670,8 +913,32 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 kwargs["scan_mode"] = scan_mode
             elif command != "sync-start" and scan_mode is not None:
                 raise HTTPException(400, "scan mode is only valid for sync-start")
+            if payload is not None and (
+                payload.continuous is not None or payload.limit is not None
+            ):
+                raise HTTPException(400, "pipeline options require a pipeline task")
             return TASKS.start_cli_task(command, **kwargs)
         except ValueError as error:
+            if str(error) == "pipeline_busy":
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "pipeline_busy",
+                        "scope": "system",
+                        "retryable": True,
+                        "message": "已有流水线任务正在运行",
+                    },
+                ) from error
+            if str(error) == "task_checkpoint_persist_failed":
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "task_checkpoint_persist_failed",
+                        "scope": "system",
+                        "retryable": True,
+                        "message": "流水线任务无法安全保存，未开始执行",
+                    },
+                ) from error
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/tasks/{task_id}/stop")
@@ -779,6 +1046,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/conversations/{conversation_id}/messages")
     def messages(conversation_id: str, limit: int = 200):
         with _connect_archive() as connection:
+            state = connection.execute(
+                "SELECT is_filtered FROM conversation_current_state WHERE id=?",
+                (conversation_id,),
+            ).fetchone()
+            if state is None or bool(state["is_filtered"]):
+                raise HTTPException(404, "conversation not found")
             rows = connection.execute(
                 """SELECT id, sent_at, time_context, sender,
                           COALESCE(direction, 'unknown') AS direction, message_type,
@@ -792,6 +1065,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/conversations/{conversation_id}/draft")
     def fill_draft(conversation_id: str, request: DraftFillRequest):
         try:
+            source_id = source_profile()["id"]
             pending_mapping = None
             mapping_decision = (
                 "remember"
@@ -803,6 +1077,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     assert_draft_student_mapping(
                         request.studentId,
                         conversation_id,
+                        source_id=source_id,
                         allow_explicit_ambiguous=(
                             request.useCurrentSelection and mapping_decision != "none"
                         ),
@@ -885,6 +1160,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         try:
             if request.scope == "visible":
                 return match_recent_conversations(request.conversationIds, visible_only=True)
+            if request.scope == "auto":
+                return match_recent_conversations(
+                    request.conversationIds,
+                    expand_as_needed=True,
+                )
             row_limit = {
                 "recent": 50,
                 "extended": 150,
@@ -909,7 +1189,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/draft-packages/preview")
     def preview_draft_package_route(request: dict):
         try:
-            return preview_draft_package(request)
+            return preview_draft_package(
+                request,
+                source_id=source_profile()["id"],
+                excluded_conversation_ids=_filtered_conversation_ids(),
+            )
         except DraftPackageError as error:
             raise HTTPException(
                 400,
@@ -964,14 +1248,29 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.post("/api/v1/directory/binding-suggestions/{suggestion_id}/accept")
     def accept_binding_suggestion(suggestion_id: str):
+        source_id = source_profile()["id"]
         stored = load_settings()
         suggestions = stored.get("rosterBindingSuggestions") or []
         suggestion = next(
-            (item for item in suggestions if item.get("id") == suggestion_id),
+            (
+                item
+                for item in suggestions
+                if item.get("id") == suggestion_id and item.get("sourceId") == source_id
+            ),
             None,
         )
         if suggestion is None or suggestion.get("status") != "pending":
             raise HTTPException(404, "binding suggestion is no longer pending")
+        if suggestion.get("conversationId") in _filtered_conversation_ids():
+            raise HTTPException(
+                409,
+                {
+                    "code": "conversation_filtered",
+                    "scope": "item",
+                    "retryable": False,
+                    "message": "已过滤会话不能建立花名册绑定",
+                },
+            )
         try:
             snapshot = get_directory_snapshot(suggestion["snapshotVersion"])
             student = next(
@@ -997,19 +1296,36 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     def triage_segments(status: str = "", limit: int = 0, offset: int = 0):
         if limit < 0 or limit > 500 or offset < 0:
             raise HTTPException(422, "triage pagination is out of range")
-        return list_triage_segments(status=status, limit=limit, offset=offset)
+        source_id = source_profile()["id"]
+        filtered = _filtered_conversation_ids()
+        items = [
+            item
+            for item in list_triage_segments(status=status, source_id=source_id)
+            if item["conversationId"] not in filtered
+        ]
+        return items[offset : offset + limit] if limit else items[offset:]
 
     @app.get("/api/v1/handoff")
+    @_exclusive_pipeline_operation
     def local_handoff_overview():
-        return handoff_overview()
+        return handoff_overview(
+            source_id=source_profile()["id"],
+            excluded_conversation_ids=_filtered_conversation_ids(),
+        )
 
     @app.post("/api/v1/handoff/publish")
+    @_exclusive_pipeline_operation
     def publish_local_handoff(request: HandoffPublishRequest):
+        source_id = source_profile()["id"]
         try:
             if request.segmentIds:
+                _require_segments_in_current_scope(request.segmentIds, source_id)
                 revision_segment_ids = {
                     item["segmentId"]
-                    for item in detect_revision_candidates(segment_ids=set(request.segmentIds))
+                    for item in detect_revision_candidates(
+                        segment_ids=set(request.segmentIds),
+                        source_id=source_id,
+                    )
                 }
                 results, errors = [], []
                 for segment_id in request.segmentIds:
@@ -1022,20 +1338,32 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                         )
                         continue
                     try:
-                        results.append(publish_segment(segment_id))
+                        results.append(publish_segment(segment_id, expected_source_id=source_id))
                     except HandoffError as error:
                         errors.append({"packageId": segment_id, "code": error.code})
+                filtered_ids = _filtered_conversation_ids()
                 return {
                     "published": sum(item["status"] == "published" for item in results),
                     "duplicates": sum(item["status"] == "duplicate" for item in results),
                     "failed": len(errors),
                     "attempted": len(results) + len(errors),
                     "blockedRevisions": len(revision_segment_ids),
-                    "remainingReady": len(list_triage_segment_references({"ready_delivery"})),
+                    "remainingReady": sum(
+                        not item.get("deferredAt")
+                        and not item.get("trashedAt")
+                        and item.get("conversationId") not in filtered_ids
+                        for item in list_triage_segment_references(
+                            {"ready_delivery"}, source_id=source_id
+                        )
+                    ),
                     "items": results,
                     "errors": errors,
                 }
-            return publish_ready(request.limit)
+            return publish_ready(
+                request.limit,
+                source_id=source_id,
+                excluded_conversation_ids=_filtered_conversation_ids(),
+            )
         except HandoffError as error:
             raise HTTPException(
                 409,
@@ -1048,14 +1376,17 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             ) from error
 
     @app.post("/api/v1/handoff/publish/{segment_id}")
+    @_exclusive_pipeline_operation
     def publish_local_handoff_segment(segment_id: str):
+        source_id = source_profile()["id"]
         try:
-            if detect_revision_candidates(segment_ids={segment_id}):
+            _require_segment_in_current_scope(segment_id, source_id)
+            if detect_revision_candidates(segment_ids={segment_id}, source_id=source_id):
                 raise HandoffError(
                     "revision_requires_confirmation",
                     "changed evidence must be published through its revision candidate",
                 )
-            return publish_segment(segment_id)
+            return publish_segment(segment_id, expected_source_id=source_id)
         except HandoffError as error:
             raise HTTPException(
                 409,
@@ -1068,14 +1399,17 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             ) from error
 
     @app.post("/api/v1/handoff/revisions/{package_id}/publish")
+    @_exclusive_pipeline_operation
     def publish_local_handoff_revision(
         package_id: str,
         payload: HandoffRevisionPublishRequest,
     ):
+        source_id = source_profile()["id"]
         try:
             return publish_revision(
                 package_id,
                 expected_fingerprint=payload.evidenceFingerprint,
+                expected_source_id=source_id,
             )
         except HandoffError as error:
             raise HTTPException(
@@ -1095,10 +1429,17 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/triage/progress")
     def triage_progress():
         source_id = source_profile()["id"]
-        gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
+        # Roster gating now has one cursor per conversation. A single global
+        # count can under-report backfilled conversations, so do not publish a
+        # false zero until an exact scoped aggregate is available.
+        gate_remaining = None
         triage_remaining = count_candidate_message_packages(get_triage_watermark(source_id))
         totals = triage_totals(source_id)
-        incomplete = triage_incomplete_summary(source_id)
+        incomplete = triage_incomplete_summary(
+            source_id,
+            active_only=True,
+            excluded_conversation_ids=_filtered_conversation_ids(),
+        )
         result = {
             "sourceId": source_id,
             "gatePending": gate_remaining,
@@ -1112,7 +1453,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         }
         pending = sum(
             int(result.get(key) or 0)
-            for key in ("pendingTriage", "readyDelivery", "needsTriage", "pendingAlignment")
+            for key in (
+                "pendingTriage",
+                "readyDelivery",
+                "needsTriage",
+                "pendingAlignment",
+                "deliveryFailed",
+                "otherReview",
+            )
         )
         result["operationalState"] = operational_state(
             {
@@ -1123,9 +1471,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         )
         return result
 
-    @app.post("/api/v1/roster-gate/run")
-    @_exclusive_pipeline_operation
-    def run_roster_gate():
+    def _run_roster_gate_checkpoint(checkpoint_limit: int):
         """One-click scoped gate — only ST-roster conversations with 3-month activity.
 
         Finds conversations that (a) title-match a roster name or have a valid
@@ -1144,19 +1490,24 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             ),
             {},
         )
-        run = start_pipeline_run(
-            source_id,
-            trigger="gui",
-            model_profile_id=profile.get("id") or "",
-            model_name=profile.get("model") or "",
-        )
+        run = _ensure_pipeline_run(source_id, "gui", profile)
         try:
             snapshot = _require_cached_directory(for_new_queue=True)
+            # Keep this guard local to the mutating checkpoint as well as in the
+            # cache helper. No stale cleanup or cursor write may happen if an
+            # empty provider response is ever passed through by another caller.
+            if not snapshot.get("students"):
+                raise RuntimeError("roster_snapshot_empty")
             roster_names = [
                 str(s.get("name") or "").strip()
                 for s in snapshot.get("students") or []
                 if s.get("name")
             ]
+            roster_student_ids = {
+                str(student.get("id") or "")
+                for student in snapshot.get("students") or []
+                if student.get("id")
+            }
             cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
 
             # Collect candidate conversation IDs
@@ -1164,26 +1515,41 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             with _connect_archive() as archive_conn:
                 for name in roster_names:
                     for row in archive_conn.execute(
-                        "SELECT id FROM conversation_current_state WHERE title LIKE ?",
+                        """SELECT id FROM conversation_current_state
+                           WHERE title LIKE ? AND is_filtered=0""",
                         (f"%{name}%",),
                     ).fetchall():
                         candidate_ids.add(row["id"])
-            # Also add from source_identity_mappings (gui DB)
-            with _connect_gui() as gui_conn:
-                mapped_rows = gui_conn.execute(
-                    "SELECT DISTINCT conversation_id FROM source_identity_mappings WHERE status='valid'"
-                ).fetchall()
-                candidate_ids.update(row["conversation_id"] for row in mapped_rows)
+            # A remembered conversation remains in scope only while its exact
+            # Student Track identity is still in this source's current roster.
+            if roster_student_ids:
+                with _connect_gui() as gui_conn:
+                    placeholders = ",".join("?" for _ in roster_student_ids)
+                    mapped_rows = gui_conn.execute(
+                        f"""SELECT DISTINCT conversation_id FROM source_identity_mappings
+                            WHERE status='valid' AND source_id=?
+                              AND student_id IN ({placeholders})""",
+                        (source_id, *tuple(roster_student_ids)),
+                    ).fetchall()
+                    candidate_ids.update(row["conversation_id"] for row in mapped_rows)
             # Filter by 3-month activity in archive
             active_ids: list[str] = []
             with _connect_archive() as archive_conn:
                 for cid in candidate_ids:
                     row = archive_conn.execute(
-                        "SELECT MAX(created_at) AS last_at FROM messages WHERE conversation_id=?",
-                        (cid,),
+                        """SELECT 1 AS active FROM messages m
+                           JOIN conversation_current_state c ON c.id=m.conversation_id
+                           WHERE m.conversation_id=? AND c.is_filtered=0
+                             AND datetime(COALESCE(NULLIF(m.sent_at, ''), m.created_at))
+                                 >= datetime(?)
+                           LIMIT 1""",
+                        (cid, cutoff),
                     ).fetchone()
-                    if row and row["last_at"] and str(row["last_at"]) >= cutoff:
+                    if row and row["active"]:
                         active_ids.append(cid)
+
+            active_id_set = set(active_ids)
+            stale_archived = _archive_stale_roster_segments(source_id, active_id_set)
             if not active_ids:
                 save_roster_gate_watermark(source_id, get_roster_gate_watermark(source_id))
                 duration_ms = _elapsed_ms(started_at)
@@ -1204,6 +1570,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     metrics={
                         **_pipeline_event_metrics(counts),
                         "gatedCount": 0,
+                        "staleArchivedCount": stale_archived,
                         "scopedConversationCount": 0,
                     },
                 )
@@ -1212,20 +1579,48 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "gated": 0,
                     "archived": 0,
                     "pendingTriage": 0,
+                    "staleArchived": stale_archived,
                     "scopedConversations": 0,
+                    "hasMore": False,
                     "directoryVersion": snapshot["version"],
                     "runId": run["id"],
                 }
-            start_watermark = get_roster_gate_watermark(source_id)
-            package_result = list_candidate_message_packages(
-                start_watermark,
-                limit=500,
-                include_low_value=True,
-                scope_conversation_ids=active_ids,
+
+            cursors = _roster_conversation_watermarks(stored, source_id)
+            bounded_limit = max(1, min(int(checkpoint_limit), 250))
+            packages = []
+            start_watermark = 0
+            selected_index = -1
+            for index, conversation_id in enumerate(sorted(active_ids)):
+                if conversation_id not in cursors:
+                    cursors[conversation_id] = _initial_roster_conversation_watermark(
+                        source_id,
+                        conversation_id,
+                    )
+                conversation_start = cursors[conversation_id]
+                current = list_candidate_message_packages(
+                    conversation_start,
+                    limit=max(1, bounded_limit - len(packages)),
+                    include_low_value=True,
+                    scope_conversation_ids=[conversation_id],
+                )
+                cursors[conversation_id] = int(current["nextWatermark"])
+                if selected_index < 0:
+                    start_watermark = conversation_start
+                selected_index = index
+                packages.extend(current["packages"])
+                if current["hasMore"] or len(packages) >= bounded_limit:
+                    break
+
+            if selected_index < 0:
+                raise RuntimeError("roster gate did not produce a checkpoint")
+            existing_fingerprints = _existing_triage_fingerprints(
+                [str(package.get("fingerprint") or "") for package in packages]
             )
-            packages = package_result["packages"]
             pending = 0
             for package in packages:
+                if package.get("fingerprint") in existing_fingerprints:
+                    continue
                 remembered = remembered_student_ids(
                     package["sourceId"],
                     package["conversation"]["id"],
@@ -1253,25 +1648,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     override_status="pending_triage",
                 )
                 pending += 1
-            # Clean up stale segments: archive existing in-pool segments whose
-            # conversation is no longer in scope (student left roster or inactive).
-            stale_archived = 0
-            stale_statuses = {"pending_triage", "pending_alignment", "other_review", "needs_triage"}
-            with _connect_gui() as gui_conn:
-                placeholders = ",".join("?" for _ in stale_statuses)
-                stale_params = tuple(stale_statuses)
-                for row in gui_conn.execute(
-                    f"SELECT id, conversation_id FROM triage_segments WHERE status IN ({placeholders})",
-                    stale_params,
-                ).fetchall():
-                    if row["conversation_id"] not in active_ids:
-                        gui_conn.execute(
-                            "UPDATE triage_segments SET status='archived_only', updated_at=? WHERE id=?",
-                            (datetime.now(timezone.utc).isoformat(), row["id"]),
-                        )
-                        stale_archived += 1
 
-            next_watermark = save_roster_gate_watermark(source_id, package_result["nextWatermark"])
+            _save_roster_conversation_watermarks(source_id, cursors)
+            next_watermark = save_roster_gate_watermark(
+                source_id,
+                max(cursors.get(conversation_id, 0) for conversation_id in active_ids),
+            )
+            has_more = selected_index < len(active_ids) - 1 or (
+                selected_index >= 0 and bool(current["hasMore"])
+            )
+            checkpoint_token = (
+                len(active_ids),
+                sum(cursors.get(conversation_id, 0) for conversation_id in active_ids),
+                max(cursors.get(conversation_id, 0) for conversation_id in active_ids),
+            )
             response = {
                 "sourceId": source_id,
                 "gated": pending,
@@ -1281,7 +1671,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 "scopedConversations": len(active_ids),
                 "startWatermark": start_watermark,
                 "nextWatermark": next_watermark,
-                "hasMore": package_result["hasMore"],
+                "hasMore": has_more,
+                "checkpointToken": ":".join(str(item) for item in checkpoint_token),
                 "directoryVersion": snapshot["version"],
                 "runId": run["id"],
             }
@@ -1306,7 +1697,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     "gatedCount": pending,
                     "staleArchivedCount": stale_archived,
                     "scopedConversationCount": len(active_ids),
-                    "hasMore": bool(package_result["hasMore"]),
+                    "hasMore": has_more,
                 },
             )
             return response
@@ -1329,17 +1720,50 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 error_code=error_code,
                 **_pipeline_run_counts(source_id),
             )
+            if str(error) in {"roster_snapshot_empty", "roster_snapshot_expired"}:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": str(error),
+                        "scope": "system",
+                        "retryable": True,
+                        "message": "花名册快照不可用于创建新队列，旧队列和水位已保留",
+                    },
+                ) from error
             raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/v1/roster-gate/run")
+    @_exclusive_pipeline_operation
+    def run_roster_gate():
+        return _run_roster_gate_checkpoint(250)
+
+    def _roster_gate_task_checkpoint(checkpoint_limit: int) -> dict:
+        result = _run_roster_gate_checkpoint(checkpoint_limit)
+        has_more = bool(result.get("hasMore"))
+        return {
+            "completedDelta": int(result.get("gated") or 0) + int(result.get("staleArchived") or 0),
+            "gatedDelta": int(result.get("gated") or 0),
+            "staleArchivedDelta": int(result.get("staleArchived") or 0),
+            "remainingCount": None if has_more else 0,
+            "readyCount": int(result.get("pendingTriage") or 0),
+            "hasMore": has_more,
+            "progressToken": result.get("checkpointToken") or result.get("nextWatermark"),
+            "runId": result.get("runId"),
+            "phase": "roster_gate_checkpoint" if has_more else "roster_gate_complete",
+        }
 
     @app.get("/api/v1/roster-gate/progress")
     def roster_gate_progress():
         source_id = source_profile()["id"]
-        gate_remaining = count_candidate_message_packages(get_roster_gate_watermark(source_id))
         totals = triage_totals(source_id)
-        incomplete = triage_incomplete_summary(source_id)
+        incomplete = triage_incomplete_summary(
+            source_id,
+            active_only=True,
+            excluded_conversation_ids=_filtered_conversation_ids(),
+        )
         return {
             "sourceId": source_id,
-            "gatePending": gate_remaining,
+            "gatePending": None,
             "pendingTriage": incomplete["pendingTriage"],
             "totalSegments": totals["segmentCount"],
         }
@@ -1366,6 +1790,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/archive-retired")
+    @_exclusive_pipeline_operation
     def archive_retired(request: RetiredArchiveRequest):
         if request.thresholdMonths not in {3, 6}:
             raise HTTPException(400, "thresholdMonths must be 3 or 6")
@@ -1407,6 +1832,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         )
         run = _ensure_pipeline_run(source_id, "api-recovery", profile)
         if profile is None:
+            error = TriageSystemError(
+                "model_not_configured",
+                "a semantic triage model profile must be selected",
+                retryable=False,
+            )
             duration_ms = _elapsed_ms(started_at)
             record_pipeline_event(
                 "semantic_triage",
@@ -1424,14 +1854,17 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 error_code="model_not_configured",
                 **_pipeline_run_counts(source_id),
             )
-            raise HTTPException(409, "a semantic triage model profile must be selected")
+            raise HTTPException(409, _triage_error_detail(error))
         try:
             snapshot = _require_cached_directory()
-            pending = [
-                item
-                for item in list_triage_segments(status="pending_triage")
-                if item["sourceId"] == source_id
-            ]
+            pending = sorted(
+                (
+                    item
+                    for item in list_triage_segments(status="pending_triage", source_id=source_id)
+                    if not item.get("deferredAt") and not item.get("trashedAt")
+                ),
+                key=lambda item: (int(item.get("sourceWatermark") or 0), item["id"]),
+            )
             requested = set(request.packageIds)
             targets = [item for item in pending if not requested or item["id"] in requested][
                 : request.limit
@@ -1442,8 +1875,22 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     package = load_archived_message_package(
                         segment.get("inputMessageIds") or segment["messageIds"],
                         segment["conversationId"],
+                        source_id=segment["sourceId"],
                     )
-                except ValueError:
+                except MessagePackageError as error:
+                    if error.code == "conversation_filtered":
+                        batch_update_triage_status(
+                            [segment["id"]],
+                            "archived_only",
+                            error.code,
+                            expected_source_id=source_id,
+                        )
+                        saved = get_triage_segment(segment["id"], source_id=source_id)
+                    else:
+                        saved = _isolate_triage_item(segment, error.code)
+                    output.append(saved)
+                    if not requested:
+                        save_triage_watermark(source_id, int(segment.get("sourceWatermark") or 0))
                     continue
                 remembered = remembered_student_ids(
                     segment["sourceId"],
@@ -1452,23 +1899,42 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     [item.get("sender") or "" for item in package.get("messages") or []],
                 )
                 candidates = exact_name_candidates(package, snapshot, remembered)
-                result = run_semantic_triage(
-                    profile,
-                    package,
-                    candidates["students"],
-                    fallback_profiles=profiles,
-                )
+                try:
+                    result = run_semantic_triage(
+                        profile,
+                        package,
+                        candidates["students"],
+                        fallback_profiles=profiles,
+                    )
+                except TriageSystemError as error:
+                    reason_code = ITEM_TRIAGE_ERROR_REASONS.get(error.code)
+                    if reason_code is None:
+                        raise
+                    saved = _isolate_triage_item(segment, reason_code)
+                    output.append(saved)
+                    if not requested:
+                        save_triage_watermark(source_id, int(segment.get("sourceWatermark") or 0))
+                    continue
                 result["ambiguousNames"] = candidates["ambiguousNames"]
-                output.append(save_triage_segment(package, result, snapshot))
+                saved = save_triage_segment(package, result, snapshot)
+                output.append(saved)
+                # A checkpoint advances only after the current item is durably saved.
+                # If the next model call fails, that item and every later item remain
+                # pending and the cursor never jumps across them.
+                if not requested:
+                    save_triage_watermark(source_id, int(saved.get("sourceWatermark") or 0))
             processed = len(output)
-            if processed:
-                max_watermark = max(item.get("sourceWatermark") or 0 for item in output)
-                save_triage_watermark(source_id, max_watermark)
+            remaining_pending = sum(
+                item["sourceId"] == source_id
+                and not item.get("deferredAt")
+                and not item.get("trashedAt")
+                for item in list_triage_segments(status="pending_triage", source_id=source_id)
+            )
             response = {
                 "processed": processed,
                 "segments": output,
-                "hasMore": len(pending) > len(targets),
-                "remainingPending": max(0, len(pending) - len(targets)),
+                "hasMore": remaining_pending > 0,
+                "remainingPending": remaining_pending,
                 "directoryVersion": snapshot["version"],
                 "runId": run["id"],
             }
@@ -1480,7 +1946,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 run["id"],
                 run_status,
                 processed_delta=processed,
-                failed_delta=0,
+                failed_delta=failure_count,
                 duration_delta_ms=duration_ms,
                 **counts,
             )
@@ -1502,6 +1968,25 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 },
             )
             return response
+        except TriageSystemError as error:
+            duration_ms = _elapsed_ms(started_at)
+            record_pipeline_event(
+                "semantic_triage",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error.code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error.code,
+                **_pipeline_run_counts(source_id),
+            )
+            raise HTTPException(409, _triage_error_detail(error)) from error
         except (RuntimeError, ValueError, sqlite3.Error) as error:
             duration_ms = _elapsed_ms(started_at)
             error_code = _pipeline_error_code(error)
@@ -1523,10 +2008,138 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             )
             raise HTTPException(409, str(error)) from error
 
+    def _triage_publish_task_state(source_id: str) -> dict:
+        filtered_ids = _filtered_conversation_ids()
+        counts = triage_incomplete_summary(
+            source_id,
+            active_only=True,
+            excluded_conversation_ids=filtered_ids,
+        )
+        active_references = [
+            item
+            for item in list_triage_segment_references(
+                {"pending_triage", "ready_delivery"}, source_id=source_id
+            )
+            if not item.get("deferredAt")
+            and not item.get("trashedAt")
+            and item.get("conversationId") not in filtered_ids
+        ]
+        pending = sum(item["status"] == "pending_triage" for item in active_references)
+        ready_references = [
+            item for item in active_references if item["status"] == "ready_delivery"
+        ]
+        revision_ids = (
+            {
+                item["segmentId"]
+                for item in detect_revision_candidates(
+                    segment_ids={item["id"] for item in ready_references},
+                    source_id=source_id,
+                )
+            }
+            if ready_references
+            else set()
+        )
+        actionable = [item for item in ready_references if item["id"] not in revision_ids]
+        attention_count = sum(
+            int(counts.get(key) or 0)
+            for key in ("needsTriage", "pendingAlignment", "deliveryFailed", "otherReview")
+        )
+        remaining_count = pending + len(ready_references) + attention_count
+        return {
+            "counts": {**counts, "pendingTriage": pending},
+            "readyReferences": ready_references,
+            "actionable": actionable,
+            "revisionCount": len(revision_ids),
+            "attentionCount": attention_count + len(revision_ids),
+            "remainingCount": remaining_count,
+            "hasMore": pending > 0 or bool(actionable),
+        }
+
+    def _triage_publish_task_checkpoint(checkpoint_limit: int) -> dict:
+        source_id = source_profile()["id"]
+        before = _triage_publish_task_state(source_id)
+        targets = before["actionable"][: max(1, min(int(checkpoint_limit), 5))]
+        run = _ensure_pipeline_run(source_id, "background-task")
+        if targets:
+            published = 0
+            attention = 0
+            for target in targets:
+                try:
+                    result = publish_segment(target["id"], expected_source_id=source_id)
+                    if result.get("status") in {"published", "duplicate"}:
+                        published += 1
+                except HandoffError as error:
+                    if error.code == "unsupported_contract":
+                        raise
+                    if error.code == "segment_paused":
+                        continue
+                    attention += 1
+                    current = get_triage_segment(target["id"], source_id=source_id)
+                    if current["status"] == "ready_delivery":
+                        batch_update_triage_status(
+                            [target["id"]],
+                            "needs_triage",
+                            f"handoff_{error.code}",
+                            expected_source_id=source_id,
+                        )
+            after = _triage_publish_task_state(source_id)
+            return {
+                "completedDelta": len(targets),
+                "publishedDelta": published,
+                "attentionDelta": attention,
+                "remainingCount": after["remainingCount"],
+                "readyCount": len(after["readyReferences"]),
+                "hasMore": after["hasMore"],
+                "progressToken": (
+                    f"{get_triage_watermark(source_id)}:"
+                    f"{after['remainingCount']}:{len(after['readyReferences'])}"
+                ),
+                "runId": run["id"],
+                "phase": "publishing_handoff",
+            }
+
+        if int(before["counts"]["pendingTriage"]) > 0:
+            result = run_triage.__wrapped__(TriageRequest(limit=checkpoint_limit))
+            statuses = [item.get("status") or "" for item in result.get("segments") or []]
+            attention = sum(
+                status in {"needs_triage", "pending_alignment", "other_review"}
+                for status in statuses
+            )
+            archived = sum(status in {"archived_only", "retired_archived"} for status in statuses)
+            completed = sum(status != "ready_delivery" for status in statuses)
+            after = _triage_publish_task_state(source_id)
+            return {
+                "completedDelta": completed,
+                "attentionDelta": attention,
+                "archivedDelta": archived,
+                "remainingCount": after["remainingCount"],
+                "readyCount": len(after["readyReferences"]),
+                "hasMore": after["hasMore"],
+                "progressToken": (
+                    f"{get_triage_watermark(source_id)}:"
+                    f"{after['remainingCount']}:{len(after['readyReferences'])}"
+                ),
+                "runId": result.get("runId") or run["id"],
+                "phase": "semantic_triage",
+            }
+
+        return {
+            "completedDelta": 0,
+            "attentionDelta": before["attentionCount"],
+            "remainingCount": before["remainingCount"],
+            "readyCount": len(before["readyReferences"]),
+            "hasMore": False,
+            "progressToken": get_triage_watermark(source_id),
+            "runId": run["id"],
+            "phase": "complete",
+        }
+
     @app.post("/api/v1/triage/{segment_id}/align")
+    @_exclusive_pipeline_operation
     def align_segment(segment_id: str, request: TriageAlignmentRequest):
         started_at = perf_counter()
         source_id = source_profile()["id"]
+        _require_segment_in_current_scope(segment_id, source_id)
         run = _ensure_pipeline_run(source_id, "manual-recovery")
         try:
             result = align_triage_segment(
@@ -1536,6 +2149,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 request.rememberSource,
                 request.identityKind,
                 request.identityKey,
+                expected_source_id=source_id,
             )
             duration_ms = _elapsed_ms(started_at)
             counts = _pipeline_run_counts(source_id)
@@ -1582,6 +2196,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(400, str(error)) from error
 
     @app.post("/api/v1/triage/{segment_id}/retry")
+    @_exclusive_pipeline_operation
     def retry_triage_segment(segment_id: str):
         started_at = perf_counter()
         source_id = source_profile()["id"]
@@ -1592,8 +2207,14 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             (item for item in profiles if item.get("id") == assignments.get("triageProfileId")),
             None,
         )
+        segment = _require_segment_in_current_scope(segment_id, source_id)
         run = _ensure_pipeline_run(source_id, "manual-recovery", profile)
         if profile is None:
+            error = TriageSystemError(
+                "model_not_configured",
+                "a semantic triage model profile must be selected",
+                retryable=False,
+            )
             duration_ms = _elapsed_ms(started_at)
             record_pipeline_event(
                 "triage_retry",
@@ -1611,15 +2232,24 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 error_code="model_not_configured",
                 **_pipeline_run_counts(source_id),
             )
-            raise HTTPException(409, "a semantic triage model profile must be selected")
+            raise HTTPException(409, _triage_error_detail(error))
         try:
-            segment = get_triage_segment(segment_id)
             if segment["status"] != "needs_triage":
                 raise ValueError("only unresolved triage segments can be retried")
-            package = load_archived_message_package(
-                segment.get("inputMessageIds") or segment["messageIds"],
-                segment["conversationId"],
-            )
+            try:
+                package = load_archived_message_package(
+                    segment.get("inputMessageIds") or segment["messageIds"],
+                    segment["conversationId"],
+                    source_id=segment["sourceId"],
+                )
+            except MessagePackageError as error:
+                return _complete_isolated_triage_retry(
+                    segment,
+                    error.code,
+                    source_id,
+                    run["id"],
+                    started_at,
+                )
             snapshot = _require_cached_directory()
             remembered = remembered_student_ids(
                 package["sourceId"],
@@ -1628,12 +2258,24 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 [item.get("sender") or "" for item in package.get("messages") or []],
             )
             candidates = exact_name_candidates(package, snapshot, remembered)
-            result = run_semantic_triage(
-                profile,
-                package,
-                candidates["students"],
-                fallback_profiles=profiles,
-            )
+            try:
+                result = run_semantic_triage(
+                    profile,
+                    package,
+                    candidates["students"],
+                    fallback_profiles=profiles,
+                )
+            except TriageSystemError as error:
+                reason_code = ITEM_TRIAGE_ERROR_REASONS.get(error.code)
+                if reason_code is None:
+                    raise
+                return _complete_isolated_triage_retry(
+                    segment,
+                    reason_code,
+                    source_id,
+                    run["id"],
+                    started_at,
+                )
             result["ambiguousNames"] = candidates["ambiguousNames"]
             saved = save_triage_segment(package, result, snapshot)
             duration_ms = _elapsed_ms(started_at)
@@ -1662,6 +2304,25 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 },
             )
             return saved
+        except TriageSystemError as error:
+            duration_ms = _elapsed_ms(started_at)
+            record_pipeline_event(
+                "triage_retry",
+                "failed",
+                source_id=source_id,
+                run_id=run["id"],
+                duration_ms=duration_ms,
+                error_code=error.code,
+            )
+            update_pipeline_run(
+                run["id"],
+                "failed",
+                failed_delta=1,
+                duration_delta_ms=duration_ms,
+                error_code=error.code,
+                **_pipeline_run_counts(source_id),
+            )
+            raise HTTPException(409, _triage_error_detail(error)) from error
         except (RuntimeError, ValueError, sqlite3.Error) as error:
             duration_ms = _elapsed_ms(started_at)
             error_code = _pipeline_error_code(error)
@@ -1686,10 +2347,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.get("/api/v1/triage/preference-recovery")
     def preview_explicit_preference_recovery():
         try:
+            source_id = source_profile()["id"]
             snapshot = _require_cached_directory()
-            archived_total = len(list_triage_segment_references({"archived_only"}))
-            direct = _explicit_preference_recovery_candidates(snapshot)
-            exchanges = _question_answer_preference_recovery_candidates(snapshot)
+            filtered_ids = _filtered_conversation_ids()
+            archived_total = sum(
+                item["conversationId"] not in filtered_ids
+                for item in list_triage_segment_references({"archived_only"}, source_id=source_id)
+            )
+            direct = _explicit_preference_recovery_candidates(snapshot, source_id)
+            exchanges = _question_answer_preference_recovery_candidates(snapshot, source_id)
             eligible = _merge_preference_recovery_candidates(direct, exchanges)
             return {
                 "archived": archived_total,
@@ -1716,8 +2382,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         if profile is None:
             raise HTTPException(409, "a semantic triage model profile must be selected")
         try:
+            source_id = source_profile()["id"]
             snapshot = _require_cached_directory()
-            targets = _preference_recovery_candidates(snapshot)[: request.limit]
+            targets = _preference_recovery_candidates(snapshot, source_id)[: request.limit]
             recovered = published = unchanged = failed = 0
             errors = []
             for target in targets:
@@ -1749,13 +2416,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                     saved = save_triage_segment(target["package"], result, snapshot)
                     if saved["status"] == "ready_delivery":
                         recovered += 1
-                        delivery = publish_segment(saved["id"])
+                        delivery = publish_segment(saved["id"], expected_source_id=source_id)
                         if delivery["status"] in {"published", "duplicate"}:
                             published += 1
                     elif saved["status"] == "archived_only":
                         unchanged += 1
                     else:
                         failed += 1
+                except TriageSystemError:
+                    raise
                 except (HandoffError, RuntimeError, ValueError, sqlite3.Error) as error:
                     failed += 1
                     errors.append(
@@ -1764,7 +2433,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                             "code": getattr(error, "code", type(error).__name__),
                         }
                     )
-            remaining = len(_preference_recovery_candidates(snapshot))
+            remaining = len(_preference_recovery_candidates(snapshot, source_id))
             return {
                 "attempted": len(targets),
                 "recovered": recovered,
@@ -1774,19 +2443,24 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 "remaining": remaining,
                 "errors": errors,
             }
+        except TriageSystemError as error:
+            raise HTTPException(409, _triage_error_detail(error)) from error
         except (RuntimeError, ValueError, sqlite3.Error) as error:
             raise HTTPException(409, str(error)) from error
 
     @app.post("/api/v1/triage/batch-status")
+    @_exclusive_pipeline_operation
     def update_triage_batch_status(request: TriageBatchStatusRequest):
         started_at = perf_counter()
         source_id = source_profile()["id"]
+        _require_segments_in_current_scope(request.segmentIds, source_id)
         run = _ensure_pipeline_run(source_id, "manual-recovery")
         try:
             result = batch_update_triage_status(
                 request.segmentIds,
                 request.status,
                 request.reasonCode,
+                expected_source_id=source_id,
             )
             duration_ms = _elapsed_ms(started_at)
             counts = _pipeline_run_counts(source_id)
@@ -1832,7 +2506,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.get("/api/v1/triage/incomplete")
     def triage_incomplete():
-        return triage_incomplete_summary(source_profile()["id"])
+        return triage_incomplete_summary(
+            source_profile()["id"],
+            active_only=True,
+            excluded_conversation_ids=_filtered_conversation_ids(),
+        )
 
     @app.get("/api/v1/exceptions")
     def exceptions(
@@ -1841,7 +2519,13 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         limit: int = 200,
     ):
         try:
-            result = list_exceptions(category=category, scope=scope, limit=limit)
+            result = list_exceptions(
+                category=category,
+                scope=scope,
+                limit=limit,
+                source_id=source_profile()["id"],
+                excluded_conversation_ids=_filtered_conversation_ids(),
+            )
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
         return {
@@ -1851,9 +2535,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         }
 
     @app.post("/api/v1/exceptions/{segment_id}/defer")
+    @_exclusive_pipeline_operation
     def defer_exception(segment_id: str):
+        source_id = source_profile()["id"]
         try:
-            return defer_segment(segment_id)
+            _require_segment_in_current_scope(segment_id, source_id)
+            return defer_segment(segment_id, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1868,9 +2555,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(404, str(error)) from error
 
     @app.post("/api/v1/exceptions/{segment_id}/resume")
+    @_exclusive_pipeline_operation
     def resume_exception(segment_id: str):
+        source_id = source_profile()["id"]
         try:
-            return resume_segment(segment_id)
+            _require_segment_in_current_scope(segment_id, source_id)
+            return resume_segment(segment_id, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1885,9 +2575,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(404, str(error)) from error
 
     @app.post("/api/v1/exceptions/{segment_id}/trash")
+    @_exclusive_pipeline_operation
     def trash_exception(segment_id: str):
+        source_id = source_profile()["id"]
         try:
-            return trash_segment(segment_id)
+            _require_segment_in_current_scope(segment_id, source_id)
+            return trash_segment(segment_id, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1902,9 +2595,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(404, str(error)) from error
 
     @app.post("/api/v1/exceptions/{segment_id}/restore")
+    @_exclusive_pipeline_operation
     def restore_exception(segment_id: str):
+        source_id = source_profile()["id"]
         try:
-            return restore_segment(segment_id)
+            _require_segment_in_current_scope(segment_id, source_id)
+            return restore_segment(segment_id, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1919,9 +2615,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(404, str(error)) from error
 
     @app.post("/api/v1/exceptions/defer")
+    @_exclusive_pipeline_operation
     def defer_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        source_id = source_profile()["id"]
         try:
-            return defer_segments(request.segmentIds)
+            _require_segments_in_current_scope(request.segmentIds, source_id)
+            return defer_segments(request.segmentIds, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1936,9 +2635,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(400, str(error)) from error
 
     @app.post("/api/v1/exceptions/resume")
+    @_exclusive_pipeline_operation
     def resume_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        source_id = source_profile()["id"]
         try:
-            return resume_segments(request.segmentIds)
+            _require_segments_in_current_scope(request.segmentIds, source_id)
+            return resume_segments(request.segmentIds, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1953,9 +2655,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(400, str(error)) from error
 
     @app.post("/api/v1/exceptions/trash")
+    @_exclusive_pipeline_operation
     def trash_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        source_id = source_profile()["id"]
         try:
-            return trash_segments(request.segmentIds)
+            _require_segments_in_current_scope(request.segmentIds, source_id)
+            return trash_segments(request.segmentIds, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -1970,9 +2675,12 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             raise HTTPException(400, str(error)) from error
 
     @app.post("/api/v1/exceptions/restore")
+    @_exclusive_pipeline_operation
     def restore_exceptions_bulk(request: ExceptionSegmentIdsRequest):
+        source_id = source_profile()["id"]
         try:
-            return restore_segments(request.segmentIds)
+            _require_segments_in_current_scope(request.segmentIds, source_id)
+            return restore_segments(request.segmentIds, expected_source_id=source_id)
         except ExceptionActionError as error:
             raise HTTPException(
                 409,
@@ -2572,7 +3280,13 @@ def _roster_policy(stored: dict = None) -> dict:
 def _roster_refresh_status() -> dict:
     stored = load_settings()
     state = stored.get("rosterRefreshState") or {}
-    suggestions = stored.get("rosterBindingSuggestions") or []
+    source_id = source_profile()["id"]
+    filtered_ids = _filtered_conversation_ids()
+    suggestions = [
+        item
+        for item in stored.get("rosterBindingSuggestions") or []
+        if item.get("sourceId") == source_id and item.get("conversationId") not in filtered_ids
+    ]
     return {
         "policy": _roster_policy(stored),
         "lastAttemptAt": state.get("lastAttemptAt"),
@@ -2605,7 +3319,8 @@ def _prepare_explicit_draft_mapping(student_id: str, conversation_id: str) -> di
             "student_mapping_missing",
             "该学生不在当前 Student Track 花名册中，不能建立会话映射",
         )
-    existing_student_ids = valid_source_identity_student_ids(conversation_id)
+    source_id = source_profile()["id"]
+    existing_student_ids = valid_source_identity_student_ids(conversation_id, source_id=source_id)
     if any(item != student_id for item in existing_student_ids):
         raise DraftPackageError(
             "student_mapping_conflict",
@@ -2623,7 +3338,7 @@ def _prepare_explicit_draft_mapping(student_id: str, conversation_id: str) -> di
             "所选企微会话不在当前可用归档中",
         )
     return {
-        "source_id": source_profile()["id"],
+        "source_id": source_id,
         "conversation_id": conversation_id,
         "conversation_title": str(row[0]),
         "student": students[0],
@@ -2696,11 +3411,13 @@ def _require_cached_directory(for_new_queue: bool = False) -> dict:
     cache = _directory_cache_status()
     if for_new_queue and cache["state"] == "expired":
         raise RuntimeError("roster_snapshot_expired")
+    if not payload.get("students"):
+        raise RuntimeError("roster_snapshot_empty")
     return payload
 
 
 def _explicit_preference_recovery_candidates(
-    snapshot: dict, inspection_limit: int = 5000
+    snapshot: dict, source_id: str, inspection_limit: int = 5000
 ) -> list[dict]:
     """Find archived explicit preference replies that map to one current student.
 
@@ -2710,12 +3427,19 @@ def _explicit_preference_recovery_candidates(
     caller still reruns the semantic model before publishing a handoff package.
     """
     eligible = []
-    references = list_triage_segment_references({"archived_only"})[: max(0, inspection_limit)]
+    filtered_ids = _filtered_conversation_ids()
+    references = list_triage_segment_references({"archived_only"}, source_id=source_id)[
+        : max(0, inspection_limit)
+    ]
     for reference in references:
+        if reference["conversationId"] in filtered_ids:
+            continue
         try:
-            segment = get_triage_segment(reference["id"])
+            segment = get_triage_segment(reference["id"], source_id=source_id)
             package = load_archived_message_package(
-                segment["messageIds"], segment["conversationId"]
+                segment["messageIds"],
+                segment["conversationId"],
+                source_id=segment["sourceId"],
             )
         except ValueError:
             continue
@@ -2741,7 +3465,7 @@ def _explicit_preference_recovery_candidates(
     return eligible
 
 
-def _question_answer_preference_recovery_candidates(snapshot: dict) -> list[dict]:
+def _question_answer_preference_recovery_candidates(snapshot: dict, source_id: str) -> list[dict]:
     """Rebuild question-answer evidence pairs missed by normal segmentation.
 
     A candidate requires one valid current-roster identity for the conversation
@@ -2756,18 +3480,23 @@ def _question_answer_preference_recovery_candidates(snapshot: dict) -> list[dict
     }
     if not current_students:
         return []
+    filtered_ids = _filtered_conversation_ids()
     by_conversation: dict[str, set[str]] = {}
     with _connect_gui() as connection:
         for conversation_id, student_id in connection.execute(
             """SELECT conversation_id, student_id
-               FROM source_identity_mappings WHERE status='valid'"""
+               FROM source_identity_mappings
+               WHERE source_id=? AND status='valid'""",
+            (source_id,),
         ).fetchall():
-            if student_id in current_students:
+            if student_id in current_students and str(conversation_id) not in filtered_ids:
                 by_conversation.setdefault(str(conversation_id), set()).add(str(student_id))
 
     published_preference_message_ids = set()
     completed_fingerprints = set()
-    for segment in list_triage_segments():
+    for segment in list_triage_segments(source_id=source_id):
+        if segment["conversationId"] in filtered_ids:
+            continue
         if segment.get("status") not in {"ready_delivery", "handoff_published"}:
             continue
         completed_fingerprints.add(str(segment.get("fingerprint") or ""))
@@ -2792,7 +3521,11 @@ def _question_answer_preference_recovery_candidates(snapshot: dict) -> list[dict
             if answer_id in published_preference_message_ids:
                 continue
             try:
-                package = load_archived_message_package([question_id, answer_id], conversation_id)
+                package = load_archived_message_package(
+                    [question_id, answer_id],
+                    conversation_id,
+                    source_id=source_id,
+                )
             except ValueError:
                 continue
             messages = package.get("messages") or []
@@ -2830,10 +3563,10 @@ def _merge_preference_recovery_candidates(*groups: list[dict]) -> list[dict]:
     return list(merged.values())
 
 
-def _preference_recovery_candidates(snapshot: dict) -> list[dict]:
+def _preference_recovery_candidates(snapshot: dict, source_id: str) -> list[dict]:
     return _merge_preference_recovery_candidates(
-        _explicit_preference_recovery_candidates(snapshot),
-        _question_answer_preference_recovery_candidates(snapshot),
+        _explicit_preference_recovery_candidates(snapshot, source_id),
+        _question_answer_preference_recovery_candidates(snapshot, source_id),
     )
 
 
@@ -2853,6 +3586,8 @@ def _refresh_roster() -> dict:
     attempt_at = now.isoformat()
     try:
         current = _directory_provider().snapshot()
+        if not current.get("students"):
+            raise RuntimeError("Student Track directory API returned an empty roster")
         save_directory_snapshot(current)
         changes = _reconcile_roster_bindings(
             previous, current, policy["bindingMode"], include_all=True
@@ -2908,6 +3643,11 @@ def _directory_refresh_error_detail(error: Exception) -> dict:
             "无法访问 macOS 钥匙串",
             False,
         ),
+        "Student Track directory API returned an empty roster": (
+            "student_track_directory_empty",
+            "Student Track 返回了空花名册，已保留上一次有效快照",
+            True,
+        ),
     }
     code, public_message, retryable = known.get(
         message,
@@ -2940,23 +3680,25 @@ def _reconcile_roster_bindings(
         if name:
             name_counts[name] = name_counts.get(name, 0) + 1
 
+    source_id = source_profile()["id"]
+    filtered_ids = _filtered_conversation_ids()
     archived = [
         item
-        for item in list_triage_segments()
+        for item in list_triage_segments(source_id=source_id)
         if item["status"]
         in {"archived_only", "retired_archived", "ready_delivery", "handoff_published"}
+        and item["conversationId"] not in filtered_ids
     ]
     stored = load_settings()
     existing = stored.get("rosterBindingSuggestions") or []
     existing_by_id = {item["id"]: item for item in existing}
     created = []
     automatic = []
-    source_id = source_profile()["id"]
     for student in newly_added:
         name = str(student.get("name") or "").strip()
         if not name or name_counts.get(name) != 1:
             continue
-        if valid_source_identity_mapping_count(str(student["id"])) > 0:
+        if valid_source_identity_mapping_count(str(student["id"]), source_id=source_id) > 0:
             continue
         candidates = {}
         for segment in archived:
@@ -2964,10 +3706,7 @@ def _reconcile_roster_bindings(
             historical_match = name in (segment.get("unmatchedStudentNames") or [])
             if not title_match and not historical_match:
                 continue
-            candidate_key = (
-                segment.get("sourceId") or source_id,
-                segment["conversationId"],
-            )
+            candidate_key = (source_id, segment["conversationId"])
             candidate = candidates.setdefault(
                 candidate_key,
                 {
@@ -2990,7 +3729,7 @@ def _reconcile_roster_bindings(
             suggestion = {
                 "id": suggestion_id,
                 "status": "pending",
-                "sourceId": segment.get("sourceId") or source_id,
+                "sourceId": source_id,
                 "conversationId": segment["conversationId"],
                 "conversationTitle": segment["conversationTitle"],
                 "studentId": student["id"],

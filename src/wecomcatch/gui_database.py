@@ -1575,8 +1575,8 @@ def _suggest_semester(package: dict, directory: dict) -> Optional[str]:
     return matches[0]["id"] if len(matches) == 1 else None
 
 
-def get_triage_segment(segment_id: str) -> dict:
-    items = list_triage_segments(segment_id=segment_id)
+def get_triage_segment(segment_id: str, *, source_id: str = "") -> dict:
+    items = list_triage_segments(segment_id=segment_id, source_id=source_id)
     if not items:
         raise ValueError("triage segment not found")
     return items[0]
@@ -1587,6 +1587,7 @@ def list_triage_segments(
     segment_id: str = "",
     limit: int = 0,
     offset: int = 0,
+    source_id: str = "",
 ) -> list:
     initialize_gui_database()
     conditions, parameters = [], []
@@ -1596,6 +1597,9 @@ def list_triage_segments(
     if segment_id:
         conditions.append("s.id=?")
         parameters.append(segment_id)
+    if source_id:
+        conditions.append("s.source_id=?")
+        parameters.append(source_id)
     where = "WHERE " + " AND ".join(conditions) if conditions else ""
     pagination = ""
     if limit > 0:
@@ -1697,7 +1701,11 @@ def triage_totals(source_id: str = "") -> dict:
     }
 
 
-def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[dict]:
+def list_triage_segment_references(
+    statuses: Optional[set[str]] = None,
+    *,
+    source_id: str = "",
+) -> list[dict]:
     """Return the small triage index needed by handoff/revision scans.
 
     Handoff candidate detection must not hydrate every segment's delivery ledger,
@@ -1706,18 +1714,23 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
     build the in-memory revision index.
     """
     initialize_gui_database()
-    parameters: tuple = ()
-    where = ""
+    parameters: list = []
+    conditions = []
     if statuses:
         ordered = sorted(statuses)
         placeholders = ",".join("?" for _ in ordered)
-        where = f" WHERE status IN ({placeholders})"
-        parameters = tuple(ordered)
+        conditions.append(f"status IN ({placeholders})")
+        parameters.extend(ordered)
+    if source_id:
+        conditions.append("source_id=?")
+        parameters.append(source_id)
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
     with connect_gui() as connection:
         rows = connection.execute(
-            "SELECT id, source_id, conversation_id, conversation_title, status, updated_at "
+            "SELECT id, source_id, conversation_id, conversation_title, status, "
+            "deferred_at, trashed_at, updated_at "
             f"FROM triage_segments{where} ORDER BY updated_at DESC",
-            parameters,
+            tuple(parameters),
         ).fetchall()
     return [
         {
@@ -1726,6 +1739,8 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
             "conversationId": row["conversation_id"],
             "conversationTitle": row["conversation_title"],
             "status": row["status"],
+            "deferredAt": row["deferred_at"],
+            "trashedAt": row["trashed_at"],
             "updatedAt": row["updated_at"],
         }
         for row in rows
@@ -1733,45 +1748,41 @@ def list_triage_segment_references(statuses: Optional[set[str]] = None) -> list[
 
 
 def set_segment_exception_state(
-    segment_id: str, *, deferred: Optional[bool] = None, trashed: Optional[bool] = None
+    segment_id: str,
+    *,
+    deferred: Optional[bool] = None,
+    trashed: Optional[bool] = None,
+    expected_source_id: str = "",
 ) -> dict:
     """Toggle the exception-center soft states (defer / trash) on a triage segment.
 
     Both flags are reversible and never delete the underlying message archive.
-    `deferred` and `trashed` accept True/False/None (None = no change). When
-    trashing, the segment is moved to ``archived_only`` so it stops being a
-    handoff candidate; untrashing restores the prior non-terminal status if
-    one is recorded, otherwise falls back to ``needs_triage``.
+    `deferred` and `trashed` accept True/False/None (None = no change). The
+    workflow status is deliberately preserved: active pipeline queries and
+    handoff publication exclude rows while either soft-state flag is set, so
+    clearing the flag returns the item to its exact previous workflow state.
     """
     initialize_gui_database()
     now = utc_now()
     with connect_gui() as connection:
         row = connection.execute(
-            "SELECT id, status, deferred_at, trashed_at FROM triage_segments WHERE id=?",
+            "SELECT id, source_id, status, deferred_at, trashed_at FROM triage_segments WHERE id=?",
             (segment_id,),
         ).fetchone()
-        if row is None:
+        if row is None or (expected_source_id and row["source_id"] != expected_source_id):
             raise ValueError("triage segment not found")
         assignments = ["updated_at=?"]
         parameters: list = [now]
         deferred_at = row["deferred_at"]
         trashed_at = row["trashed_at"]
-        current_status = row["status"]
         if deferred is True:
             deferred_at = now
         elif deferred is False:
             deferred_at = None
         if trashed is True:
             trashed_at = now
-            if current_status not in {"delivered", "handoff_published"}:
-                assignments.append("status=?")
-                parameters.append("archived_only")
         elif trashed is False:
             trashed_at = None
-            if trashed_at is None and current_status == "archived_only":
-                # Restoring from trash: bring it back into the live workflow.
-                assignments.append("status=?")
-                parameters.append("needs_triage")
         assignments.extend(["deferred_at=?", "trashed_at=?"])
         parameters.extend([deferred_at, trashed_at, segment_id])
         connection.execute(
@@ -1785,7 +1796,11 @@ def set_segment_exception_state(
 
 
 def bulk_set_segment_exception_state(
-    segment_ids: list, *, deferred: Optional[bool] = None, trashed: Optional[bool] = None
+    segment_ids: list,
+    *,
+    deferred: Optional[bool] = None,
+    trashed: Optional[bool] = None,
+    expected_source_id: str = "",
 ) -> dict:
     """Apply the same defer/trash toggle to a batch of segments.
 
@@ -1807,30 +1822,25 @@ def bulk_set_segment_exception_state(
     with connect_gui() as connection:
         for segment_id in seen:
             row = connection.execute(
-                "SELECT status, deferred_at, trashed_at FROM triage_segments WHERE id=?",
+                "SELECT source_id, status, deferred_at, trashed_at FROM triage_segments WHERE id=?",
                 (segment_id,),
             ).fetchone()
             if row is None:
                 continue
+            if expected_source_id and row["source_id"] != expected_source_id:
+                raise ValueError("triage segment not found")
             assignments = ["updated_at=?"]
             parameters: list = [now]
             deferred_at = row["deferred_at"]
             trashed_at = row["trashed_at"]
-            current_status = row["status"]
             if deferred is True:
                 deferred_at = now
             elif deferred is False:
                 deferred_at = None
             if trashed is True:
                 trashed_at = now
-                if current_status not in {"delivered", "handoff_published"}:
-                    assignments.append("status=?")
-                    parameters.append("archived_only")
             elif trashed is False:
                 trashed_at = None
-                if trashed_at is None and current_status == "archived_only":
-                    assignments.append("status=?")
-                    parameters.append("needs_triage")
             assignments.extend(["deferred_at=?", "trashed_at=?"])
             parameters.extend([deferred_at, trashed_at, segment_id])
             connection.execute(
@@ -1929,6 +1939,7 @@ def align_triage_segment(
     remember_source: bool = False,
     identity_kind: str = "conversation",
     identity_key: str = "",
+    expected_source_id: str = "",
 ) -> dict:
     snapshot = get_directory_snapshot(snapshot_version)
     indexed = {item["id"]: item for item in snapshot.get("students") or []}
@@ -1941,7 +1952,7 @@ def align_triage_segment(
             "SELECT conversation_id, conversation_title, source_id FROM triage_segments WHERE id=?",
             (segment_id,),
         ).fetchone()
-        if row is None:
+        if row is None or (expected_source_id and row["source_id"] != expected_source_id):
             raise ValueError("triage segment not found")
         connection.execute("DELETE FROM triage_student_links WHERE segment_id=?", (segment_id,))
         for student_id in unique_ids:
@@ -2021,29 +2032,34 @@ def remembered_student_ids(
     ]
 
 
-def valid_source_identity_mapping_count(student_id: str) -> int:
+def valid_source_identity_mapping_count(student_id: str, *, source_id: str = "") -> int:
     """Count distinct confirmed conversations for one Student Track identity."""
     initialize_gui_database()
+    source_clause = " AND source_id=?" if source_id else ""
+    parameters = (student_id, source_id) if source_id else (student_id,)
     with connect_gui() as connection:
         row = connection.execute(
-            """SELECT COUNT(DISTINCT conversation_id) AS count
+            f"""SELECT COUNT(DISTINCT conversation_id) AS count
                FROM source_identity_mappings
-               WHERE student_id=? AND status='valid'""",
-            (student_id,),
+               WHERE student_id=? AND status='valid'{source_clause}""",
+            parameters,
         ).fetchone()
     return int(row["count"] if row is not None else 0)
 
 
-def valid_source_identity_student_ids(conversation_id: str) -> list[str]:
+def valid_source_identity_student_ids(conversation_id: str, *, source_id: str = "") -> list[str]:
     """Return confirmed Student Track identities already bound to a conversation."""
     initialize_gui_database()
+    source_clause = " AND source_id=?" if source_id else ""
+    parameters = (conversation_id, source_id) if source_id else (conversation_id,)
     with connect_gui() as connection:
         rows = connection.execute(
-            """SELECT DISTINCT student_id
+            f"""SELECT DISTINCT student_id
                FROM source_identity_mappings
                WHERE conversation_id=? AND status='valid'
+               {source_clause}
                ORDER BY student_id""",
-            (conversation_id,),
+            parameters,
         ).fetchall()
     return [str(row["student_id"]) for row in rows]
 
@@ -2141,7 +2157,13 @@ def record_delivery(
     return dict(row)
 
 
-def batch_update_triage_status(segment_ids: list[str], status: str, reason_code: str = "") -> dict:
+def batch_update_triage_status(
+    segment_ids: list[str],
+    status: str,
+    reason_code: str = "",
+    *,
+    expected_source_id: str = "",
+) -> dict:
     """Apply a status and optional reason code to a batch of triage segments."""
     allowed = {"archived_only", "needs_triage"}
     if status not in allowed:
@@ -2153,14 +2175,25 @@ def batch_update_triage_status(segment_ids: list[str], status: str, reason_code:
     now = utc_now()
     with connect_gui() as connection:
         placeholders = ",".join("?" for _item in ids)
+        if expected_source_id:
+            source_rows = connection.execute(
+                f"SELECT id, source_id FROM triage_segments WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            if any(row["source_id"] != expected_source_id for row in source_rows):
+                raise ValueError("triage segment not found")
+        source_clause = " AND source_id=?" if expected_source_id else ""
+        source_parameters = (expected_source_id,) if expected_source_id else ()
         connection.execute(
-            f"UPDATE triage_segments SET status=?, updated_at=? WHERE id IN ({placeholders})",
-            (status, now, *ids),
+            f"UPDATE triage_segments SET status=?, updated_at=? "
+            f"WHERE id IN ({placeholders}){source_clause}",
+            (status, now, *ids, *source_parameters),
         )
         if reason_code:
             rows = connection.execute(
-                f"SELECT id, reason_codes_json FROM triage_segments WHERE id IN ({placeholders})",
-                ids,
+                f"SELECT id, reason_codes_json FROM triage_segments "
+                f"WHERE id IN ({placeholders}){source_clause}",
+                (*ids, *source_parameters),
             ).fetchall()
             for row in rows:
                 codes = json.loads(row["reason_codes_json"])
@@ -2171,20 +2204,42 @@ def batch_update_triage_status(segment_ids: list[str], status: str, reason_code:
                     (json.dumps(codes, ensure_ascii=False), now, row["id"]),
                 )
         count_row = connection.execute(
-            f"SELECT COUNT(*) AS cnt FROM triage_segments WHERE id IN ({placeholders})",
-            ids,
+            f"SELECT COUNT(*) AS cnt FROM triage_segments "
+            f"WHERE id IN ({placeholders}){source_clause}",
+            (*ids, *source_parameters),
         ).fetchone()
     return {"updated": int(count_row["cnt"]), "status": status, "reasonCode": reason_code}
 
 
-def triage_incomplete_summary(source_id: str = "") -> dict:
-    """Return per-status counts for the triage pipeline overview."""
+def triage_incomplete_summary(
+    source_id: str = "",
+    *,
+    active_only: bool = False,
+    excluded_conversation_ids: Optional[set[str]] = None,
+) -> dict:
+    """Return per-status counts for the triage pipeline overview.
+
+    Deferred and trashed rows remain queryable history, but they are not active
+    pipeline work. Progress and completion callers use ``active_only=True`` so
+    a teacher pause cannot leave the pipeline looking permanently busy.
+    """
     initialize_gui_database()
-    source_clause = "WHERE source_id=?" if source_id else ""
-    params = (source_id,) if source_id else ()
+    conditions = []
+    params: list = []
+    if source_id:
+        conditions.append("source_id=?")
+        params.append(source_id)
+    if active_only:
+        conditions.extend(("deferred_at IS NULL", "trashed_at IS NULL"))
+    excluded = sorted(str(item) for item in (excluded_conversation_ids or set()) if item)
+    if excluded:
+        placeholders = ",".join("?" for _ in excluded)
+        conditions.append(f"conversation_id NOT IN ({placeholders})")
+        params.extend(excluded)
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
     with connect_gui() as connection:
         rows = connection.execute(
-            f"SELECT status, COUNT(*) AS cnt FROM triage_segments {source_clause} GROUP BY status",
+            f"SELECT status, COUNT(*) AS cnt FROM triage_segments {where} GROUP BY status",
             params,
         ).fetchall()
     counts = {row["status"]: row["cnt"] for row in rows}
