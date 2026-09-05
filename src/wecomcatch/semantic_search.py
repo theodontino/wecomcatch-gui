@@ -772,16 +772,13 @@ def _fts_candidates(connection, query: str, limit: int = 30) -> list[dict]:
     query = str(query or "").strip()
     if not query:
         return []
+    fallback_sql = """SELECT sm.*, 1.0 AS rank
+       FROM semantic_messages sm
+       JOIN temp.semantic_candidate_rowids c ON c.rowid=sm.rowid
+       WHERE sm.content LIKE ? LIMIT ?"""
     try:
         if len(query) < 3:
-            rows = connection.execute(
-                """SELECT sm.*, 1.0 AS rank
-                   FROM messages_fts f
-                   JOIN semantic_messages sm ON sm.message_id=f.message_id
-                   JOIN temp.semantic_candidate_rowids c ON c.rowid=sm.rowid
-                   WHERE f.content LIKE ? LIMIT ?""",
-                (f"%{query}%", limit),
-            ).fetchall()
+            rows = connection.execute(fallback_sql, (f"%{query}%", limit)).fetchall()
         else:
             safe_query = query.replace('"', " ").strip()
             rows = connection.execute(
@@ -793,14 +790,12 @@ def _fts_candidates(connection, query: str, limit: int = 30) -> list[dict]:
                 (safe_query, limit),
             ).fetchall()
     except sqlite3.OperationalError:
-        rows = connection.execute(
-            """SELECT sm.*, 1.0 AS rank
-               FROM messages_fts f
-               JOIN semantic_messages sm ON sm.message_id=f.message_id
-               JOIN temp.semantic_candidate_rowids c ON c.rowid=sm.rowid
-               WHERE f.content LIKE ? LIMIT ?""",
-            (f"%{query}%", limit),
-        ).fetchall()
+        rows = []
+    # Older SQLite builds do not consistently tokenize CJK substrings for FTS5.
+    # Keep the existing candidate scope, then use the same local index as a simple
+    # substring fallback when MATCH returns nothing.
+    if not rows:
+        rows = connection.execute(fallback_sql, (f"%{query}%", limit)).fetchall()
     return [{**dict(row), "lexicalScore": 1.0 / (index + 1)} for index, row in enumerate(rows)]
 
 
