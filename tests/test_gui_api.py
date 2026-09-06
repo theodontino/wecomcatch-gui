@@ -308,7 +308,15 @@ class GuiApiSecurityTest(unittest.TestCase):
             patch.object(
                 gui_api,
                 "fill_conversation_draft",
-                return_value={"messageSent": False, "targetVerified": True},
+                side_effect=[
+                    {"messageSent": False, "targetVerified": True},
+                    drafting.DraftOperationError(
+                        "current_conversation_not_target",
+                        "请先在企微手动打开目标会话",
+                        retryable=True,
+                    ),
+                    {"messageSent": False, "targetVerified": True},
+                ],
             ) as fill,
         ):
             once_response = self.client.post(
@@ -323,6 +331,30 @@ class GuiApiSecurityTest(unittest.TestCase):
             )
             self.assertEqual(200, once_response.status_code)
             self.assertNotIn("mappingSaved", once_response.json())
+            self.assertEqual(
+                ["student-1"],
+                gui_database.remembered_student_ids("source-1", "chat-old", "虚构旧会话"),
+            )
+            self.assertEqual(
+                [],
+                gui_database.remembered_student_ids("source-1", "chat-1", "虚构家长"),
+            )
+            failed_response = self.client.post(
+                "/api/v1/conversations/chat-1/draft",
+                headers=headers,
+                json={
+                    "text": "合成草稿",
+                    "studentId": "student-1",
+                    "useCurrentSelection": True,
+                    "mappingDecision": "remember",
+                },
+            )
+            self.assertEqual(409, failed_response.status_code)
+            self.assertEqual(
+                "current_conversation_not_target",
+                failed_response.json()["detail"]["code"],
+            )
+            self.assertTrue(failed_response.json()["detail"]["retryable"])
             self.assertEqual(
                 ["student-1"],
                 gui_database.remembered_student_ids("source-1", "chat-old", "虚构旧会话"),
@@ -348,7 +380,7 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
         self.assertEqual(200, response.status_code)
         self.assertTrue(response.json()["mappingSaved"])
-        self.assertEqual(2, fill.call_count)
+        self.assertEqual(3, fill.call_count)
         fill.assert_called_with(
             "chat-1",
             "合成草稿",

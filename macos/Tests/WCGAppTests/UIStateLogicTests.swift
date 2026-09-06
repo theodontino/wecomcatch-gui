@@ -41,10 +41,57 @@ final class UIStateLogicTests: XCTestCase {
     func testDraftRetryPolicyKeepsAmbiguousIdentityManualOnly() {
         XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_not_available"))
         XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_snapshot_failed"))
+        XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "current_conversation_not_target"))
         XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "conversation_not_available"))
+        XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "current_conversation_not_target"))
         XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "conversation_identity_ambiguous"))
+        XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "student_mapping_missing"))
+        XCTAssertTrue(
+            DraftRetryPolicy.offersAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: true
+            )
+        )
+        XCTAssertFalse(
+            DraftRetryPolicy.offersAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: false
+            )
+        )
+        XCTAssertTrue(
+            DraftRetryPolicy.shouldRunAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: true,
+                useCurrentSelection: false
+            )
+        )
+        XCTAssertFalse(
+            DraftRetryPolicy.shouldRunAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: true,
+                useCurrentSelection: true
+            )
+        )
         XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_identity_ambiguous"))
+        XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "student_mapping_missing"))
         XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "existing_draft_present"))
+    }
+
+    func testAutomaticRetryRunsAtMostOnce() async {
+        var attempts: [String] = []
+        let final = await OneAutomaticRetry.run(
+            firstAttempt: {
+                attempts.append("first")
+                return "retryable_failure"
+            },
+            shouldRetry: { $0 == "retryable_failure" },
+            retryAttempt: {
+                attempts.append("retry")
+                return "retryable_failure"
+            }
+        )
+        XCTAssertEqual("retryable_failure", final)
+        XCTAssertEqual(["first", "retry"], attempts)
     }
 
     func testSearchableChoiceFilteringUsesOnlyConfiguredNameOrTitle() {

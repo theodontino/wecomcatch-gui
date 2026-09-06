@@ -416,6 +416,9 @@ enum DraftRetryPolicy {
         "conversation_changed",
         "current_conversation_not_target",
         "conversation_mismatch",
+        "student_mapping_missing",
+        "student_mapping_ambiguous",
+        "student_mapping_changed",
     ]
 
     static let automaticRetryCodes: Set<String> = [
@@ -423,6 +426,7 @@ enum DraftRetryPolicy {
         "conversation_changed",
         "conversation_snapshot_failed",
         "composer_not_found",
+        "current_conversation_not_target",
         "conversation_mismatch",
         "draft_helper_timeout",
         "wecom_control_busy",
@@ -438,12 +442,38 @@ enum DraftRetryPolicy {
         guard let code else { return false }
         return automaticRetryCodes.contains(code)
     }
+
+    static func offersAutomaticRetry(for code: String?, retryable: Bool) -> Bool {
+        retryable && allowsAutomaticRetry(for: code)
+    }
+
+    static func shouldRunAutomaticRetry(
+        for code: String?,
+        retryable: Bool,
+        useCurrentSelection: Bool
+    ) -> Bool {
+        !useCurrentSelection && offersAutomaticRetry(for: code, retryable: retryable)
+    }
+}
+
+enum OneAutomaticRetry {
+    static func run<Output>(
+        firstAttempt: () async -> Output,
+        shouldRetry: (Output) -> Bool,
+        retryAttempt: () async -> Output
+    ) async -> Output {
+        let first = await firstAttempt()
+        guard shouldRetry(first) else { return first }
+        return await retryAttempt()
+    }
 }
 
 private struct DraftFillAttempt {
     let ok: Bool
     let systemFailure: Bool
     let needsManualSelection: Bool
+    let retryable: Bool
+    let errorCode: String?
     let message: String
 }
 
@@ -556,7 +586,7 @@ private struct DraftPackageSection: View {
                 }
             } else if item.status == "needs_current_selection" {
                 HStack {
-                    Text("请先在企微手动打开正确的目标会话并保持选中。")
+                    Text("请先在企微手动打开正确的目标会话并保持选中，再使用当前会话重试。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -590,13 +620,13 @@ private struct DraftPackageSection: View {
 
     @ViewBuilder
     private func manualButtons(for item: DraftPackagePreviewItem) -> some View {
-        Button("仅本次使用") {
+        Button("用当前会话重试") {
             Task { await fillSingle(item, useCurrentSelection: true, mappingDecision: "once") }
         }
         .buttonStyle(.bordered)
         .disabled(!enabled || item.conversationId == nil || batchBusy || busyItemID != nil)
 
-        Button("确认并记住") {
+        Button("用当前会话重试，成功后记住") {
             Task { await fillSingle(item, useCurrentSelection: true, mappingDecision: "remember") }
         }
         .buttonStyle(.bordered)
@@ -607,7 +637,10 @@ private struct DraftPackageSection: View {
     @ViewBuilder
     private func retryButtons(for item: DraftPackagePreviewItem) -> some View {
         HStack(spacing: 8) {
-            if DraftRetryPolicy.allowsAutomaticRetry(for: item.errorCode) {
+            if DraftRetryPolicy.offersAutomaticRetry(
+                for: item.errorCode,
+                retryable: item.retryable == true
+            ) {
                 Button(busyItemID == item.itemId ? "正在重新匹配…" : "自动重新匹配并填入") {
                     Task {
                         await fillSingle(item, useCurrentSelection: false, mappingDecision: "none")
@@ -662,7 +695,7 @@ private struct DraftPackageSection: View {
         mappingDecision: String = "none"
     ) async {
         await MainActor.run { busyItemID = item.itemId }
-        let result = await performFill(
+        let result = await performFillWithOneAutomaticRetry(
             item,
             useCurrentSelection: useCurrentSelection,
             mappingDecision: mappingDecision,
@@ -676,7 +709,7 @@ private struct DraftPackageSection: View {
         }
     }
 
-    /// 批量操作严格串行，系统级错误立即停批；单条定位失败转人工，不阻塞后续条目。
+    /// 批量操作严格串行；已知瞬态错误最多重试一次，最终系统错误停批，单条错误转人工。
     private func fillReadyItems() async {
         let targets = readyItems
         guard !targets.isEmpty else { return }
@@ -691,7 +724,7 @@ private struct DraftPackageSection: View {
                 busyItemID = item.itemId
                 progressText = "正在处理 \(index + 1) / \(targets.count)：\(item.displayName)"
             }
-            let result = await performFill(item)
+            let result = await performFillWithOneAutomaticRetry(item)
             if result.ok { filled += 1 }
             else if result.needsManualSelection { manual += 1 }
             else { failed += 1 }
@@ -709,6 +742,40 @@ private struct DraftPackageSection: View {
                 ? "批量因系统异常停止：已填入 \(filled)，失败 \(failed)，转人工 \(manual)；没有发送"
                 : "批量完成：已填入 \(filled)，失败 \(failed)，转人工 \(manual)；没有发送")
         }
+    }
+
+    /// 自动定位失败时只再做一次完整定位；人工当前会话校验必须等待教师重新选择后再点重试。
+    private func performFillWithOneAutomaticRetry(
+        _ item: DraftPackagePreviewItem,
+        useCurrentSelection: Bool = false,
+        mappingDecision: String = "none",
+        forceRelocate: Bool = false
+    ) async -> DraftFillAttempt {
+        await OneAutomaticRetry.run(
+            firstAttempt: {
+                await performFill(
+                    item,
+                    useCurrentSelection: useCurrentSelection,
+                    mappingDecision: mappingDecision,
+                    forceRelocate: forceRelocate
+                )
+            },
+            shouldRetry: { result in
+                DraftRetryPolicy.shouldRunAutomaticRetry(
+                    for: result.errorCode,
+                    retryable: result.retryable,
+                    useCurrentSelection: useCurrentSelection
+                )
+            },
+            retryAttempt: {
+                await performFill(
+                    item,
+                    useCurrentSelection: false,
+                    mappingDecision: mappingDecision,
+                    forceRelocate: true
+                )
+            }
+        )
     }
 
     private func performFill(
@@ -732,6 +799,8 @@ private struct DraftPackageSection: View {
                         ok: false,
                         systemFailure: false,
                         needsManualSelection: true,
+                        retryable: item.retryable == true,
+                        errorCode: item.errorCode,
                         message: item.error ?? "请先在企微手动确认目标会话"
                     )
                 }
@@ -739,7 +808,14 @@ private struct DraftPackageSection: View {
             guard let conversationId = item.conversationId,
                   let text = package?.items.first(where: { $0.itemId == item.itemId })?.text
             else {
-                return DraftFillAttempt(ok: false, systemFailure: false, needsManualSelection: true, message: "请先选择企微会话")
+                return DraftFillAttempt(
+                    ok: false,
+                    systemFailure: false,
+                    needsManualSelection: true,
+                    retryable: false,
+                    errorCode: nil,
+                    message: "请先选择企微会话"
+                )
             }
 
             let response = try await appModel.apiClient.fillDraft(
@@ -763,6 +839,8 @@ private struct DraftPackageSection: View {
                 ok: true,
                 systemFailure: false,
                 needsManualSelection: false,
+                retryable: false,
+                errorCode: nil,
                 message: response.mappingSaved == true ? "会话映射已记住" : (response.mappingWarning ?? "")
             )
         } catch let error as APIError {
@@ -783,6 +861,8 @@ private struct DraftPackageSection: View {
                 ok: false,
                 systemFailure: error.scope != "item",
                 needsManualSelection: needsSelection,
+                retryable: item.retryable == true,
+                errorCode: error.code,
                 message: error.localizedDescription
             )
         } catch {
@@ -795,6 +875,8 @@ private struct DraftPackageSection: View {
                 ok: false,
                 systemFailure: true,
                 needsManualSelection: false,
+                retryable: false,
+                errorCode: "internal_error",
                 message: error.localizedDescription
             )
         }
