@@ -81,7 +81,6 @@ struct ConversationsView: View {
             }
 
             DraftPackageSection(
-                conversations: conversations,
                 operations: operations
             )
             .padding(.horizontal, 24)
@@ -482,12 +481,13 @@ private struct DraftFillAttempt {
 private struct DraftPackageSection: View {
     @Environment(AppModel.self) private var appModel
 
-    let conversations: [Conversation]
     let operations: DraftOperationSettings
 
     @State private var package: StudentTrackDraftPackage?
+    @State private var packageData: Data?
     @State private var preview: DraftPackagePreview?
     @State private var showingImporter = false
+    @State private var showingMapper = false
     @State private var busyItemID: String?
     @State private var batchBusy = false
     @State private var progressText: String?
@@ -495,6 +495,9 @@ private struct DraftPackageSection: View {
     private var enabled: Bool { operations.draftInsertionEnabled == true }
     private var readyItems: [DraftPackagePreviewItem] {
         preview?.items.filter { $0.status == "ready" } ?? []
+    }
+    private var mapperItems: [DraftPackagePreviewItem] {
+        preview?.items.filter(ConversationMappingPolicy.needsMapper) ?? []
     }
 
     var body: some View {
@@ -516,6 +519,11 @@ private struct DraftPackageSection: View {
                         .buttonStyle(.bordered)
                         .disabled(batchBusy)
                     if preview != nil {
+                        if !mapperItems.isEmpty {
+                            Button("会话映射器 \(mapperItems.count)") { showingMapper = true }
+                                .buttonStyle(.bordered)
+                                .disabled(batchBusy)
+                        }
                         Button(batchBusy ? "批量填入中…" : "批量填入 \(readyItems.count) 条（不发送）") {
                             Task { await fillReadyItems() }
                         }
@@ -556,6 +564,23 @@ private struct DraftPackageSection: View {
         ) { result in
             Task { await importPackage(result) }
         }
+        .sheet(isPresented: $showingMapper) {
+            ConversationMapperView(
+                items: mapperItems,
+                operationsEnabled: enabled,
+                busyItemID: busyItemID,
+                onSaveAndRetry: { itemID, conversationID in
+                    await saveMappingAndRetry(itemID: itemID, conversationID: conversationID)
+                },
+                onRetry: { itemID, useCurrentSelection in
+                    await retryMappedItem(
+                        itemID: itemID,
+                        useCurrentSelection: useCurrentSelection
+                    )
+                }
+            )
+            .environment(appModel)
+        }
     }
 
     @ViewBuilder
@@ -573,16 +598,14 @@ private struct DraftPackageSection: View {
             }
 
             if ["mapping_missing", "mapping_ambiguous"].contains(item.status) {
-                HStack(spacing: 8) {
-                    SearchableSingleChoicePicker(
-                        title: "目标会话",
-                        placeholder: "选择归档会话…",
-                        choices: conversationSearchChoices(for: item),
-                        selection: conversationBinding(for: item.itemId)
-                    )
-                    .frame(minWidth: 220)
-
-                    manualButtons(for: item)
+                HStack {
+                    Text("请在专用映射器中搜索全部本地归档并人工确认。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("打开会话映射器") { showingMapper = true }
+                        .buttonStyle(.bordered)
+                        .disabled(batchBusy || busyItemID != nil)
                 }
             } else if item.status == "needs_current_selection" {
                 HStack {
@@ -675,6 +698,7 @@ private struct DraftPackageSection: View {
             }
             await MainActor.run {
                 package = decoded
+                packageData = data
                 preview = validated
                 progressText = "已校验 \(validated.items.count) 条；草稿正文仅保留在当前窗口内存中。"
                 appModel.notify("草稿包校验通过；没有发送任何消息")
@@ -682,11 +706,157 @@ private struct DraftPackageSection: View {
         } catch {
             await MainActor.run {
                 package = nil
+                packageData = nil
                 preview = nil
                 progressText = nil
                 appModel.notify(error.localizedDescription)
             }
         }
+    }
+
+    /// 映射先独立保存，再用服务端重新预览当前内存包，最后进入既有 no-send 填入流程。
+    private func saveMappingAndRetry(
+        itemID: String,
+        conversationID: String
+    ) async -> ConversationMappingActionResult {
+        guard let originalItem = currentItem(itemID), let packageData else {
+            return ConversationMappingActionResult(
+                filled: false,
+                message: "当前草稿包已失效，请重新导入"
+            )
+        }
+        await MainActor.run { busyItemID = itemID }
+
+        do {
+            _ = try await appModel.apiClient.saveDirectoryMapping(
+                studentId: originalItem.studentId,
+                conversationId: conversationID
+            )
+            await MainActor.run {
+                guard var target = currentItem(itemID) else { return }
+                target.conversationId = conversationID
+                target.status = "ready"
+                target.error = nil
+                target.errorCode = nil
+                target.retryable = true
+                target.mappingSaved = true
+                update(target)
+            }
+
+            var refreshWarning: String?
+            do {
+                let refreshed = try await appModel.apiClient.previewDraftPackage(rawJSON: packageData)
+                guard refreshed.messageSent == false else {
+                    throw DraftSafetyViolation.unknownSendState
+                }
+                await MainActor.run {
+                    mergeRefreshedPreview(
+                        refreshed,
+                        targetItemID: itemID,
+                        conversationID: conversationID
+                    )
+                }
+            } catch let error as DraftSafetyViolation {
+                throw error
+            } catch {
+                // 映射已经落库；保留当前窗口的目标行，仍可走后端的受控填入校验。
+                refreshWarning = "草稿列表刷新失败，但映射已保存"
+            }
+
+            if !enabled {
+                let message = refreshWarning.map {
+                    "映射已保存；草稿填入尚未授权；\($0)"
+                } ?? "映射已保存；草稿填入尚未授权"
+                await MainActor.run {
+                    if var target = currentItem(itemID) {
+                        target.mappingSaved = nil
+                        update(target)
+                    }
+                    busyItemID = nil
+                    appModel.notify(message)
+                }
+                return ConversationMappingActionResult(filled: false, message: message)
+            }
+
+            guard let refreshedItem = currentItem(itemID) else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            let fillResult = await performFillWithOneAutomaticRetry(
+                refreshedItem,
+                forceRelocate: true
+            )
+            let message = fillResult.ok
+                ? "映射已保存，草稿已填入；没有发送"
+                : "映射已保存；\(fillResult.message)"
+            let displayedMessage = refreshWarning.map { "\(message)；\($0)" } ?? message
+            await MainActor.run {
+                busyItemID = nil
+                appModel.notify(displayedMessage)
+            }
+            return ConversationMappingActionResult(
+                filled: fillResult.ok,
+                message: displayedMessage
+            )
+        } catch {
+            let message = error.localizedDescription
+            await MainActor.run {
+                busyItemID = nil
+                appModel.notify(message)
+            }
+            return ConversationMappingActionResult(
+                filled: false,
+                message: message
+            )
+        }
+    }
+
+    private func retryMappedItem(
+        itemID: String,
+        useCurrentSelection: Bool
+    ) async -> ConversationMappingActionResult {
+        guard let item = currentItem(itemID), item.conversationId != nil else {
+            return ConversationMappingActionResult(
+                filled: false,
+                message: "请先选择并保存会话映射"
+            )
+        }
+        await MainActor.run { busyItemID = itemID }
+        let result = await performFillWithOneAutomaticRetry(
+            item,
+            useCurrentSelection: useCurrentSelection,
+            forceRelocate: !useCurrentSelection
+        )
+        let message = result.ok
+            ? "草稿已填入；没有发送"
+            : "映射已保留；\(result.message)"
+        await MainActor.run {
+            busyItemID = nil
+            appModel.notify(message)
+        }
+        return ConversationMappingActionResult(
+            filled: result.ok,
+            message: message
+        )
+    }
+
+    private func mergeRefreshedPreview(
+        _ refreshed: DraftPackagePreview,
+        targetItemID: String,
+        conversationID: String
+    ) {
+        let previous = Dictionary(uniqueKeysWithValues: (preview?.items ?? []).map { ($0.itemId, $0) })
+        var merged = refreshed
+        merged.items = refreshed.items.map { fresh in
+            if let old = previous[fresh.itemId], old.status == "filled" {
+                return old
+            }
+            guard fresh.itemId == targetItemID else { return fresh }
+            var target = fresh
+            target.conversationId = conversationID
+            target.mappingSaved = true
+            return target
+        }
+        preview = merged
     }
 
     private func fillSingle(
@@ -832,7 +1002,7 @@ private struct DraftPackageSection: View {
             }
             item.status = "filled"
             item.error = response.mappingWarning
-            item.mappingSaved = response.mappingSaved
+            item.mappingSaved = response.mappingSaved ?? item.mappingSaved
             item.retryable = false
             update(item)
             return DraftFillAttempt(
@@ -938,47 +1108,6 @@ private struct DraftPackageSection: View {
         else { return }
         value.items[index] = item
         preview = value
-    }
-
-    private func conversationBinding(for itemID: String) -> Binding<String> {
-        Binding(
-            get: { currentItem(itemID)?.conversationId ?? "" },
-            set: { newValue in
-                guard var item = currentItem(itemID) else { return }
-                item.conversationId = newValue.isEmpty ? nil : newValue
-                update(item)
-            }
-        )
-    }
-
-    private func candidateChoices(for item: DraftPackagePreviewItem) -> [DraftConversationCandidate] {
-        if !item.conversationCandidates.isEmpty { return item.conversationCandidates }
-        return conversations.map {
-            DraftConversationCandidate(conversationId: $0.id, conversationTitle: $0.title)
-        }
-    }
-
-    private func conversationSearchChoices(for item: DraftPackagePreviewItem) -> [SearchableChoice] {
-        let candidates = candidateChoices(for: item)
-        var titleCounts: [String: Int] = [:]
-        for candidate in candidates {
-            let title = (candidate.conversationTitle ?? "未命名会话")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            titleCounts[title, default: 0] += 1
-        }
-        return candidates.map { candidate in
-            let title = (candidate.conversationTitle ?? "未命名会话")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subtitle = titleCounts[title, default: 0] > 1
-                ? "会话标识 · \(String(candidate.conversationId.suffix(8)))"
-                : nil
-            return SearchableChoice(
-                id: candidate.conversationId,
-                title: title,
-                searchText: title,
-                subtitle: subtitle
-            )
-        }
     }
 
     private func statusText(_ item: DraftPackagePreviewItem) -> String {

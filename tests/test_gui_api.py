@@ -1,3 +1,5 @@
+import hashlib
+import json
 import sqlite3
 import tempfile
 import threading
@@ -9,9 +11,58 @@ from unittest.mock import call, patch
 
 from fastapi.testclient import TestClient
 
-from wecomcatch import __version__, database, drafting, gui_api, gui_database, message_packages
+from wecomcatch import (
+    __version__,
+    database,
+    draft_packages,
+    drafting,
+    gui_api,
+    gui_database,
+    message_packages,
+)
 from wecomcatch.gui_api import ALLOWED_ORIGIN, create_app
 from wecomcatch.gui_tasks import GuiTaskManager
+
+
+def _build_draft_package(student_id: str = "student-1") -> dict:
+    text = "合成反馈草稿。"
+    text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    item = {
+        "itemId": "synthetic-item-1",
+        "studentRef": {
+            "id": student_id,
+            "businessId": "SYNTHETIC-001",
+            "displayName": "虚构学生甲",
+        },
+        "text": text,
+        "textSha256": text_sha256,
+        "approvedAt": "2099-01-02T03:00:00.000Z",
+    }
+    manifest = [
+        {
+            "itemId": item["itemId"],
+            "studentId": student_id,
+            "textSha256": text_sha256,
+        }
+    ]
+    canonical_manifest = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
+    manifest_sha256 = hashlib.sha256(canonical_manifest.encode("utf-8")).hexdigest()
+    seed = {
+        "contractVersion": draft_packages.CONTRACT_VERSION,
+        "planId": "synthetic-plan-1",
+        "planRevision": 1,
+        "manifestSha256": manifest_sha256,
+    }
+    canonical_seed = json.dumps(seed, ensure_ascii=False, separators=(",", ":"))
+    package_id = hashlib.sha256(canonical_seed.encode("utf-8")).hexdigest()
+    return {
+        "contractVersion": draft_packages.CONTRACT_VERSION,
+        "packageId": f"st-draft-{package_id}",
+        "createdAt": "2099-01-02T03:04:05.000Z",
+        "manifestSha256": manifest_sha256,
+        "plan": {"id": "synthetic-plan-1", "revision": 1, "type": "event_micro"},
+        "items": [item],
+    }
 
 
 class GuiApiSecurityTest(unittest.TestCase):
@@ -175,6 +226,169 @@ class GuiApiSecurityTest(unittest.TestCase):
         )
         self.assertEqual(200, accepted.status_code)
         self.assertEqual(current_source, accepted.json()["mapping"]["sourceId"])
+
+    def test_explicit_directory_mapping_makes_draft_package_ready_without_filling(self):
+        archive_path = Path(self.temp.name) / "archive.sqlite3"
+        with sqlite3.connect(archive_path) as connection:
+            connection.execute(
+                """INSERT INTO conversation_registry
+                   (registry_id, identity_hint, first_seen_at, is_filtered)
+                   VALUES ('chat-map', 'synthetic-chat-map', '2099-01-01T00:00:00+00:00', 0)"""
+            )
+            connection.execute(
+                """INSERT INTO conversation_observations
+                   (scan_id, registry_id, observed_title, observed_at)
+                   VALUES ('scan-map', 'chat-map', '虚构学生甲家长',
+                           '2099-01-01T00:00:00+00:00')"""
+            )
+        gui_database.save_directory_snapshot(
+            {
+                "version": "synthetic-directory-mapper",
+                "source": "synthetic-st",
+                "scope": {},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": [
+                    {
+                        "id": "student-1",
+                        "studentId": "SYNTHETIC-001",
+                        "name": "虚构学生甲",
+                        "classId": "class-1",
+                    }
+                ],
+            }
+        )
+        package = _build_draft_package()
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+
+        with (
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(gui_api, "fill_conversation_draft") as fill,
+        ):
+            before = self.client.post(
+                "/api/v1/draft-packages/preview",
+                headers=headers,
+                json=package,
+            )
+            saved = self.client.post(
+                "/api/v1/directory/mappings",
+                headers=headers,
+                json={"studentId": "student-1", "conversationId": "chat-map"},
+            )
+            after = self.client.post(
+                "/api/v1/draft-packages/preview",
+                headers=headers,
+                json=package,
+            )
+
+        self.assertEqual(200, before.status_code)
+        self.assertEqual("mapping_missing", before.json()["items"][0]["status"])
+        self.assertEqual(200, saved.status_code)
+        self.assertEqual("student-1", saved.json()["studentId"])
+        self.assertEqual("chat-map", saved.json()["conversationId"])
+        self.assertEqual(200, after.status_code)
+        self.assertEqual("ready", after.json()["items"][0]["status"])
+        self.assertEqual("chat-map", after.json()["items"][0]["conversationId"])
+        fill.assert_not_called()
+
+    def test_explicit_directory_mapping_replaces_old_mapping_and_rejects_conflict(self):
+        archive_path = Path(self.temp.name) / "archive.sqlite3"
+        with sqlite3.connect(archive_path) as connection:
+            for index, (conversation_id, title, is_filtered) in enumerate(
+                (
+                    ("chat-new", "虚构新会话", 0),
+                    ("chat-claimed", "虚构已绑定会话", 0),
+                    ("chat-filtered", "虚构已过滤会话", 1),
+                )
+            ):
+                connection.execute(
+                    """INSERT INTO conversation_registry
+                       (registry_id, identity_hint, first_seen_at, is_filtered)
+                       VALUES (?, ?, '2099-01-01T00:00:00+00:00', ?)""",
+                    (conversation_id, f"synthetic-{conversation_id}", is_filtered),
+                )
+                connection.execute(
+                    """INSERT INTO conversation_observations
+                       (scan_id, registry_id, observed_title, observed_at)
+                       VALUES (?, ?, ?, '2099-01-01T00:00:00+00:00')""",
+                    (f"scan-{index}", conversation_id, title),
+                )
+        students = [
+            {
+                "id": "student-1",
+                "studentId": "SYNTHETIC-001",
+                "name": "虚构学生甲",
+            },
+            {
+                "id": "student-2",
+                "studentId": "SYNTHETIC-002",
+                "name": "虚构学生乙",
+            },
+        ]
+        gui_database.save_directory_snapshot(
+            {
+                "version": "synthetic-directory-conflict",
+                "source": "synthetic-st",
+                "scope": {},
+                "classes": [],
+                "semesters": [],
+                "sessions": [],
+                "students": students,
+            }
+        )
+        gui_database.save_source_identity_mapping(
+            "source-1",
+            "chat-old",
+            "虚构旧会话",
+            students[0],
+            "synthetic-directory-conflict",
+        )
+        gui_database.save_source_identity_mapping(
+            "source-1",
+            "chat-claimed",
+            "虚构已绑定会话",
+            students[1],
+            "synthetic-directory-conflict",
+        )
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+
+        with patch.object(gui_api, "source_profile", return_value={"id": "source-1"}):
+            replaced = self.client.post(
+                "/api/v1/directory/mappings",
+                headers=headers,
+                json={"studentId": "student-1", "conversationId": "chat-new"},
+            )
+            conflict = self.client.post(
+                "/api/v1/directory/mappings",
+                headers=headers,
+                json={"studentId": "student-1", "conversationId": "chat-claimed"},
+            )
+            filtered = self.client.post(
+                "/api/v1/directory/mappings",
+                headers=headers,
+                json={"studentId": "student-1", "conversationId": "chat-filtered"},
+            )
+
+        self.assertEqual(200, replaced.status_code)
+        self.assertEqual(
+            [],
+            gui_database.remembered_student_ids("source-1", "chat-old", "虚构旧会话"),
+        )
+        self.assertEqual(
+            ["student-1"],
+            gui_database.remembered_student_ids("source-1", "chat-new", "虚构新会话"),
+        )
+        self.assertEqual(409, conflict.status_code)
+        self.assertEqual("student_mapping_conflict", conflict.json()["detail"]["code"])
+        self.assertEqual(409, filtered.status_code)
+        self.assertEqual("student_mapping_changed", filtered.json()["detail"]["code"])
+        self.assertEqual(
+            ["student-2"],
+            gui_database.remembered_student_ids("source-1", "chat-claimed", "虚构已绑定会话"),
+        )
 
     def test_doctor_endpoint_returns_structured_report(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

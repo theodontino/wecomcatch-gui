@@ -553,6 +553,11 @@ class DraftFillRequest(BaseModel):
     mappingDecision: str = Field(default="none", pattern="^(none|once|remember)$")
 
 
+class DirectoryMappingRequest(BaseModel):
+    studentId: str = Field(min_length=1, max_length=128)
+    conversationId: str = Field(min_length=1, max_length=256)
+
+
 class DraftLiveMatchRequest(BaseModel):
     conversationIds: list[str] = Field(min_length=1, max_length=100)
     scope: str = Field(default="visible", pattern="^(visible|recent|extended|expanded|auto)$")
@@ -1245,6 +1250,33 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             return _refresh_roster()
         except (sqlite3.Error, RuntimeError, ValueError) as error:
             raise HTTPException(409, _directory_refresh_error_detail(error)) from error
+
+    @app.post("/api/v1/directory/mappings")
+    def save_directory_mapping(request: DirectoryMappingRequest):
+        try:
+            mapping = _prepare_explicit_draft_mapping(
+                request.studentId,
+                request.conversationId,
+            )
+            return save_source_identity_mapping(
+                **mapping,
+                replace_student_conversations=True,
+            )
+        except DraftPackageError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": "item",
+                    "retryable": False,
+                },
+            ) from error
+        except ValueError as error:
+            raise HTTPException(
+                409,
+                error_detail("roster_snapshot_missing", retryable=True),
+            ) from error
 
     @app.post("/api/v1/directory/binding-suggestions/{suggestion_id}/accept")
     def accept_binding_suggestion(suggestion_id: str):

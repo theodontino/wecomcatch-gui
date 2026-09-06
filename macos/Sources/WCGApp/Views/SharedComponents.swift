@@ -203,7 +203,7 @@ struct SearchableSingleChoicePicker: View {
                 Text(title)
                     .font(.headline)
 
-                TextField("搜索\\(title)", text: $query)
+                TextField("搜索\(title)", text: $query)
                     .textFieldStyle(.roundedBorder)
 
                 if !selection.isEmpty {

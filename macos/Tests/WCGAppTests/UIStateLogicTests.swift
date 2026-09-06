@@ -121,6 +121,119 @@ final class UIStateLogicTests: XCTestCase {
         XCTAssertEqual(2, SearchableChoiceFiltering.filter(choices, query: " ").count)
     }
 
+    func testConversationMapperSearchesUsefulIdentityFieldsWithoutGuessingDuplicates() throws {
+        let student = try decode(
+            """
+            {
+              "itemId":"item-1",
+              "studentId":"student-1",
+              "businessId":"SZS001",
+              "displayName":"林同学",
+              "textSha256":"synthetic",
+              "conversationId":null,
+              "conversationCandidates":[],
+              "status":"mapping_missing"
+            }
+            """,
+            as: DraftPackagePreviewItem.self
+        )
+        let otherStudent = try decode(
+            """
+            {
+              "itemId":"item-2",
+              "studentId":"student-2",
+              "businessId":"SZS002",
+              "displayName":"周同学",
+              "textSha256":"synthetic",
+              "conversationId":null,
+              "conversationCandidates":[],
+              "status":"mapping_missing"
+            }
+            """,
+            as: DraftPackagePreviewItem.self
+        )
+        let conversations = [
+            Conversation(
+                id: "conversation-title",
+                title: "林同学家长",
+                subtitle: "虚构一班",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+            Conversation(
+                id: "conversation-subtitle",
+                title: "虚构家长会话",
+                subtitle: "SZS001",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+            Conversation(
+                id: "duplicate-a",
+                title: "同名家长",
+                subtitle: "账号甲",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+            Conversation(
+                id: "duplicate-b",
+                title: "同名家长",
+                subtitle: "账号乙",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+        ]
+
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterStudents(
+                [student, otherStudent],
+                query: "SZS001"
+            ).map(\.itemId),
+            ["item-1"]
+        )
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterConversations(
+                conversations,
+                query: "林同学",
+                student: student
+            ).map(\.id),
+            ["conversation-title"]
+        )
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterConversations(
+                conversations,
+                query: "SZS001",
+                student: student
+            ).map(\.id),
+            ["conversation-subtitle"]
+        )
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterConversations(
+                conversations,
+                query: "同名家长",
+                student: student
+            ).map(\.id),
+            ["duplicate-a", "duplicate-b"]
+        )
+        XCTAssertNil(ConversationMappingPolicy.defaultConversationID(for: student))
+
+        var mappingInProgress = student
+        mappingInProgress.status = "ready"
+        mappingInProgress.mappingSaved = true
+        XCTAssertTrue(ConversationMappingPolicy.needsMapper(mappingInProgress))
+
+        mappingInProgress.status = "failed"
+        mappingInProgress.retryable = false
+        XCTAssertFalse(ConversationMappingPolicy.needsMapper(mappingInProgress))
+    }
+
     func testConversationListRefreshesForEveryCompletedConversationAndStateChange() throws {
         let runningFour = try JSONDecoder().decode(
             TaskInfo.self,

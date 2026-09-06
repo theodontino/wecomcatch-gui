@@ -386,6 +386,20 @@ final class APIClient {
         ])
     }
 
+    /// 分页读取全部本地归档会话。映射器只读本地归档，不扩大企微实时扫描范围。
+    func fetchAllConversations(pageSize: Int = 250) async throws -> [Conversation] {
+        let resolvedPageSize = max(1, min(pageSize, 250))
+        var offset = 0
+        var result: [Conversation] = []
+
+        while true {
+            let page = try await fetchConversations(limit: resolvedPageSize, offset: offset)
+            result.append(contentsOf: page)
+            guard page.count == resolvedPageSize else { return result }
+            offset += page.count
+        }
+    }
+
     /// GET /api/v1/conversations/{conversation_id}/messages
     func fetchMessages(conversationId: String, limit: Int = 200) async throws -> [Message] {
         try await get(
@@ -457,7 +471,7 @@ final class APIClient {
         return try await get("api/v1/message-packages", query: query)
     }
 
-    // MARK: - 6. 通讯录 / 花名册（4 个路由）
+    // MARK: - 6. 通讯录 / 花名册（5 个路由）
 
     /// GET /api/v1/directory
     func fetchDirectory(semesterId: String = "", classId: String = "") async throws -> DirectoryResponse {
@@ -480,6 +494,14 @@ final class APIClient {
     /// POST /api/v1/directory/binding-suggestions/{suggestion_id}/accept
     func acceptBindingSuggestion(suggestionId: String) async throws -> BindingAcceptResponse {
         try await post("api/v1/directory/binding-suggestions/\(encoded(suggestionId))/accept")
+    }
+
+    /// 人工确认一个 Student Track 学生与本地归档会话的映射。
+    func saveDirectoryMapping(studentId: String, conversationId: String) async throws -> SourceIdentityMapping {
+        try await post(
+            "api/v1/directory/mappings",
+            body: DirectoryMappingRequest(studentId: studentId, conversationId: conversationId)
+        )
     }
 
     // MARK: - 7. 分诊（12 个路由）

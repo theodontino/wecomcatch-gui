@@ -284,7 +284,13 @@ conversation manually. Retryable missing/changed matches offer **自动重新匹
 as well as the manual current-conversation path; duplicate-title identity remains manual-only.
 The manual choice can be **用当前会话重试** or **用当前会话重试，成功后记住**.
 Remembering the choice happens only after the draft is filled successfully, then replaces the
-student's other valid conversation mappings for that source. A draft-package batch or automatic
+student's other valid conversation mappings for that source. For an imported Student Track draft
+package, missing or ambiguous mappings can instead be resolved in **会话映射器**. The mapper pages
+through the complete local archive, searches student names/business IDs and conversation
+titles/subtitles, and saves only the conversation explicitly selected by the teacher. This local
+mapping step does not require draft authorization and does not operate WeCom. When `draft-fill-v1`
+is enabled, WCG refreshes the in-memory package preview and then attempts the existing guarded fill;
+a live-location failure keeps the saved mapping available for retry. A draft-package batch or automatic
 row action retries one retryable location failure once before leaving the item for manual handling.
 WCG retries transient missing or timeout results for a short bounded interval while
 WeCom finishes loading the conversation pane, but existing composer content is

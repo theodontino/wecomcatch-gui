@@ -666,6 +666,46 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(json["conversationIds"] as? [String], ["synthetic-chat"])
     }
 
+    func testSaveDirectoryMappingPostsIdentifiersAndDecodesMapping() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (makeResponse(url: request.url!), #"{"token":"mapping-token"}"#.data(using: .utf8)!)
+            }
+            capturedRequest = request
+            let response = """
+            {
+              "sourceId":"source-test",
+              "conversationId":"conversation-test",
+              "conversationTitle":"虚构家长会话",
+              "studentId":"student-test",
+              "studentBusinessId":"SZS001",
+              "studentName":"林同学",
+              "snapshotVersion":"directory-test",
+              "status":"valid"
+            }
+            """
+            return (makeResponse(url: request.url!), response.data(using: .utf8)!)
+        }
+
+        let mapping = try await APIClient(baseURL: testBaseURL).saveDirectoryMapping(
+            studentId: "student-test",
+            conversationId: "conversation-test"
+        )
+
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.url?.path, "/api/v1/directory/mappings")
+        XCTAssertEqual(request.httpMethod, "POST")
+        let body = try XCTUnwrap(extractBody(from: request))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["studentId"] as? String, "student-test")
+        XCTAssertEqual(json["conversationId"] as? String, "conversation-test")
+        XCTAssertEqual(mapping.studentId, "student-test")
+        XCTAssertEqual(mapping.conversationId, "conversation-test")
+        XCTAssertEqual(mapping.status, "valid")
+    }
+
     func testUnreadRestoreAuthorizationIsSeparateAndNeverRequestsSend() async throws {
         var capturedRequest: URLRequest?
         MockURLProtocol.handler = { request in
@@ -747,6 +787,40 @@ final class APIClientTests: XCTestCase {
     }
 
     // MARK: - 查询参数
+
+    func testFetchAllConversationsLoadsPastFirstPage() async throws {
+        var requestedOffsets: [Int] = []
+        MockURLProtocol.handler = { request in
+            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+            let query = Dictionary(
+                uniqueKeysWithValues: (components?.queryItems ?? []).map { ($0.name, $0.value ?? "") }
+            )
+            let offset = Int(query["offset"] ?? "") ?? -1
+            requestedOffsets.append(offset)
+            XCTAssertEqual(query["limit"], "250")
+
+            let count = offset == 0 ? 250 : 2
+            let page = (0..<count).map { index in
+                let absoluteIndex = offset + index
+                return [
+                    "id": "conversation-\(absoluteIndex)",
+                    "title": "虚构会话 \(absoluteIndex)",
+                    "subtitle": "虚构副标题 \(absoluteIndex)",
+                ]
+            }
+            let body = try JSONSerialization.data(withJSONObject: page)
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let conversations = try await APIClient(baseURL: testBaseURL)
+            .fetchAllConversations(pageSize: 250)
+
+        XCTAssertEqual(requestedOffsets, [0, 250])
+        XCTAssertEqual(conversations.count, 252)
+        XCTAssertEqual(conversations[249].id, "conversation-249")
+        XCTAssertEqual(conversations[250].id, "conversation-250")
+        XCTAssertEqual(conversations[251].id, "conversation-251")
+    }
 
     func testQueryParameters() async throws {
         // 验证查询参数正确拼接到 URL

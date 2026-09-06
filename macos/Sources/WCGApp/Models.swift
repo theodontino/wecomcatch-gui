@@ -619,6 +619,11 @@ struct BindingAcceptResponse: Codable {
     let mapping: SourceIdentityMapping
 }
 
+struct DirectoryMappingRequest: Encodable {
+    let studentId: String
+    let conversationId: String
+}
+
 struct SourceIdentityMapping: Codable {
     let sourceId: String?
     let conversationId: String?
