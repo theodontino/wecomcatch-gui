@@ -1175,3 +1175,51 @@ enum APIError: LocalizedError {
         }
     }
 }
+
+extension APIClient: EvidenceAPIClient {
+    func fetchEvidenceStatus() async throws -> EvidenceArchiveStatus {
+        try await get("/api/v1/evidence/status")
+    }
+
+    func fetchEvidencePacket(conversationID: String, filters: EvidenceFilters) async throws -> EvidenceReviewPacket {
+        try await get("api/v1/evidence/conversations/\(conversationID)/packet", query: [
+            URLQueryItem(name: "query", value: filters.query),
+            URLQueryItem(name: "startDate", value: filters.startDate),
+            URLQueryItem(name: "endDate", value: filters.endDate),
+        ])
+    }
+
+    func fetchEvidenceConversations(
+        filters: EvidenceFilters, limit: Int = 250, offset: Int = 0
+    ) async throws -> EvidenceConversationPage {
+        try await get("api/v1/evidence/conversations", query: evidenceQuery(filters, limit: limit, offset: offset))
+    }
+
+    func fetchEvidenceMessages(
+        conversationID: String, filters: EvidenceFilters, limit: Int = 300, offset: Int = 0
+    ) async throws -> EvidenceMessagePage {
+        try await get("api/v1/evidence/conversations/\(conversationID)/messages", query: evidenceQuery(filters, limit: limit, offset: offset))
+    }
+
+    private func evidenceQuery(_ filters: EvidenceFilters, limit: Int, offset: Int) -> [URLQueryItem] {
+        var query = [URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "offset", value: String(offset))]
+        if !filters.query.isEmpty { query.append(URLQueryItem(name: "query", value: filters.query)) }
+        if !filters.startDate.isEmpty { query.append(URLQueryItem(name: "startDate", value: filters.startDate)) }
+        if !filters.endDate.isEmpty { query.append(URLQueryItem(name: "endDate", value: filters.endDate)) }
+        return query
+    }
+}
+
+extension APIClient: ReviewWorkflowAPIClient {
+    func fetchReviewCandidates() async throws -> ReviewCandidateList {
+        try await get("api/v1/review-workflow/candidates")
+    }
+
+    func fetchReviewCandidate(id: String) async throws -> ReviewWorkflowCandidate {
+        try await get("api/v1/review-workflow/candidates/\(id)")
+    }
+
+    func runReviewAction(id: String, action: ReviewWorkflowAction, request: ReviewWorkflowRequest) async throws -> ReviewWorkflowResult {
+        try await post("api/v1/review-workflow/candidates/\(id)/\(action.rawValue)", body: request)
+    }
+}

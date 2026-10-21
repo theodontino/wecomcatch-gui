@@ -83,6 +83,8 @@ struct PipelineView: View {
 
                 pipelineActions
 
+                ReviewWorkflowView()
+
                 if let coreLoadError {
                     CoreLoadFailureCard(title: "流水线状态读取失败", message: coreLoadError) {
                         Task { await refresh() }

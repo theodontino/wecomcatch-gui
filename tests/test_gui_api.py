@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import call, patch
@@ -431,6 +432,28 @@ class GuiApiSecurityTest(unittest.TestCase):
         self.assertEqual(__version__, payload["appVersion"])
         self.assertGreater(payload["pid"], 0)
 
+    def test_runtime_identity_marks_only_explicit_preview(self):
+        with patch.dict("os.environ", {"WECOMCATCH_PREVIEW": "1"}):
+            payload = self.client.get("/api/v1/runtime/identity").json()
+        self.assertIs(payload["preview"], True)
+        self.assertEqual({"service", "apiVersion", "appVersion", "pid", "preview"}, set(payload))
+        with patch.dict("os.environ", {"WECOMCATCH_PREVIEW": "0"}):
+            payload = self.client.get("/api/v1/runtime/identity").json()
+        self.assertNotIn("preview", payload)
+
+    def test_preview_refuses_mutation_even_with_valid_csrf(self):
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        before = Path(self.temp.name, "gui.sqlite3").read_bytes()
+        with patch.dict("os.environ", {"WECOMCATCH_PREVIEW": "1"}):
+            response = self.client.post(
+                "/api/v1/settings/model",
+                json={"cloudModelEnabled": True},
+                headers={"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token},
+            )
+        self.assertEqual(403, response.status_code)
+        self.assertEqual("preview_read_only", response.json()["detail"]["code"])
+        self.assertEqual(before, Path(self.temp.name, "gui.sqlite3").read_bytes())
+
     def test_rejects_forwarded_requests_and_unexpected_host(self):
         for header, value in (
             ("Forwarded", "for=127.0.0.1"),
@@ -730,6 +753,110 @@ class GuiApiSecurityTest(unittest.TestCase):
             live_row_index=None,
             live_expected_subtitle=None,
         )
+
+    def test_draft_package_preview_match_and_fill_after_new_message(self):
+        with database.connect() as connection:
+            for conversation_id, title, filtered in (
+                ("chat-current", "虚构当前家长", 0),
+                ("chat-excluded", "虚构旧会话", 1),
+            ):
+                connection.execute(
+                    """INSERT INTO conversation_registry
+                       (registry_id, identity_hint, first_seen_at, is_filtered)
+                       VALUES (?, ?, '2099-01-01T00:00:00+00:00', ?)""",
+                    (conversation_id, f"synthetic-{conversation_id}", filtered),
+                )
+                connection.execute(
+                    """INSERT INTO conversation_observations
+                       (scan_id, registry_id, observed_title, observed_at)
+                       VALUES ('synthetic-scan', ?, ?, '2099-01-01T00:00:00+00:00')""",
+                    (conversation_id, title),
+                )
+        gui_database.initialize_gui_database()
+        with gui_database.connect_gui() as connection:
+            for conversation_id in ("chat-current", "chat-excluded"):
+                connection.execute(
+                    """INSERT INTO source_identity_mappings
+                       (source_id, conversation_id, identity_kind, identity_key,
+                        conversation_title, student_id, student_business_id, student_name,
+                        snapshot_version, confirmed_at, status)
+                       VALUES ('source-1', ?, 'conversation', ?, '虚构家长',
+                               'student-1', 'SYNTHETIC-001', '虚构学生甲',
+                               'synthetic-snapshot', '2099-01-02T03:00:00Z', 'valid')""",
+                    (conversation_id, conversation_id),
+                )
+        package = _build_draft_package()
+        token = self.client.get("/api/v1/security/csrf").json()["token"]
+        headers = {"Origin": ALLOWED_ORIGIN, "X-CSRF-Token": token}
+        enabled = self.client.post(
+            "/api/v1/settings/operations",
+            headers=headers,
+            json={"enabled": True, "acknowledgeNoSendBoundary": True},
+        )
+        self.assertEqual(200, enabled.status_code)
+        snapshots = [
+            {
+                "rows": [
+                    {
+                        "row_index": index,
+                        "fields": [{"role": "AXStaticText", "text": "虚构当前家长"}],
+                    }
+                ],
+                "total_row_count": 30,
+            }
+            for index in (12, 13)
+        ]
+        with (
+            patch.object(gui_api, "source_profile", return_value={"id": "source-1"}),
+            patch.object(drafting, "load_config", return_value={"application_names": ["WeCom"]}),
+            patch.object(
+                drafting.WeComControlLease, "acquire", side_effect=lambda _: nullcontext()
+            ),
+            patch.object(drafting, "normalize_wecom_window"),
+            patch.object(drafting, "read_conversation_rows", side_effect=snapshots) as read,
+            patch.object(drafting, "select_existing_conversation") as select,
+            patch.object(
+                drafting,
+                "fill_current_composer",
+                return_value={
+                    "draft_length": len(package["items"][0]["text"]),
+                    "message_sent": False,
+                },
+            ) as fill,
+            patch.object(drafting.time, "sleep"),
+        ):
+            preview = self.client.post(
+                "/api/v1/draft-packages/preview", headers=headers, json=package
+            )
+            self.assertEqual(200, preview.status_code)
+            self.assertEqual("ready", preview.json()["items"][0]["status"])
+            target = preview.json()["items"][0]["conversationId"]
+            self.assertEqual("chat-current", target)
+            matched = self.client.post(
+                "/api/v1/draft-packages/live-match",
+                headers=headers,
+                json={"conversationIds": [target], "scope": "auto"},
+            )
+            self.assertEqual(200, matched.status_code)
+            live_target = matched.json()["matches"][0]
+            self.assertEqual("ready", live_target["status"])
+            response = self.client.post(
+                f"/api/v1/conversations/{target}/draft",
+                headers=headers,
+                json={
+                    "studentId": "student-1",
+                    "text": package["items"][0]["text"],
+                    "liveRowIndex": live_target["rowIndex"],
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertFalse(response.json()["messageSent"])
+        self.assertEqual(2, read.call_count)
+        select.assert_called_once_with(
+            13, ["WeCom"], expected_title="虚构当前家长", expected_subtitle=None
+        )
+        fill.assert_called_once_with(package["items"][0]["text"], "虚构当前家长", ["WeCom"])
 
     def test_draft_live_match_uses_one_bounded_snapshot(self):
         token = self.client.get("/api/v1/security/csrf").json()["token"]

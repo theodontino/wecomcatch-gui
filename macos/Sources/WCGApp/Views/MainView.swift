@@ -31,6 +31,16 @@ struct DetailContainer: View {
                 BackendErrorView()
             } else {
                 VStack(spacing: 0) {
+                    if Bundle.main.object(forInfoDictionaryKey: "WCGPreviewMode") as? Bool == true {
+                        Text(Bundle.main.object(forInfoDictionaryKey: "WCGPreviewSyntheticWorkflow") as? Bool == true
+                             ? "归档副本＋合成演练 · 写操作仅影响合成候选 · 采集、模型与真实中转停用"
+                             : "归档副本试用 · 可检索、阅读与导出复核材料 · 采集、模型和中转写入已停用")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.accentColor.opacity(0.08))
+                    }
                     // 全局活动条：同步、摘要和流水线任务跨页均可见。
                     GlobalActivityBar(activity: appModel.globalActivity) {
                         appModel.currentPage = appModel.globalActivityDestination

@@ -107,6 +107,7 @@ struct ConversationMapperView: View {
     @Environment(\.dismiss) private var dismiss
 
     let items: [DraftPackagePreviewItem]
+    var initialItemID: String? = nil
     let operationsEnabled: Bool
     let busyItemID: String?
     let onSaveAndRetry: (String, String) async -> ConversationMappingActionResult
@@ -182,6 +183,7 @@ struct ConversationMapperView: View {
         }
         .frame(minWidth: 920, minHeight: 620)
         .task {
+            selectedItemID = initialItemID
             chooseFirstItemIfNeeded()
             await loadAllConversations()
         }

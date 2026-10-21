@@ -31,6 +31,35 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(identity.pid, 4242)
     }
 
+    func testEvidenceStatusUsesReadOnlyRouteAndActualMessageFreshness() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/evidence/status")
+            return (makeResponse(url: request.url!), #"{"conversationCount":2,"messageCount":321,"unknownDirectionCount":1,"freshness":{"latestMessageSentAt":"2026-09-06T08:18:00+08:00"}}"#.data(using: .utf8)!)
+        }
+        let status = try await APIClient(baseURL: testBaseURL).fetchEvidenceStatus()
+        XCTAssertEqual(status.messageCount, 321)
+        XCTAssertEqual(status.freshness.latestMessageSentAt, "2026-09-06T08:18:00+08:00")
+    }
+
+    func testEvidencePacketKeepsAppliedFiltersAndManualReviewBoundary() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/evidence/conversations/synthetic-chat/packet")
+            let query = Dictionary(uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            XCTAssertEqual(query["query"], "schedule & reply")
+            XCTAssertEqual(query["startDate"], "2026-09-01")
+            XCTAssertEqual(query["endDate"], "2026-09-06")
+            return (makeResponse(url: request.url!), ##"{"conversationId":"synthetic-chat","title":"Synthetic","matchCount":1,"contextCount":3,"truncated":false,"manualReview":true,"markdown":"# Review\nSynthetic evidence"}"##.data(using: .utf8)!)
+        }
+        let packet = try await APIClient(baseURL: testBaseURL).fetchEvidencePacket(
+            conversationID: "synthetic-chat", filters: EvidenceFilters(query: "schedule & reply", startDate: "2026-09-01", endDate: "2026-09-06")
+        )
+        XCTAssertTrue(packet.manualReview)
+        XCTAssertEqual(packet.contextCount, 3)
+        XCTAssertTrue(packet.markdown.contains("Synthetic evidence"))
+    }
+
     func testRunDoctorDecodesStructuredChecks() async throws {
         MockURLProtocol.handler = { request in
             let path = request.url?.path ?? ""

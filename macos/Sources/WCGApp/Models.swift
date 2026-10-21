@@ -8,6 +8,11 @@ struct BackendIdentity: Codable, Equatable {
     let apiVersion: String
     let appVersion: String
     let pid: Int32
+    var preview: Bool? = nil
+
+    func matchesPreviewMode(_ expected: Bool) -> Bool {
+        (preview == true) == expected
+    }
 }
 
 struct OperationalError: Codable, Equatable {

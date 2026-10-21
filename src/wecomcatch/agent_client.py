@@ -1,0 +1,379 @@
+"""Local WCG evidence and explicitly confirmed review workflow client."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from http.cookiejar import CookieJar
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
+
+from . import __version__
+
+SERVICE = "wecomcatch-gui"
+API_VERSION = "v1"
+IDENTITY_PATH = "/api/v1/runtime/identity"
+_ALLOWED = re.compile(
+    r"^/api/v1/(?:runtime/identity|evidence/status|evidence/conversations"
+    r"(?:/[^/]+/(?:messages|packet))?|security/csrf|review-workflow/candidates(?:/[^/]+)?)$"
+)
+
+_POST_ALLOWED = re.compile(
+    r"^/api/v1/review-workflow/candidates/[^/]+/(?:confirm|publish|recover)$"
+)
+_WRITE_COMMANDS = {"confirm", "publish", "recover"}
+
+
+class AgentError(Exception):
+    def __init__(self, code: str, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.code, self.message, self.retryable = code, message, retryable
+
+    def as_dict(self):
+        return {"code": self.code, "message": self.message, "retryable": self.retryable}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class AgentClient:
+    def __init__(self, port: int = 3210):
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise AgentError("agent_invalid_arguments", "Port must be between 1 and 65535.")
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.cookies = CookieJar()
+        self.opener = build_opener(
+            ProxyHandler({}), _NoRedirect(), HTTPCookieProcessor(self.cookies)
+        )
+
+    def _get(self, path: str, params: dict | None = None):
+        if not _ALLOWED.fullmatch(path):
+            raise AgentError("agent_route_not_allowed", "Route is not allowed for GET.")
+        url = self.base_url + path
+        if params:
+            url += "?" + urlencode(params)
+        return self._send(Request(url, method="GET"))
+
+    def _send(self, request: Request):
+        try:
+            with self.opener.open(request, timeout=10) as response:
+                return json.load(response)
+        except HTTPError as error:
+            if 300 <= error.code < 400:
+                error.close()
+                raise AgentError(
+                    "agent_redirect_refused", "Backend redirects are not allowed."
+                ) from error
+            try:
+                detail = json.load(error).get("detail", {})
+            except (ValueError, AttributeError):
+                detail = {}
+            finally:
+                error.close()
+            code = detail.get("code", "") if isinstance(detail, dict) else ""
+            if not isinstance(code, str):
+                code = ""
+            # Never echo untrusted HTTP content, URLs, request strings, or stack traces.
+            messages = {
+                "evidence_invalid_date": "Dates must use valid YYYY-MM-DD values.",
+                "evidence_invalid_date_range": "Start date must not follow end date.",
+                "evidence_conversation_not_found": "Conversation was not found or is filtered.",
+                "evidence_archive_unavailable": "Local archive is unavailable.",
+            }
+            messages.update(
+                {
+                    "csrf_rejected": "Backend rejected local request authentication.",
+                    "preview_read_only": "Preview mode permits only read-only operations.",
+                }
+            )
+            workflow_codes = {
+                "segment_not_found",
+                "source_mismatch",
+                "conversation_filtered",
+                "segment_paused",
+                "invalid_state",
+                "evidence_changed",
+                "confirmation_required",
+                "approval_required",
+                "package_conflict",
+                "preview_read_only",
+                "pipeline_busy",
+            }
+            if code in workflow_codes or (
+                code.startswith("review_workflow_")
+                and code.removeprefix("review_workflow_") in workflow_codes
+            ):
+                messages[code] = (
+                    "Local review workflow rejected the operation; review its current state."
+                )
+            if code in messages:
+                raise AgentError(code, messages[code], error.code >= 500) from error
+            raise AgentError(
+                "agent_backend_error", "Backend request failed.", error.code >= 500
+            ) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise AgentError(
+                "agent_backend_unavailable", "WCG backend is unavailable.", True
+            ) from error
+        except (ValueError, UnicodeError) as error:
+            raise AgentError(
+                "agent_invalid_response", "Backend returned an invalid response."
+            ) from error
+
+    def _post(self, path: str, body: dict):
+        if not _POST_ALLOWED.fullmatch(path):
+            raise AgentError("agent_route_not_allowed", "Route is not allowed for POST.")
+        csrf = self._get("/api/v1/security/csrf")
+        token = csrf.get("token") if isinstance(csrf, dict) else None
+        cookie = next(
+            (
+                item
+                for item in self.cookies
+                if item.name == "wcc_csrf" and item.domain == "127.0.0.1" and item.path == "/"
+            ),
+            None,
+        )
+        if not isinstance(token, str) or not token or cookie is None or cookie.value != token:
+            raise AgentError(
+                "agent_csrf_unavailable", "Backend local authentication is unavailable."
+            )
+        return self._send(
+            Request(
+                self.base_url + path,
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": self.base_url,
+                    "X-CSRF-Token": token,
+                },
+            )
+        )
+
+    def workflow(self, command: str, candidate_id: str = "", body: dict | None = None):
+        if command not in {"review-list", "review", *_WRITE_COMMANDS}:
+            raise AgentError("agent_invalid_arguments", "Unknown review workflow command.")
+        path = "/api/v1/review-workflow/candidates"
+        if command != "review-list":
+            if not candidate_id or candidate_id in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A candidate ID is required.")
+            path += "/" + quote(candidate_id, safe="")
+        self.verify_identity()
+        if command in _WRITE_COMMANDS:
+            if body is None or body == {"dryRun": True}:
+                candidate = self._get(path)
+                if not isinstance(candidate, dict) or any(
+                    not isinstance(candidate.get(key), str) or not candidate[key]
+                    for key in ("sourceId", "fingerprint")
+                ):
+                    raise AgentError(
+                        "agent_invalid_response", "Backend returned an invalid candidate."
+                    )
+                body = {
+                    "sourceId": candidate["sourceId"],
+                    "expectedFingerprint": candidate["fingerprint"],
+                    "dryRun": True,
+                }
+            return self._post(path + "/" + command, body)
+        return self._get(path)
+
+    def verify_identity(self):
+        identity = self._get(IDENTITY_PATH)
+        if not isinstance(identity, dict) or any(
+            identity.get(key) != expected
+            for key, expected in (
+                ("service", SERVICE),
+                ("apiVersion", API_VERSION),
+                ("appVersion", __version__),
+            )
+        ):
+            raise AgentError(
+                "agent_wrong_runtime", "Backend runtime identity does not match this WCG client."
+            )
+        return identity
+
+    def request(self, command: str, conversation_id: str = "", **params):
+        if command == "status":
+            path = "/api/v1/evidence/status"
+        elif command == "search":
+            path = "/api/v1/evidence/conversations"
+        elif command in {"messages", "packet"} and conversation_id:
+            if conversation_id in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A conversation ID is required.")
+            path = f"/api/v1/evidence/conversations/{quote(conversation_id, safe='')}/{command}"
+        else:
+            raise AgentError(
+                "agent_invalid_arguments", "Unknown command or missing conversation ID."
+            )
+        self.verify_identity()
+        return self._get(path, params)
+
+
+def capabilities() -> dict:
+    return {
+        "service": SERVICE,
+        "apiVersion": API_VERSION,
+        "appVersion": __version__,
+        "commands": [
+            "capabilities",
+            "status",
+            "search",
+            "messages",
+            "packet",
+            "review-list",
+            "review",
+            "confirm",
+            "publish",
+            "recover",
+        ],
+        "defaultReadOnly": True,
+        "dryRunCommands": ["confirm", "publish", "recover"],
+        "explicitApplyCommands": ["confirm", "publish", "recover"],
+        "reversibility": {
+            "confirm": "local approval; evidence changes invalidate approval",
+            "publish": "immutable local package; no remote delivery",
+            "recover": "reconcile existing package and receipt; no resend",
+        },
+        "readOnly": False,
+        "readOnlyCommands": [
+            "capabilities",
+            "status",
+            "search",
+            "messages",
+            "packet",
+            "review-list",
+            "review",
+        ],
+        "defaultPort": 3210,
+        "host": "127.0.0.1",
+        "packet": {"maxHits": 200, "maxContext": 1000, "contextRadius": 2},
+    }
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise AgentError(
+            "agent_invalid_arguments", "Invalid command arguments. Use --help for usage."
+        )
+
+
+def _parser():
+    parser = _Parser(
+        prog="wcg-agent",
+        description="Local WCG evidence and review workflow; writes default to dry run. Does not start WCG.",
+        epilog="Apply reads JSON stdin with sourceId, expectedFingerprint and exact confirmation token; no request body arguments.",
+    )
+    parser.add_argument(
+        "--port", type=int, default=3210, help="Loopback backend port (default: 3210)"
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("capabilities", help="Offline capability description")
+    commands.add_parser("status", help="Actual unfiltered archive counts and freshness")
+    for name in ("search", "messages", "packet"):
+        command = commands.add_parser(name)
+        if name != "search":
+            command.add_argument("conversation_id")
+        command.add_argument("--query", default="")
+        command.add_argument("--start-date", default="")
+        command.add_argument("--end-date", default="")
+        if name != "packet":
+            command.add_argument("--limit", type=int, default=250 if name == "search" else 300)
+            command.add_argument("--offset", type=int, default=0)
+    commands.add_parser("review-list", help="List local review candidates")
+    review = commands.add_parser("review", help="Read candidate evidence, approval and receipt")
+    review.add_argument("candidate_id")
+    for name in ("confirm", "publish", "recover"):
+        command = commands.add_parser(
+            name,
+            help="Plan local " + name + " (dry run by default)",
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog=(
+                f"Example stdin for {name} synthetic-candidate --apply:\n"
+                '{"sourceId":"synthetic-source","expectedFingerprint":"synthetic-fingerprint",'
+                f'"confirmation":"{name.upper()}_EVIDENCE:synthetic-candidate"' + "}\n"
+                "Replace fake values with the reviewed candidate values."
+            ),
+        )
+        command.add_argument("candidate_id")
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--dry-run", action="store_true", help="Plan without changing local state (default)"
+        )
+        mode.add_argument(
+            "--apply", action="store_true", help="Apply using explicit confirmation JSON from stdin"
+        )
+    return parser
+
+
+def _apply_body(command: str, candidate_id: str) -> dict:
+    if sys.stdin.isatty():
+        raise AgentError(
+            "agent_confirmation_required", "--apply requires confirmation JSON on stdin."
+        )
+    try:
+        body = json.load(sys.stdin)
+    except (ValueError, OSError, EOFError):
+        raise AgentError(
+            "agent_confirmation_required", "--apply requires confirmation JSON on stdin."
+        ) from None
+    keys = {"sourceId", "expectedFingerprint", "confirmation"}
+    if (
+        not isinstance(body, dict)
+        or set(body) != keys
+        or any(not isinstance(body[key], str) or not body[key] for key in keys)
+    ):
+        raise AgentError(
+            "agent_confirmation_required",
+            "Provide sourceId, expectedFingerprint and confirmation strings.",
+        )
+    if body["confirmation"] != f"{command.upper()}_EVIDENCE:{candidate_id}":
+        raise AgentError(
+            "agent_confirmation_required", "Exact action and candidate confirmation is required."
+        )
+    return {**body, "dryRun": False}
+
+
+def main(argv=None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+        client = AgentClient(args.port)
+        if args.command == "capabilities":
+            data = capabilities()
+            data["port"] = args.port
+        elif args.command in {"review-list", "review", *_WRITE_COMMANDS}:
+            candidate_id = getattr(args, "candidate_id", "")
+            body = None
+            if args.command in _WRITE_COMMANDS:
+                body = _apply_body(args.command, candidate_id) if args.apply else {"dryRun": True}
+            data = client.workflow(args.command, candidate_id, body)
+        else:
+            params = {}
+            if args.command != "status":
+                params = {
+                    "query": args.query,
+                    "startDate": args.start_date,
+                    "endDate": args.end_date,
+                }
+                if args.command != "packet":
+                    params.update(limit=args.limit, offset=args.offset)
+            data = client.request(args.command, getattr(args, "conversation_id", ""), **params)
+        result, code = {"ok": True, "data": data}, 0
+    except AgentError as error:
+        result, code = {"ok": False, "error": error.as_dict()}, 2
+    print(json.dumps(result, ensure_ascii=False))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

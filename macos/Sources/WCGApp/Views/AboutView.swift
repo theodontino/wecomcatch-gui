@@ -80,6 +80,19 @@ struct AboutView: View {
                     }
                 }
 
+                WCGCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Agent 与命令行").font(.headline)
+                        Text("归档证据支持只读检索与整理；候选确认、发布和恢复默认预演，明确确认后才执行本地写入。请先打开本应用，再运行命令。")
+                            .foregroundStyle(.secondary)
+                        Text("\"\(Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/wcg-agent").path)\" capabilities")
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Text("用 --help 发现全部命令；skill 说明位于应用的 Contents/Resources/AgentSkill/SKILL.md。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
                 // 第三方工具须知
                 AmberBanner(
                     text: "第三方工具须知",
