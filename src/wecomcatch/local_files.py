@@ -153,6 +153,77 @@ def _strip_internal(record: dict) -> dict:
     return {key: value for key, value in record.items() if not key.startswith("_")}
 
 
+def _load_archive_messages(connection, conversation_id: str = "") -> list[dict]:
+    clause = "c.is_filtered=0 AND m.content IS NOT NULL AND m.content != ''"
+    params: list = []
+    if conversation_id:
+        clause += " AND m.conversation_id=?"
+        params.append(conversation_id)
+    rows = connection.execute(
+        f"""SELECT m.id, m.conversation_id, c.title AS conversation_title,
+                   c.subtitle AS conversation_subtitle, m.sent_at, m.time_context,
+                   m.sender, COALESCE(m.direction, 'unknown') AS direction,
+                   m.content, m.sequence_order, m.rowid AS message_rowid
+            FROM messages m
+            JOIN conversation_current_state c ON c.id=m.conversation_id
+            WHERE {clause}
+            ORDER BY m.conversation_id, {MESSAGE_ORDER}""",
+        params,
+    ).fetchall()
+    positions: dict[str, int] = {}
+    result = []
+    for row in rows:
+        conv_id = row["conversation_id"]
+        pos = positions.get(conv_id, 0) + 1
+        positions[conv_id] = pos
+        content = row["content"] or ""
+        result.append(
+            {
+                "conversationId": conv_id,
+                "conversationTitle": row["conversation_title"],
+                "conversationSubtitle": row["conversation_subtitle"],
+                "messageId": row["id"],
+                "sequencePosition": pos,
+                "sentAt": row["sent_at"],
+                "timeContext": row["time_context"],
+                "sender": row["sender"],
+                "direction": row["direction"],
+                "content": content,
+                "_contentCf": content.casefold(),
+            }
+        )
+    return result
+
+
+def _match_record_against_messages(record: dict, messages: list[dict]) -> tuple[str, list[dict]]:
+    title_cf = record["title"].casefold()
+    if not title_cf:
+        return "unmatched_local_only", []
+    file_time = datetime.fromtimestamp(record["_mtime"], tz=SHANGHAI_TZ)
+    matches = []
+    for msg in messages:
+        if title_cf not in msg["_contentCf"]:
+            continue
+        sent_dt = _parse_iso(msg["sentAt"])
+        delta = int(abs((file_time - sent_dt).total_seconds())) if sent_dt else None
+        matches.append(
+            {key: value for key, value in msg.items() if not key.startswith("_")}
+            | {"timeDeltaSeconds": delta}
+        )
+        if len(matches) >= 20:
+            break
+    if not matches:
+        return "unmatched_local_only", []
+    matches.sort(
+        key=lambda item: (
+            item["timeDeltaSeconds"] is None,
+            item["timeDeltaSeconds"] if item["timeDeltaSeconds"] is not None else 0,
+        )
+    )
+    status = "matched" if len(matches) == 1 else "ambiguous"
+    return status, matches
+
+
 def _chat_matches_for_file(
     connection,
     record: dict,
@@ -282,45 +353,70 @@ class LocalFileService:
                 continue
             candidates.append(record)
 
-        enriched = []
         archive_available = self.archive_path().is_file()
-        if archive_available:
-            with _read_archive(self.archive_path()) as connection:
-                for record in candidates:
-                    status, matches = _chat_matches_for_file(
-                        connection, record, conversation_id=conversationId
-                    )
-                    if conversationId and not matches:
-                        continue
-                    if query_cf and not _matches_query(record, matches, query_cf):
-                        continue
-                    enriched.append(
-                        {
-                            "file": _strip_internal(record),
-                            "matchStatus": status,
-                            "chatMatches": matches,
-                        }
-                    )
-        else:
-            for record in candidates:
-                if conversationId:
-                    continue
-                if query_cf and query_cf not in record["title"].casefold():
-                    continue
-                enriched.append(
+        if not archive_available:
+            filtered = [
+                record
+                for record in candidates
+                if not conversationId and (not query_cf or query_cf in record["title"].casefold())
+            ]
+            page_items = [
+                {
+                    "file": _strip_internal(record),
+                    "matchStatus": "archive_unavailable",
+                    "chatMatches": [],
+                }
+                for record in filtered[offset : offset + limit]
+            ]
+            return {
+                **_page(page_items, len(filtered), offset),
+                "accessible": scan["accessible"],
+                "accessReason": scan["reason"],
+                "archiveAvailable": False,
+            }
+
+        with _read_archive(self.archive_path()) as connection:
+            messages = _load_archive_messages(connection, conversation_id=conversationId)
+
+        if not conversationId and not query_cf:
+            page_records = candidates[offset : offset + limit]
+            page_items = []
+            for record in page_records:
+                status, matches = _match_record_against_messages(record, messages)
+                page_items.append(
                     {
                         "file": _strip_internal(record),
-                        "matchStatus": "archive_unavailable",
-                        "chatMatches": [],
+                        "matchStatus": status,
+                        "chatMatches": matches,
                     }
                 )
+            return {
+                **_page(page_items, len(candidates), offset),
+                "accessible": scan["accessible"],
+                "accessReason": scan["reason"],
+                "archiveAvailable": True,
+            }
 
+        enriched = []
+        for record in candidates:
+            status, matches = _match_record_against_messages(record, messages)
+            if conversationId and not matches:
+                continue
+            if query_cf and not _matches_query(record, matches, query_cf):
+                continue
+            enriched.append(
+                {
+                    "file": _strip_internal(record),
+                    "matchStatus": status,
+                    "chatMatches": matches,
+                }
+            )
         page_items = enriched[offset : offset + limit]
         return {
             **_page(page_items, len(enriched), offset),
             "accessible": scan["accessible"],
             "accessReason": scan["reason"],
-            "archiveAvailable": archive_available,
+            "archiveAvailable": True,
         }
 
     def file_detail(self, file_id: str) -> dict:
