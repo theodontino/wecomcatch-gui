@@ -150,6 +150,8 @@ def _conversation_mappings_for_student(
     connection,
     student_id: str,
     source_id: str,
+    *,
+    excluded_conversation_ids: set[str] = None,
 ) -> list[dict]:
     rows = connection.execute(
         """SELECT conversation_id, conversation_title, student_business_id, student_name
@@ -160,6 +162,8 @@ def _conversation_mappings_for_student(
     ).fetchall()
     mappings = {}
     for conversation_id, conversation_title, business_id, student_name in rows:
+        if excluded_conversation_ids and str(conversation_id) in excluded_conversation_ids:
+            continue
         mappings.setdefault(
             str(conversation_id),
             {
@@ -187,12 +191,8 @@ def preview_draft_package(
                 connection,
                 item["studentRef"]["id"],
                 source_id,
+                excluded_conversation_ids=excluded_conversation_ids,
             )
-            mappings = [
-                mapping
-                for mapping in mappings
-                if mapping["conversationId"] not in excluded_conversation_ids
-            ]
             status = (
                 "ready"
                 if len(mappings) == 1
@@ -241,10 +241,16 @@ def assert_draft_student_mapping(
     *,
     source_id: str,
     allow_explicit_ambiguous: bool = False,
+    excluded_conversation_ids: set[str] = None,
 ) -> None:
     initialize_gui_database()
     with connect_gui() as connection:
-        mappings = _conversation_mappings_for_student(connection, student_id, source_id)
+        mappings = _conversation_mappings_for_student(
+            connection,
+            student_id,
+            source_id,
+            excluded_conversation_ids=excluded_conversation_ids,
+        )
     if not mappings:
         raise DraftPackageError("student_mapping_missing", "该学生没有已确认的企微会话映射")
     if len(mappings) != 1:

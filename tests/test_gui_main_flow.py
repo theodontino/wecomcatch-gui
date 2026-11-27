@@ -6,6 +6,8 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -216,6 +218,7 @@ class GuiMainFlowIntegrationTest(unittest.TestCase):
             ],
             "synthetic-scan",
         )
+        day = (date.today() - timedelta(days=1)).isoformat()
         for index, (conversation_id, title, _subtitle) in enumerate(conversations, start=1):
             marker = "" if index == 1 else " SYNTHETIC_FAIL_CASE"
             database.merge_messages(
@@ -223,8 +226,8 @@ class GuiMainFlowIntegrationTest(unittest.TestCase):
                     {
                         "id": f"message-{index}",
                         "conversation_id": conversation_id,
-                        "sent_at": f"2026-08-01T{index + 8:02d}:00:00+08:00",
-                        "time_context": "2026-08-01",
+                        "sent_at": f"{day}T{index + 8:02d}:00:00+08:00",
+                        "time_context": day,
                         "sender": title,
                         "direction": "incoming",
                         "message_type": "text",
@@ -232,15 +235,17 @@ class GuiMainFlowIntegrationTest(unittest.TestCase):
                         "source_snapshot": "synthetic.json",
                         "source_row": 1,
                         "confidence": 1.0,
-                        "extracted_at": "2026-08-01T00:00:00+00:00",
+                        "extracted_at": f"{day}T00:00:00+00:00",
                     }
                 ]
             )
-        with sqlite3.connect(self.archive_path) as connection:
-            connection.execute(
-                "UPDATE conversation_archive_log SET archive_status='complete', "
-                "last_archived_at='2026-08-01T02:00:00+00:00'"
-            )
+        with closing(sqlite3.connect(self.archive_path)) as connection:
+            with connection:
+                connection.execute(
+                    "UPDATE conversation_archive_log SET archive_status='complete', "
+                    "last_archived_at=?",
+                    (f"{day}T02:00:00+00:00",),
+                )
 
     def _save_ready_segment(
         self,

@@ -163,12 +163,9 @@ def fill_conversation_draft(
                     f"当前前 {live_scope_limit} 个会话已发生变化；请重新定位或手动打开后重试",
                     retryable=True,
                 ) from error
-            if int(current_candidate["row_index"]) != live_row_index:
-                raise DraftOperationError(
-                    "conversation_changed",
-                    f"当前前 {live_scope_limit} 个会话已发生变化；请重新定位或手动打开后重试",
-                    retryable=True,
-                )
+            # New messages can reorder the sidebar after the initial match.
+            # Use the freshly resolved unique target for the guarded selection.
+            live_row_index = int(current_candidate["row_index"])
         if live_row_index is None or use_current_selection:
             try:
                 if use_current_selection:

@@ -231,6 +231,45 @@ class DraftWorkflowTest(unittest.TestCase):
         self.assertFalse(result["targetVerified"])
         self.assertTrue(result["teacherVerificationRequired"])
 
+    def test_live_fill_follows_unique_target_after_sidebar_reorders(self):
+        target = {"id": "chat-target", "title": "虚构目标家长", "is_filtered": False}
+        config = {"application_names": ["WeCom"], "conversation_navigation": {}}
+        payload = {
+            "rows": [
+                {
+                    "row_index": row_index,
+                    "fields": [{"role": "AXStaticText", "text": title}],
+                }
+                for row_index, title in ((12, "虚构新消息家长"), (13, target["title"]))
+            ],
+            "total_row_count": 30,
+        }
+        with (
+            patch.object(
+                drafting, "draft_operation_settings", return_value={"draftInsertionEnabled": True}
+            ),
+            patch.object(drafting, "get_conversation_state", return_value=target),
+            patch.object(drafting.WeComControlLease, "acquire", return_value=FakeLease()),
+            patch.object(drafting, "normalize_wecom_window"),
+            patch.object(drafting, "read_conversation_rows", return_value=payload),
+            patch.object(drafting, "select_existing_conversation") as select,
+            patch.object(
+                drafting,
+                "fill_current_composer",
+                return_value={"draft_length": 4, "message_sent": False},
+            ) as fill,
+            patch.object(drafting.time, "sleep"),
+        ):
+            result = drafting.fill_conversation_draft(
+                "chat-target", "合成草稿", config=config, live_row_index=12
+            )
+
+        select.assert_called_once_with(
+            13, ["WeCom"], expected_title=target["title"], expected_subtitle=None
+        )
+        fill.assert_called_once_with("合成草稿", target["title"], ["WeCom"])
+        self.assertFalse(result["messageSent"])
+
     def test_missing_live_row_expands_from_50_to_150(self):
         target = {
             "id": "ax-unsafe",
