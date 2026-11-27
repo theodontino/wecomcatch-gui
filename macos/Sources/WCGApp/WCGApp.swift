@@ -68,8 +68,14 @@ struct WCGApp: App {
             Label {
                 Text("WCG")
             } icon: {
-                Image(systemName: appModel.backendStatus == .running ? "tray.full.fill" : "tray")
-                    .symbolRenderingMode(.hierarchical)
+                Image(
+                    systemName: appModel.idleSync.phase == .syncing
+                        ? "arrow.triangle.2.circlepath.circle.fill"
+                        : appModel.backendStatus == .running
+                        ? "tray.full.fill"
+                        : "tray"
+                )
+                .symbolRenderingMode(.hierarchical)
             }
         }
         .menuBarExtraStyle(.window)

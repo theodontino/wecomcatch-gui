@@ -213,3 +213,58 @@ class LocalFileExportTest(unittest.TestCase):
                 code3 = agent_client.main(["conversation-files", "conv-alpha"])
             self.assertEqual(0, code3)
             self.assertEqual(3, json.loads(buf3.getvalue())["data"]["total"])
+
+    def test_agent_cli_guarded_sync_and_draft_fill_actions(self):
+        caps = agent_client.capabilities()
+        for cmd in ("sync-start", "sync-stop", "draft-fill"):
+            self.assertIn(cmd, caps["commands"])
+            self.assertIn(cmd, caps["dryRunCommands"])
+            self.assertIn(cmd, caps["explicitApplyCommands"])
+
+        posted = []
+
+        def fake_get(self_client, path, params=None):
+            if path == "/api/v1/runtime/identity":
+                return {"service": "wecomcatch-gui", "apiVersion": "v1", "appVersion": agent_client.__version__}
+            if path == "/api/v1/sync/recommendation":
+                return {"recommended_mode": "quick", "full_required": False}
+            return self.client.get(path, params=params).json()
+
+        def fake_post(self_client, path, body):
+            posted.append((path, body))
+            return {"ok": True, "path": path, "body": body}
+
+        with (
+            patch.object(agent_client.AgentClient, "_get", fake_get),
+            patch.object(agent_client.AgentClient, "_post", fake_post),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = agent_client.main(["sync-start", "--mode", "quick"])
+            self.assertEqual(0, code)
+            self.assertTrue(json.loads(buf.getvalue())["data"]["dryRun"])
+            self.assertEqual([], posted)
+
+            buf2 = io.StringIO()
+            with (
+                patch("sys.stdin", io.StringIO('{"confirmation":"START_SYNC:quick"}')),
+                redirect_stdout(buf2),
+            ):
+                code2 = agent_client.main(["sync-start", "--mode", "quick", "--apply"])
+            self.assertEqual(0, code2)
+            self.assertEqual(("/api/v1/tasks/sync-start", {"scanMode": "quick"}), posted[-1])
+
+            buf3 = io.StringIO()
+            with (
+                patch(
+                    "sys.stdin",
+                    io.StringIO('{"text":"虚构草稿正文","confirmation":"FILL_DRAFT:conv-alpha"}'),
+                ),
+                redirect_stdout(buf3),
+            ):
+                code3 = agent_client.main(["draft-fill", "conv-alpha", "--apply"])
+            self.assertEqual(0, code3)
+            self.assertEqual(
+                ("/api/v1/conversations/conv-alpha/draft", {"text": "虚构草稿正文"}),
+                posted[-1],
+            )

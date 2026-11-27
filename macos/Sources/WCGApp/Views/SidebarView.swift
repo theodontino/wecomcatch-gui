@@ -48,11 +48,12 @@ struct SidebarView: View {
     }
 }
 
-/// 菜单栏常驻视图：后端状态、任务进度与快捷操作
+/// 菜单栏常驻视图：后端状态、空闲接管开关、任务进度与一键急停
 struct MenuBarView: View {
     @Environment(AppModel.self) private var appModel
 
     var body: some View {
+        @Bindable var idleSync = appModel.idleSync
         VStack(alignment: .leading, spacing: 10) {
             // 状态头
             HStack(spacing: 8) {
@@ -62,6 +63,23 @@ struct MenuBarView: View {
                 Text(appModel.backendStatus.label)
                     .font(.headline)
                 Spacer()
+            }
+
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("空闲自动接管更新", isOn: $idleSync.enabled)
+                    .toggleStyle(.switch)
+                    .font(.caption)
+                Text(idleSync.phase.label)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button(role: .destructive) {
+                    Task { await idleSync.emergencyStop() }
+                } label: {
+                    Label("一键急停", systemImage: "stop.circle.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             // 概览摘要（后端在线时显示）

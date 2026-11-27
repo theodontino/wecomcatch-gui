@@ -29,9 +29,11 @@ _ALLOWED = re.compile(
 )
 
 _POST_ALLOWED = re.compile(
-    r"^/api/v1/review-workflow/candidates/[^/]+/(?:confirm|publish|recover)$"
+    r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
+    r"tasks/sync-start|tasks/[^/]+/stop|conversations/[^/]+/draft)$"
 )
 _WRITE_COMMANDS = {"confirm", "publish", "recover"}
+_ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill"}
 
 
 class AgentError(Exception):
@@ -97,6 +99,12 @@ class AgentClient:
                 {
                     "csrf_rejected": "Backend rejected local request authentication.",
                     "preview_read_only": "Preview mode permits only read-only operations.",
+                    "full_scan_required": "A full sidebar scan baseline is required before quick mode.",
+                    "draft_operation_disabled": "Enable draft-fill-v1 authorization in WCG settings first.",
+                    "input_not_empty": "Target WeCom input box already has a draft; refused to overwrite.",
+                    "conversation_ambiguous": "Multiple WeCom chats share this title; select manually in WeCom.",
+                    "conversation_not_found": "Target conversation was not found in WeCom.",
+                    "wecom_busy": "Another WCG operation currently controls WeCom.",
                 }
             )
             workflow_codes = {
@@ -205,6 +213,57 @@ class AgentClient:
             )
         return identity
 
+    def action(
+        self,
+        command: str,
+        target: str = "",
+        *,
+        apply: bool = False,
+        mode: str = "quick",
+        body: dict | None = None,
+    ):
+        self.verify_identity()
+        if command == "sync-start":
+            if mode not in {"quick", "full"}:
+                raise AgentError("agent_invalid_arguments", "Sync mode must be quick or full.")
+            if not apply:
+                rec = self._get("/api/v1/sync/recommendation")
+                return {
+                    "action": "sync-start",
+                    "dryRun": True,
+                    "scanMode": mode,
+                    "recommendation": rec,
+                    "noOutboundCommunication": True,
+                }
+            return self._post("/api/v1/tasks/sync-start", {"scanMode": mode})
+        if command == "sync-stop":
+            if not target or target in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A task ID is required.")
+            if not apply:
+                return {"action": "sync-stop", "dryRun": True, "taskId": target}
+            return self._post(f"/api/v1/tasks/{quote(target, safe='')}/stop", {})
+        if command == "draft-fill":
+            if not target or target in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A conversation ID is required.")
+            if not apply:
+                self._get(
+                    f"/api/v1/evidence/conversations/{quote(target, safe='')}/messages",
+                    {"limit": 1, "offset": 0},
+                )
+                return {
+                    "action": "draft-fill",
+                    "dryRun": True,
+                    "conversationId": target,
+                    "noSend": True,
+                    "requiresDraftFillAuth": True,
+                }
+            assert body is not None
+            return self._post(
+                f"/api/v1/conversations/{quote(target, safe='')}/draft",
+                {"text": body["text"]},
+            )
+        raise AgentError("agent_invalid_arguments", "Unknown action command.")
+
     def request(self, command: str, conversation_id: str = "", **params):
         if command == "status":
             path = "/api/v1/evidence/status"
@@ -247,6 +306,9 @@ def capabilities() -> dict:
             "files",
             "file",
             "conversation-files",
+            "sync-start",
+            "sync-stop",
+            "draft-fill",
             "review-list",
             "review",
             "confirm",
@@ -254,12 +316,29 @@ def capabilities() -> dict:
             "recover",
         ],
         "defaultReadOnly": True,
-        "dryRunCommands": ["confirm", "publish", "recover"],
-        "explicitApplyCommands": ["confirm", "publish", "recover"],
+        "dryRunCommands": [
+            "confirm",
+            "publish",
+            "recover",
+            "sync-start",
+            "sync-stop",
+            "draft-fill",
+        ],
+        "explicitApplyCommands": [
+            "confirm",
+            "publish",
+            "recover",
+            "sync-start",
+            "sync-stop",
+            "draft-fill",
+        ],
         "reversibility": {
             "confirm": "local approval; evidence changes invalidate approval",
             "publish": "immutable local package; no remote delivery",
             "recover": "reconcile existing package and receipt; no resend",
+            "sync-start": "reads WeCom sidebar/messages; no outbound communication",
+            "sync-stop": "requests graceful stop at next safe checkpoint",
+            "draft-fill": "fills empty WeCom input box only; never sends or overwrites",
         },
         "readOnly": False,
         "readOnlyCommands": [
@@ -326,6 +405,30 @@ def _parser():
         "file", help="Inspect one local WeCom file and its matched chat positions with context"
     )
     file_cmd.add_argument("file_id")
+    sync_start_cmd = commands.add_parser(
+        "sync-start", help="Plan or start a guarded WeCom sidebar sync (dry run by default)"
+    )
+    sync_start_cmd.add_argument("--mode", choices=("quick", "full"), default="quick")
+    sync_start_mode = sync_start_cmd.add_mutually_exclusive_group()
+    sync_start_mode.add_argument("--dry-run", action="store_true")
+    sync_start_mode.add_argument("--apply", action="store_true")
+
+    sync_stop_cmd = commands.add_parser(
+        "sync-stop", help="Plan or request graceful stop for an active sync task"
+    )
+    sync_stop_cmd.add_argument("task_id")
+    sync_stop_mode = sync_stop_cmd.add_mutually_exclusive_group()
+    sync_stop_mode.add_argument("--dry-run", action="store_true")
+    sync_stop_mode.add_argument("--apply", action="store_true")
+
+    draft_cmd = commands.add_parser(
+        "draft-fill",
+        help="Plan or fill a guarded no-send draft via JSON stdin (dry run by default)",
+    )
+    draft_cmd.add_argument("conversation_id")
+    draft_mode = draft_cmd.add_mutually_exclusive_group()
+    draft_mode.add_argument("--dry-run", action="store_true")
+    draft_mode.add_argument("--apply", action="store_true")
     commands.add_parser("review-list", help="List local review candidates")
     review = commands.add_parser("review", help="Read candidate evidence, approval and receipt")
     review.add_argument("candidate_id")
@@ -380,6 +483,42 @@ def _apply_body(command: str, candidate_id: str) -> dict:
     return {**body, "dryRun": False}
 
 
+def _action_apply_body(command: str, target: str) -> dict:
+    if sys.stdin.isatty():
+        raise AgentError(
+            "agent_confirmation_required", "--apply requires confirmation JSON on stdin."
+        )
+    try:
+        body = json.load(sys.stdin)
+    except (ValueError, OSError, EOFError):
+        raise AgentError(
+            "agent_confirmation_required", "--apply requires confirmation JSON on stdin."
+        ) from None
+    if not isinstance(body, dict):
+        raise AgentError("agent_confirmation_required", "Invalid confirmation JSON object.")
+    if command == "draft-fill":
+        expected = f"FILL_DRAFT:{target}"
+        if (
+            set(body) != {"text", "confirmation"}
+            or not isinstance(body["text"], str)
+            or not body["text"].strip()
+            or body["confirmation"] != expected
+        ):
+            raise AgentError(
+                "agent_confirmation_required",
+                "Provide non-empty text and exact FILL_DRAFT:<conversation_id> confirmation on stdin.",
+            )
+        return {"text": body["text"]}
+    prefix = "START_SYNC" if command == "sync-start" else "STOP_SYNC"
+    expected = f"{prefix}:{target}"
+    if set(body) != {"confirmation"} or body.get("confirmation") != expected:
+        raise AgentError(
+            "agent_confirmation_required",
+            f"Provide exact {prefix}:<target> confirmation on stdin.",
+        )
+    return {}
+
+
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -387,6 +526,21 @@ def main(argv=None) -> int:
         if args.command == "capabilities":
             data = capabilities()
             data["port"] = args.port
+        elif args.command in _ACTION_COMMANDS:
+            if args.command == "sync-start":
+                target = args.mode
+                body = _action_apply_body("sync-start", target) if args.apply else None
+                data = client.action("sync-start", mode=args.mode, apply=args.apply, body=body)
+            elif args.command == "sync-stop":
+                body = _action_apply_body("sync-stop", args.task_id) if args.apply else None
+                data = client.action("sync-stop", args.task_id, apply=args.apply, body=body)
+            else:
+                body = (
+                    _action_apply_body("draft-fill", args.conversation_id) if args.apply else None
+                )
+                data = client.action(
+                    "draft-fill", args.conversation_id, apply=args.apply, body=body
+                )
         elif args.command in {"review-list", "review", *_WRITE_COMMANDS}:
             candidate_id = getattr(args, "candidate_id", "")
             body = None
