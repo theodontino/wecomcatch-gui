@@ -4,17 +4,37 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var appModel
+    @AppStorage("wcc-sidebar-st-expanded") private var stSectionExpanded: Bool = true
+
+    private let corePages: [Page] = [.overview, .conversations]
+    private let studentTrackPages: [Page] = [.pipeline, .handoff]
+    private let systemPages: [Page] = [.settings]
 
     var body: some View {
         List(selection: Binding(
             get: { appModel.currentPage.sidebarRoot },
             set: { appModel.currentPage = $0 ?? .overview }
         )) {
-            Section {
-                ForEach(Page.visibleSidebarPages) { page in
-                    Label(page.sidebarTitle, systemImage: page.sidebarSystemImage)
-                        .tag(page)
-                        .accessibilityLabel(page.sidebarTitle)
+            Section("核心 · 企微出口") {
+                ForEach(corePages) { page in
+                    sidebarRow(page)
+                }
+            }
+
+            Section("Student Track 集成") {
+                DisclosureGroup(
+                    stSectionExpanded ? "教学反馈流转" : "教学反馈流转（已收起）",
+                    isExpanded: $stSectionExpanded
+                ) {
+                    ForEach(studentTrackPages) { page in
+                        sidebarRow(page)
+                    }
+                }
+            }
+
+            Section("系统") {
+                ForEach(systemPages) { page in
+                    sidebarRow(page)
                 }
             }
         }
@@ -36,6 +56,12 @@ struct SidebarView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+    }
+
+    private func sidebarRow(_ page: Page) -> some View {
+        Label(page.sidebarTitle, systemImage: page.sidebarSystemImage)
+            .tag(page)
+            .accessibilityLabel(page.sidebarTitle)
     }
 
     private var statusColor: Color {
@@ -112,9 +138,10 @@ struct MenuBarView: View {
 
             Divider()
             Button("打开主窗口") { focusMainWindow() }
-            Button("工作台") { appModel.currentPage = .overview; focusMainWindow() }
+            Button("驾驶舱") { appModel.currentPage = .overview; focusMainWindow() }
+            Button("聊天与文件") { appModel.currentPage = .conversations; focusMainWindow() }
+            Button("同步与日志") { appModel.currentPage = .sync; focusMainWindow() }
             Button("处理流水线") { appModel.currentPage = .pipeline; focusMainWindow() }
-            Button("会话证据") { appModel.currentPage = .conversations; focusMainWindow() }
             Button("中转包") { appModel.currentPage = .handoff; focusMainWindow() }
             Divider()
             Button("退出 WCG") { NSApp.terminate(nil) }

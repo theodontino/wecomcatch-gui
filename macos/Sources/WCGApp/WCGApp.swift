@@ -41,16 +41,29 @@ struct WCGApp: App {
         // Dock 角标：显示待处理分诊项数
         .commands {
             CommandGroup(replacing: .sidebar) {
-                Button("工作台") { appModel.currentPage = .overview }
+                Button("驾驶舱") { appModel.currentPage = .overview }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("处理流水线") { appModel.currentPage = .pipeline }
+                Button("聊天与文件") { appModel.currentPage = .conversations }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("会话证据") { appModel.currentPage = .conversations }
+                Button("同步与日志") { appModel.currentPage = .sync }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("中转包") { appModel.currentPage = .handoff }
+                Button("处理流水线") { appModel.currentPage = .pipeline }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("设置") { appModel.currentPage = .settings }
+                Button("中转包") { appModel.currentPage = .handoff }
                     .keyboardShortcut("5", modifiers: .command)
+                Button("设置") { appModel.currentPage = .settings }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu("控制") {
+                Button("立即同步") {
+                    Task { await appModel.startRecommendedSync() }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Button("一键急停") {
+                    Task { await appModel.idleSync.emergencyStop() }
+                }
+                .keyboardShortcut(".", modifiers: [.command, .shift])
             }
             CommandMenu("主题") {
                 Button("跟随系统") { theme = "system" }

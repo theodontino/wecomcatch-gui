@@ -5,9 +5,23 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum EvidenceTab: String, CaseIterable, Identifiable {
+    case chats = "chats"
+    case files = "files"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .chats: "聊天记录"
+        case .files: "本地文件"
+        }
+    }
+}
+
 struct ConversationsView: View {
     @Environment(AppModel.self) private var appModel
 
+    @State private var activeTab: EvidenceTab = .chats
     @State private var operations = DraftOperationSettings(
         draftInsertionEnabled: false,
         draftAuthorizationVersion: nil,
@@ -47,12 +61,30 @@ struct ConversationsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 PageHeader(
                     eyebrow: "证据库",
-                    title: "已归档会话",
-                    description: "搜索全部本机归档，打开结果查看完整上下文；切换页面后保留筛选与阅读位置。"
+                    title: "聊天与本地文件",
+                    description: "搜索全部本机归档聊天，或按文件名/类型浏览企微本地收发文件并双向定位上下文。",
+                    action: AnyView(
+                        Picker("视图切换", selection: $activeTab) {
+                            ForEach(EvidenceTab.allCases) { tab in
+                                Text(tab.title).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 200)
+                    )
                 )
             }
             .padding(24)
 
+            if activeTab == .files {
+                LocalFilesView { conversationID, messageID in
+                    appModel.pendingConversationID = conversationID
+                    appModel.pendingMessageID = messageID
+                    activeTab = .chats
+                    openPendingConversation()
+                }
+            } else {
             if let conversationsError {
                 CoreLoadFailureCard(title: "会话证据读取失败", message: conversationsError) {
                     Task { await loadConversations() }
@@ -176,6 +208,7 @@ struct ConversationsView: View {
                     }
                 }
                 .frame(minWidth: 420)
+            }
             }
         }
         .task {

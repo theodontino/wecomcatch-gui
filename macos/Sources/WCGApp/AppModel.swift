@@ -35,6 +35,7 @@ final class AppModel {
     var dashboardContext = DashboardContext()
     let draftWorkspace: DraftWorkspace
     let evidenceWorkspace: EvidenceWorkspace
+    let localFilesWorkspace: LocalFilesWorkspace
     let reviewWorkflow: ReviewWorkflowWorkspace
     private(set) var idleSync: IdleSyncCoordinator!
 
@@ -121,6 +122,7 @@ final class AppModel {
         self.apiClient = APIClient(baseURL: resolvedBaseURL)
         self.draftWorkspace = DraftWorkspace(apiClient: self.apiClient)
         self.evidenceWorkspace = EvidenceWorkspace(apiClient: self.apiClient)
+        self.localFilesWorkspace = LocalFilesWorkspace(api: self.apiClient)
         self.reviewWorkflow = ReviewWorkflowWorkspace(api: self.apiClient)
         self.backendController = backendController
         self.activeTaskWatchdogDelayNanoseconds = max(

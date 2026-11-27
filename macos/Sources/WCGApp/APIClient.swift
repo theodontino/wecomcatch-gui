@@ -1223,3 +1223,24 @@ extension APIClient: ReviewWorkflowAPIClient {
         try await post("api/v1/review-workflow/candidates/\(encoded(id))/\(action.rawValue)", body: request)
     }
 }
+
+extension APIClient: LocalFilesAPIClient {
+    func fetchLocalFiles(
+        query: String = "",
+        category: String = "",
+        limit: Int = 100,
+        offset: Int = 0
+    ) async throws -> LocalFilePage {
+        var items = [
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        if !query.isEmpty { items.append(URLQueryItem(name: "query", value: query)) }
+        if !category.isEmpty { items.append(URLQueryItem(name: "category", value: category)) }
+        return try await get("api/v1/evidence/files", query: items)
+    }
+
+    func fetchLocalFileDetail(fileID: String) async throws -> LocalFileDetail {
+        try await get("api/v1/evidence/files/\(encoded(fileID))")
+    }
+}
