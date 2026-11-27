@@ -13,6 +13,9 @@ bin/wcg-agent --port 3210 status
 bin/wcg-agent --port 3210 search --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31
 bin/wcg-agent --port 3210 messages synthetic-conversation --query 'Synthetic chemistry' --limit 300 --offset 0
 bin/wcg-agent --port 3210 packet synthetic-conversation --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31
+bin/wcg-agent --port 3210 files --query 'Synthetic report' --category document --limit 100 --offset 0
+bin/wcg-agent --port 3210 file file:0123456789abcdef
+bin/wcg-agent --port 3210 conversation-files synthetic-conversation --start-date 2026-01-01 --end-date 2026-01-31
 bin/wcg-agent review-list
 bin/wcg-agent review synthetic-candidate
 bin/wcg-agent confirm synthetic-candidate
@@ -27,6 +30,8 @@ Commands return JSON `{ok:true,data:...}` with exit 0, or `{ok:false,error:{code
 `search` and `messages` return `items`, `total`, `offset`, and `nextOffset`; follow `nextOffset` until null. `messages` returns complete archive context pages even with filters; `matchingMessageIds` marks the matching messages. Do not confuse a page with the complete archive.
 
 `packet` creates deterministic review material: up to 200 matches, merged two-message context before and after each match, and at most 1000 context messages. Preserve its filters, message IDs, unknown-direction count, manual-review assessment, and `truncated` flag when quoting or saving its `markdown`. When truncated, report that limitation and use paginated messages if additional evidence is needed. Unknown direction requires human review; never infer a reply obligation or tasks merely from the packet. The packet is evidence for subsequent work, not an AI answer or approved action.
+
+`files`, `file <file_id>`, and `conversation-files <conversation_id>` provide read-only bidirectional mapping between local WeCom cached files (title and absolute path) and archived chat locations (conversation, message ID, sequence position, timestamp, and surrounding context). Never guess when `matchStatus` is `ambiguous`; report all candidate locations. When a file is mentioned in chat with `matchStatus` equal to `not_downloaded_locally`, tell the user it has not been downloaded locally rather than claiming it is missing from chat.
 
 `review-list` lists candidate summaries; `review <id>` returns the same backend evidence, fingerprint, approval, publication state, and receipt shown in the native app. For `confirm`, `publish`, and `recover`, omitting flags is equivalent to `--dry-run`: the client reads the candidate's current source and fingerprint and asks the backend for a plan without changing state. Publication and recovery require an existing valid approval; a plan may return `approval_required` until confirmation has been applied.
 

@@ -23,8 +23,9 @@ SERVICE = "wecomcatch-gui"
 API_VERSION = "v1"
 IDENTITY_PATH = "/api/v1/runtime/identity"
 _ALLOWED = re.compile(
-    r"^/api/v1/(?:runtime/identity|evidence/status|evidence/conversations"
-    r"(?:/[^/]+/(?:messages|packet))?|security/csrf|review-workflow/candidates(?:/[^/]+)?)$"
+    r"^/api/v1/(?:runtime/identity|evidence/status|evidence/files(?:/[^/]+)?|"
+    r"evidence/conversations(?:/[^/]+/(?:messages|packet|files))?|"
+    r"security/csrf|review-workflow/candidates(?:/[^/]+)?)$"
 )
 
 _POST_ALLOWED = re.compile(
@@ -89,6 +90,7 @@ class AgentClient:
                 "evidence_invalid_date": "Dates must use valid YYYY-MM-DD values.",
                 "evidence_invalid_date_range": "Start date must not follow end date.",
                 "evidence_conversation_not_found": "Conversation was not found or is filtered.",
+                "evidence_file_not_found": "Local WeCom file was not found.",
                 "evidence_archive_unavailable": "Local archive is unavailable.",
             }
             messages.update(
@@ -208,14 +210,22 @@ class AgentClient:
             path = "/api/v1/evidence/status"
         elif command == "search":
             path = "/api/v1/evidence/conversations"
+        elif command == "files":
+            path = "/api/v1/evidence/files"
+        elif command == "file" and conversation_id:
+            if conversation_id in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A file ID is required.")
+            path = f"/api/v1/evidence/files/{quote(conversation_id, safe='')}"
+        elif command == "conversation-files" and conversation_id:
+            if conversation_id in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A conversation ID is required.")
+            path = f"/api/v1/evidence/conversations/{quote(conversation_id, safe='')}/files"
         elif command in {"messages", "packet"} and conversation_id:
             if conversation_id in {".", ".."}:
                 raise AgentError("agent_invalid_arguments", "A conversation ID is required.")
             path = f"/api/v1/evidence/conversations/{quote(conversation_id, safe='')}/{command}"
         else:
-            raise AgentError(
-                "agent_invalid_arguments", "Unknown command or missing conversation ID."
-            )
+            raise AgentError("agent_invalid_arguments", "Unknown command or missing target ID.")
         self.verify_identity()
         return self._get(path, params)
 
@@ -231,6 +241,9 @@ def capabilities() -> dict:
             "search",
             "messages",
             "packet",
+            "files",
+            "file",
+            "conversation-files",
             "review-list",
             "review",
             "confirm",
@@ -252,6 +265,9 @@ def capabilities() -> dict:
             "search",
             "messages",
             "packet",
+            "files",
+            "file",
+            "conversation-files",
             "review-list",
             "review",
         ],
@@ -280,16 +296,31 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("capabilities", help="Offline capability description")
     commands.add_parser("status", help="Actual unfiltered archive counts and freshness")
-    for name in ("search", "messages", "packet"):
+    for name in ("search", "messages", "packet", "conversation-files"):
         command = commands.add_parser(name)
         if name != "search":
             command.add_argument("conversation_id")
         command.add_argument("--query", default="")
         command.add_argument("--start-date", default="")
         command.add_argument("--end-date", default="")
-        if name != "packet":
+        if name in {"search", "messages"}:
             command.add_argument("--limit", type=int, default=250 if name == "search" else 300)
             command.add_argument("--offset", type=int, default=0)
+    files_cmd = commands.add_parser(
+        "files", help="List and search local WeCom files with chat correlation"
+    )
+    files_cmd.add_argument("--query", default="")
+    files_cmd.add_argument("--extension", default="")
+    files_cmd.add_argument("--category", default="")
+    files_cmd.add_argument("--conversation-id", default="")
+    files_cmd.add_argument("--start-date", default="")
+    files_cmd.add_argument("--end-date", default="")
+    files_cmd.add_argument("--limit", type=int, default=100)
+    files_cmd.add_argument("--offset", type=int, default=0)
+    file_cmd = commands.add_parser(
+        "file", help="Inspect one local WeCom file and its matched chat positions with context"
+    )
+    file_cmd.add_argument("file_id")
     commands.add_parser("review-list", help="List local review candidates")
     review = commands.add_parser("review", help="Read candidate evidence, approval and receipt")
     review.add_argument("candidate_id")
@@ -357,6 +388,20 @@ def main(argv=None) -> int:
             if args.command in _WRITE_COMMANDS:
                 body = _apply_body(args.command, candidate_id) if args.apply else {"dryRun": True}
             data = client.workflow(args.command, candidate_id, body)
+        elif args.command == "files":
+            params = {
+                "query": args.query,
+                "extension": args.extension,
+                "category": args.category,
+                "conversationId": args.conversation_id,
+                "startDate": args.start_date,
+                "endDate": args.end_date,
+                "limit": args.limit,
+                "offset": args.offset,
+            }
+            data = client.request("files", **params)
+        elif args.command == "file":
+            data = client.request("file", args.file_id)
         else:
             params = {}
             if args.command != "status":
@@ -365,7 +410,7 @@ def main(argv=None) -> int:
                     "startDate": args.start_date,
                     "endDate": args.end_date,
                 }
-                if args.command != "packet":
+                if args.command in {"search", "messages"}:
                     params.update(limit=args.limit, offset=args.offset)
             data = client.request(args.command, getattr(args, "conversation_id", ""), **params)
         result, code = {"ok": True, "data": data}, 0

@@ -1,0 +1,215 @@
+"""Tests for read-only WeCom local file indexing and chat correlation."""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from wecomcatch import agent_client, database, gui_api, gui_database
+from wecomcatch.gui_api import create_app
+
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+class LocalFileExportTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="wcc-local-files-")
+        self.root = Path(self.temp.name)
+        self.archive_path = self.root / "archive.sqlite3"
+        self.gui_path = self.root / "gui.sqlite3"
+        self.wecom_root = self.root / "Profiles"
+        self.files_dir = self.wecom_root / "synthetic-account" / "Caches" / "Files" / "2026-09"
+        self.files_dir.mkdir(parents=True)
+
+        self.patchers = [
+            patch.object(database, "DATABASE_PATH", self.archive_path),
+            patch.object(gui_api, "DATABASE_PATH", self.archive_path),
+            patch.object(gui_api, "GUI_DATABASE_PATH", self.gui_path),
+            patch.object(gui_database, "GUI_DATABASE_PATH", self.gui_path),
+            patch.object(gui_api, "WECOM_LOCAL_DATA_ROOT", self.wecom_root),
+        ]
+        for patcher in self.patchers:
+            patcher.start()
+        self._seed_archive()
+        self._seed_files()
+        self.client = TestClient(create_app(allow_test_client=True))
+
+    def tearDown(self):
+        self.client.close()
+        for patcher in reversed(self.patchers):
+            patcher.stop()
+        gui_database._INITIALIZED_DATABASES.discard(str(self.gui_path.resolve()))
+        self.temp.cleanup()
+
+    def _seed_archive(self):
+        database.initialize()
+        database.record_scan(
+            [
+                {
+                    "id": "conv-alpha",
+                    "title": "虚构班级群",
+                    "subtitle": "教学资料交流",
+                    "identity_hint": "conv-alpha",
+                    "row_index": 1,
+                    "archive_filter": {"excluded": False},
+                },
+                {
+                    "id": "conv-beta",
+                    "title": "虚构家长私聊",
+                    "subtitle": "课后沟通",
+                    "identity_hint": "conv-beta",
+                    "row_index": 2,
+                    "archive_filter": {"excluded": False},
+                },
+                {
+                    "id": "conv-filtered",
+                    "title": "系统消息",
+                    "subtitle": "",
+                    "identity_hint": "conv-filtered",
+                    "row_index": 3,
+                    "archive_filter": {"excluded": True},
+                },
+            ],
+            "synthetic-scan",
+        )
+        rows = [
+            ("conv-alpha", "m1", "2026-09-10T09:00:00+08:00", "老师", "outgoing", "大家看一下本周练习"),
+            ("conv-alpha", "m2", "2026-09-10T09:01:00+08:00", "老师", "outgoing", "[文件] 物理期中分析.pdf 1.2MB"),
+            ("conv-alpha", "m3", "2026-09-10T09:02:00+08:00", "家长甲", "incoming", "收到，晚上让孩子订正"),
+            ("conv-alpha", "m4", "2026-09-10T10:00:00+08:00", "老师", "outgoing", "下周发 模考安排.docx 还没下载"),
+            ("conv-alpha", "m5", "2026-09-11T08:00:00+08:00", "老师", "outgoing", "转发 通用通知.xlsx"),
+            ("conv-beta", "m6", "2026-09-11T08:30:00+08:00", "家长乙", "incoming", "我也收到了 通用通知.xlsx"),
+            ("conv-filtered", "m7", "2026-09-10T09:01:00+08:00", "系统", "incoming", "物理期中分析.pdf"),
+        ]
+        grouped: dict[str, list[dict]] = {}
+        for idx, (conv_id, msg_id, sent_at, sender, direction, content) in enumerate(rows, start=1):
+            grouped.setdefault(conv_id, []).append(
+                {
+                    "id": msg_id,
+                    "conversation_id": conv_id,
+                    "sent_at": sent_at,
+                    "time_context": sent_at[:10],
+                    "sender": sender,
+                    "direction": direction,
+                    "message_type": "text",
+                    "content": content,
+                    "source_snapshot": "synthetic.json",
+                    "source_row": idx,
+                    "confidence": 1.0,
+                    "extracted_at": "2026-09-11T09:00:00+00:00",
+                }
+            )
+        for batch in grouped.values():
+            database.merge_messages(batch)
+
+    def _seed_files(self):
+        pdf = self.files_dir / "物理期中分析.pdf"
+        pdf.write_bytes(b"%PDF-synthetic")
+        ts_pdf = datetime(2026, 9, 10, 9, 1, 30, tzinfo=SHANGHAI_TZ).timestamp()
+        os.utime(pdf, (ts_pdf, ts_pdf))
+
+        xlsx = self.files_dir / "通用通知.xlsx"
+        xlsx.write_bytes(b"synthetic-xlsx")
+        ts_xlsx = datetime(2026, 9, 11, 8, 5, 0, tzinfo=SHANGHAI_TZ).timestamp()
+        os.utime(xlsx, (ts_xlsx, ts_xlsx))
+
+        orphan = self.files_dir / "未关联草稿.txt"
+        orphan.write_text("local only", encoding="utf-8")
+
+        (self.files_dir / ".hidden.pdf").write_bytes(b"ignore")
+        (self.files_dir / "downloading.tmp").write_bytes(b"ignore")
+
+    def test_files_index_and_bidirectional_chat_matches(self):
+        response = self.client.get("/api/v1/evidence/files")
+        self.assertEqual(200, response.status_code)
+        payload = response.json()
+        self.assertTrue(payload["accessible"])
+        self.assertEqual(3, payload["total"])
+        by_title = {item["file"]["title"]: item for item in payload["items"]}
+
+        pdf_item = by_title["物理期中分析.pdf"]
+        self.assertEqual("matched", pdf_item["matchStatus"])
+        self.assertEqual(1, len(pdf_item["chatMatches"]))
+        self.assertEqual("conv-alpha", pdf_item["chatMatches"][0]["conversationId"])
+        self.assertEqual(2, pdf_item["chatMatches"][0]["sequencePosition"])
+        self.assertEqual("document", pdf_item["file"]["category"])
+
+        self.assertEqual("ambiguous", by_title["通用通知.xlsx"]["matchStatus"])
+        self.assertEqual(2, len(by_title["通用通知.xlsx"]["chatMatches"]))
+        self.assertEqual("unmatched_local_only", by_title["未关联草稿.txt"]["matchStatus"])
+
+        detail = self.client.get(f"/api/v1/evidence/files/{pdf_item['file']['id']}")
+        self.assertEqual(200, detail.status_code)
+        detail_match = detail.json()["chatMatches"][0]
+        self.assertEqual(["m1"], [item["id"] for item in detail_match["contextBefore"]])
+        self.assertEqual(["m3", "m4"], [item["id"] for item in detail_match["contextAfter"]])
+
+        missing = self.client.get("/api/v1/evidence/files/file:doesnotexist")
+        self.assertEqual(404, missing.status_code)
+
+    def test_conversation_files_reports_local_paths_and_not_downloaded(self):
+        response = self.client.get("/api/v1/evidence/conversations/conv-alpha/files")
+        self.assertEqual(200, response.status_code)
+        payload = response.json()
+        self.assertEqual(3, payload["total"])
+        by_msg = {item["message"]["id"]: item for item in payload["items"]}
+
+        self.assertEqual("matched", by_msg["m2"]["matchStatus"])
+        self.assertEqual("物理期中分析.pdf", by_msg["m2"]["localFiles"][0]["title"])
+        self.assertTrue(by_msg["m2"]["localFiles"][0]["path"].endswith("物理期中分析.pdf"))
+
+        self.assertEqual("not_downloaded_locally", by_msg["m4"]["matchStatus"])
+        self.assertEqual(["模考安排.docx"], by_msg["m4"]["mentionedFilenames"])
+        self.assertEqual([], by_msg["m4"]["localFiles"])
+
+        filtered = self.client.get("/api/v1/evidence/conversations/conv-filtered/files")
+        self.assertEqual(404, filtered.status_code)
+
+    def test_missing_wecom_root_degrades_safely(self):
+        with patch.object(gui_api, "WECOM_LOCAL_DATA_ROOT", self.root / "missing"):
+            response = self.client.get("/api/v1/evidence/files")
+        self.assertEqual(200, response.status_code)
+        payload = response.json()
+        self.assertFalse(payload["accessible"])
+        self.assertEqual("not_found", payload["accessReason"])
+        self.assertEqual([], payload["items"])
+
+    def test_agent_cli_exposes_file_commands(self):
+        caps = agent_client.capabilities()
+        for cmd in ("files", "file", "conversation-files"):
+            self.assertIn(cmd, caps["commands"])
+            self.assertIn(cmd, caps["readOnlyCommands"])
+
+        def fake_get(self_client, path, params=None):
+            res = self.client.get(path, params=params)
+            self.assertEqual(200, res.status_code)
+            return res.json()
+
+        with patch.object(agent_client.AgentClient, "_get", fake_get):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = agent_client.main(["files", "--query", "物理期中分析"])
+            self.assertEqual(0, code)
+            data = json.loads(buf.getvalue())
+            self.assertTrue(data["ok"])
+            self.assertEqual(1, data["data"]["total"])
+            file_id = data["data"]["items"][0]["file"]["id"]
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                code2 = agent_client.main(["file", file_id])
+            self.assertEqual(0, code2)
+            self.assertEqual("物理期中分析.pdf", json.loads(buf2.getvalue())["data"]["file"]["title"])
+
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                code3 = agent_client.main(["conversation-files", "conv-alpha"])
+            self.assertEqual(0, code3)
+            self.assertEqual(3, json.loads(buf3.getvalue())["data"]["total"])

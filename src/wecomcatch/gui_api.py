@@ -113,6 +113,7 @@ from .handoff import (
 )
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
+from .local_files import register_local_file_routes
 from .message_packages import (
     MessagePackageError,
     count_candidate_message_packages,
@@ -126,6 +127,7 @@ from .paths import (
     DATABASE_PATH,
     EXPORTS_DIR,
     GUI_DATABASE_PATH,  # noqa: F401 - isolated tests and compatibility patches use this seam
+    WECOM_LOCAL_DATA_ROOT,
 )
 from .review_workflow import preview_workflow_request_allowed, register_review_workflow_routes
 from .scan_policy import scan_recommendation
@@ -726,6 +728,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     register_evidence_routes(app, lambda: DATABASE_PATH)
+    register_local_file_routes(app, lambda: DATABASE_PATH, lambda: WECOM_LOCAL_DATA_ROOT)
     register_review_workflow_routes(app, _exclusive_pipeline_operation)
     csrf_token = secrets.token_urlsafe(32)
     configured_port = api_port()
