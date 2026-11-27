@@ -110,8 +110,8 @@ swift build \
     -c release \
     -Xswiftc -warnings-as-errors
 
-EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -path '*/release/WCGApp' -perm -111 -print -quit)"
-AGENT_EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -path '*/release/WCGAgentCLI' -perm -111 -print -quit)"
+EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -ipath '*/release/WCGApp' -perm -111 -print -quit)"
+AGENT_EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -ipath '*/release/WCGAgentCLI' -perm -111 -print -quit)"
 if [[ ! -x "$EXECUTABLE" ]]; then
     echo "Swift release executable was not produced" >&2
     exit 1
@@ -138,6 +138,8 @@ cp "$AGENT_EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/wcg-agent"
 chmod +x "$OUTPUT_APP/Contents/MacOS/wcg-agent"
 cp -R "$BUILD_ROOT/backend-dist/WCGBackend" "$OUTPUT_APP/Contents/Resources/Backend"
 cp "$REPO_ROOT/config.example.json" "$OUTPUT_APP/Contents/Resources/config.example.json"
+mkdir -p "$OUTPUT_APP/Contents/Resources/docs"
+cp -R "$REPO_ROOT/docs/contracts" "$OUTPUT_APP/Contents/Resources/docs/contracts"
 mkdir -p "$OUTPUT_APP/Contents/Resources/AgentSkill"
 cp "$REPO_ROOT/skills/wcg-local-evidence/SKILL.md" "$OUTPUT_APP/Contents/Resources/AgentSkill/SKILL.md"
 cp -R "$REPO_ROOT/native" "$OUTPUT_APP/Contents/Resources/native"
