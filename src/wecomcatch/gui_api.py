@@ -40,6 +40,7 @@ from .drafting import (
     save_draft_operation_settings,
 )
 from .error_catalog import error_detail, normalize_error_detail
+from .evidence_browser import register_evidence_routes
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
@@ -126,6 +127,7 @@ from .paths import (
     EXPORTS_DIR,
     GUI_DATABASE_PATH,  # noqa: F401 - isolated tests and compatibility patches use this seam
 )
+from .review_workflow import preview_workflow_request_allowed, register_review_workflow_routes
 from .scan_policy import scan_recommendation
 from .semantic_search import answer_search_query, check_embedding_model, clear_index, index_status
 from .summary_service import (
@@ -723,6 +725,8 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     del static_directory
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
+    register_evidence_routes(app, lambda: DATABASE_PATH)
+    register_review_workflow_routes(app, _exclusive_pipeline_operation)
     csrf_token = secrets.token_urlsafe(32)
     configured_port = api_port()
     configured_host = f"127.0.0.1:{configured_port}"
@@ -784,6 +788,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 status_code=403,
             )
         if request.method in MUTATING_METHODS:
+            if os.environ.get("WECOMCATCH_PREVIEW") == "1" and not (
+                request.method == "POST"
+                and preview_workflow_request_allowed(request.url.path, source_profile()["id"])
+            ):
+                return JSONResponse(
+                    {
+                        "detail": error_detail(
+                            "preview_read_only",
+                            message="当前为归档副本试用，只允许检索、上下文与本机复核材料导出",
+                            retryable=False,
+                        )
+                    },
+                    status_code=403,
+                )
             if origin != configured_origin:
                 return JSONResponse(
                     {
@@ -828,12 +846,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.get("/api/v1/runtime/identity")
     def runtime_identity():
-        return {
+        identity = {
             "service": "wecomcatch-gui",
             "apiVersion": "v1",
             "appVersion": __version__,
             "pid": os.getpid(),
         }
+        if os.environ.get("WECOMCATCH_PREVIEW") == "1":
+            identity["preview"] = True
+        return identity
 
     @app.post("/api/v1/doctor/run")
     def doctor():
@@ -1086,6 +1107,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                         allow_explicit_ambiguous=(
                             request.useCurrentSelection and mapping_decision != "none"
                         ),
+                        excluded_conversation_ids=_filtered_conversation_ids(),
                     )
                 except DraftPackageError as error:
                     if (

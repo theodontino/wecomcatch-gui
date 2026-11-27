@@ -36,6 +36,30 @@ private final class MockBackendController: BackendProcessControlling, @unchecked
 
 final class AppModelTests: XCTestCase {
 
+    @MainActor
+    func testEventListenerStopsWhenModelIsReleased() async throws {
+        MockURLProtocol.handler = { request in
+            return (makeResponse(url: request.url!), Data())
+        }
+        var model: AppModel? = AppModel(baseURL: testBaseURL)
+        model?.startEventListener()
+        for _ in 0..<100 {
+            if MockURLProtocol.receivedRequests.contains(where: { $0.url?.path.hasSuffix("/events") == true }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let initialCount = MockURLProtocol.receivedRequests.filter {
+            $0.url?.path.hasSuffix("/events") == true
+        }.count
+        XCTAssertGreaterThan(initialCount, 0)
+        weak var releasedModel = model
+        model = nil
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+        XCTAssertNil(releasedModel)
+        XCTAssertEqual(MockURLProtocol.receivedRequests.filter {
+            $0.url?.path.hasSuffix("/events") == true
+        }.count, initialCount)
+    }
+
     func testDashboardExceptionSummaryDefaultsMissingCategoriesToZero() {
         let summary = DashboardExceptionSummary(counts: ["trash": 128])
 

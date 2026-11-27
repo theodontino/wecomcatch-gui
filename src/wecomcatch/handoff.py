@@ -48,8 +48,14 @@ def _is_active_handoff_item(item: dict) -> bool:
     return not item.get("deferredAt") and not item.get("trashedAt")
 
 
-def _assert_segment_publishable(segment_id: str, expected_source_id: str = "") -> dict:
-    segment = get_triage_segment(segment_id)
+def _assert_segment_publishable(
+    segment_id: str, expected_source_id: str = "", *, read_only: bool = False
+) -> dict:
+    segment = (
+        get_triage_segment(segment_id, read_only=True)
+        if read_only
+        else get_triage_segment(segment_id)
+    )
     if expected_source_id and segment["sourceId"] != expected_source_id:
         raise HandoffError("source_mismatch", "segment does not belong to the current source")
     if not _is_active_handoff_item(segment):
@@ -59,13 +65,19 @@ def _assert_segment_publishable(segment_id: str, expected_source_id: str = "") -
     return segment
 
 
-def build_handoff_package(segment_id: str, *, expected_source_id: str = "") -> dict:
-    segment = _assert_segment_publishable(segment_id, expected_source_id)
+def build_handoff_package(
+    segment_id: str, *, expected_source_id: str = "", record_failures: bool = True
+) -> dict:
+    segment = _assert_segment_publishable(
+        segment_id, expected_source_id, read_only=not record_failures
+    )
     try:
+        archive_options = {} if record_failures else {"read_only": True}
         archived = load_archived_message_package(
             segment["messageIds"],
             segment["conversationId"],
             source_id=segment["sourceId"],
+            **archive_options,
         )
     except ValueError as error:
         error_code = getattr(error, "code", "source_messages_unavailable")
@@ -73,13 +85,14 @@ def build_handoff_package(segment_id: str, *, expected_source_id: str = "") -> d
             raise HandoffError(error_code, str(error)) from error
         # Historical/diagnostic rows can outlive the archived message they once
         # referenced. Isolate that item instead of turning a batch into a 500.
-        record_delivery(
-            segment_id,
-            segment["id"],
-            "delivery_failed",
-            "source_messages_unavailable",
-            str(error),
-        )
+        if record_failures:
+            record_delivery(
+                segment_id,
+                segment["id"],
+                "delivery_failed",
+                "source_messages_unavailable",
+                str(error),
+            )
         raise HandoffError(
             "invalid_package", "published source evidence is no longer available"
         ) from error
@@ -176,9 +189,15 @@ def publish_segment(
     root: Path | None = None,
     *,
     expected_source_id: str = "",
+    expected_fingerprint: str = "",
 ) -> dict:
     root = (root or STUDENT_TRACK_EXCHANGE_ROOT).expanduser()
-    package = build_handoff_package(segment_id, expected_source_id=expected_source_id)
+    build_options = {"record_failures": False} if expected_fingerprint else {}
+    package = build_handoff_package(
+        segment_id, expected_source_id=expected_source_id, **build_options
+    )
+    if expected_fingerprint and handoff_evidence_fingerprint(package) != expected_fingerprint:
+        raise HandoffError("evidence_changed", "source evidence changed after review")
     source_id = package["source"]["id"]
     directory = root / "v1" / "packages" / source_id
     package_path = directory / f"{package['packageId']}.json"

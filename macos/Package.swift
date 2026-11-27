@@ -9,6 +9,10 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .executableTarget(
+            name: "WCGAgentCLI",
+            path: "Sources/WCGAgentCLI"
+        ),
+        .executableTarget(
             name: "WCGApp",
             path: "Sources/WCGApp"
         ),

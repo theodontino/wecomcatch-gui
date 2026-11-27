@@ -276,7 +276,9 @@ never presses Send or Return and never overwrites an
 existing draft. Before each draft write WCG reads a fresh snapshot of the first 50
 sidebar conversations and locates only that target. If it is absent (not ambiguous),
 WCG takes fallback snapshots of the first 150 and then 250 rows. A later draft never reuses the
-previous row index. Only a unique live match may be selected automatically.
+previous row index. If a unique target moves after the initial match, filling uses the newly
+observed position and still revalidates the target before selection. Only a unique live match
+may be selected automatically.
 Selection revalidates the left-sidebar title and, for duplicate titles, the preview
 before changing the selected row; the draft helper then independently verifies the
 chat-header title. Missing or ambiguous matches require the teacher to open the
@@ -292,6 +294,13 @@ mapping step does not require draft authorization and does not operate WeCom. Wh
 is enabled, WCG refreshes the in-memory package preview and then attempts the existing guarded fill;
 a live-location failure keeps the saved mapping available for retry. A draft-package batch or automatic
 row action retries one retryable location failure once before leaving the item for manual handling.
+The imported package and per-item results stay in application memory when navigating to settings
+or another page; they are cleared when WCG exits. Cancelling an import or choosing an invalid file
+keeps the current package. Expand **查看草稿** to inspect the approved text or choose **复制草稿**
+for manual pasting. **停止批量** finishes the current item, skips its automatic retry if stop was
+requested, and preserves the remaining items. Starting again fills only the remaining ready items.
+No draft text or progress cache is written to disk by this workspace. Preview and filling apply
+the same exclusion rules to saved conversation mappings.
 WCG retries transient missing or timeout results for a short bounded interval while
 WeCom finishes loading the conversation pane, but existing composer content is
 checked once and is never retried. Composer discovery hit-tests a bounded region inside the
@@ -329,3 +338,26 @@ for draft fill; always confirm the recipient in WeCom before manually
 sending. Student/contact and target-conversation binding lists use a searchable single-select
 popover; filtering is by student name or conversation title, while duplicate results retain a
 short identifier for explicit disambiguation.
+
+
+## 全库会话证据检索
+
+会话证据页的“搜索会话或消息正文”检索全部未过滤的本机归档，不再只搜索首批 250 个会话。输入关键词或日期后点击“搜索”；“清除筛选”返回全部归档。检索不扫描企微，不建立模型索引，也不调用云端或本地模型。
+
+起止日期使用 YYYY-MM-DD，包含两端当天，并按消息记录中的日历日期比较。启用日期筛选时，没有解析日期的消息不会作为命中；打开结果后仍保留它们及筛选范围外消息作为上下文。正文关键词按字面匹配，百分号和下划线没有通配含义。
+
+打开会话会分页读取完整上下文并显示已加载数量。可以取消搜索或上下文加载；取消不会把部分读取误报为完整归档。再次点击同一结果不会重复追加消息。切换页面后，搜索词、日期、选择和阅读位置保留在本次应用会话内，不额外保存聊天正文到磁盘。
+
+命中消息有“命中”标记。日期或关键词改变后，结果中的会话会定位到新的第一条命中；正常刷新保持原阅读位置。其他页面的证据引用可打开不在当前筛选中的会话，原筛选保持不变。
+
+“方向未知 · 需人工确认”表示归档尚不足以判定收发方。存在未知文本方向时，回复状态降级为人工复核；即使方向齐全，本页也不自动确认待办或待回复。此提示不会改写旧消息方向。
+
+## UI 与 Agent 证据流程
+
+已归档会话页显示正文最新时间，并默认收起草稿与方向修复区。检索并选择会话后，“导出复核材料”将命中与相邻上下文保存为本机 Markdown，注明来源、未知方向与截断情况，不生成待办结论。
+
+`bin/wcg-agent` 和打包 app 的 `Contents/MacOS/wcg-agent` 提供能力发现、状态、检索、上下文和材料接口，以及 review-list/review 只读候选入口。流水线的“逐项证据复核与中转”与 agent 使用同一后端；confirm/publish/recover 默认预演，明确执行后才保存本机审批或不可变中转包。CLI apply 从 stdin 接收当前 sourceId、expectedFingerprint 与精确动作 token。关于页列出入口与随 app 提供的 skill。命令、审批与重复操作规则见 [Agent 证据流程](AGENT_EVIDENCE_WORKFLOW.md)。
+
+confirm 重复不改变首次确认时间，publish 重复不增加包；证据变化须重新确认。recover 仅补齐本地未完成 package/marker，不重试 ST 消费。accepted + pending_review 只表示 ST 收件后等待教师复核，真实 ST 消费和正式入库未由本轮验证。当前为 0.8.0-beta.1 本地试用构建，不是 release，也未声明 GUI 验收完成。
+
+隔离试用 app 使用独立身份与端口，所有后端路径强制定位到专用副本目录。普通归档副本预览拒绝 HTTP 写操作；合成预览仅在启用 WECOMCATCH_PREVIEW_WORKFLOW=1 且 source/candidate 命中预先登记白名单时允许三个固定复核动作，仍要求 CSRF 与明确证据确认，不可执行真实采集、模型调用、草稿填入或 ST 业务写入。独立假 ST 工具只为合成包写演练回执。普通 app 的既有授权与功能不受此试用模式影响。
