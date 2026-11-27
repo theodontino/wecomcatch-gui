@@ -10,6 +10,7 @@ Run `capabilities` offline first. Other commands require an already running WCG 
 ```sh
 bin/wcg-agent capabilities
 bin/wcg-agent --port 3210 status
+bin/wcg-agent --port 3210 sync-status
 bin/wcg-agent --port 3210 search --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31
 bin/wcg-agent --port 3210 messages synthetic-conversation --query 'Synthetic chemistry' --limit 300 --offset 0
 bin/wcg-agent --port 3210 packet synthetic-conversation --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31

@@ -47,6 +47,8 @@ struct SyncView: View {
                     description: "请保持 Mac 解锁且不要同时手动调整企微窗口。系统不会发送任何消息。"
                 )
 
+                IdleSyncControlCard()
+
                 scanModeCard
 
                 if let taskLoadError {

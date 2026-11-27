@@ -36,6 +36,7 @@ final class AppModel {
     let draftWorkspace: DraftWorkspace
     let evidenceWorkspace: EvidenceWorkspace
     let reviewWorkflow: ReviewWorkflowWorkspace
+    private(set) var idleSync: IdleSyncCoordinator!
 
     var globalActivity: PipelineActivityInfo? {
         if draftWorkspace.batchBusy {
@@ -125,6 +126,16 @@ final class AppModel {
         self.activeTaskWatchdogDelayNanoseconds = max(
             10_000_000,
             activeTaskWatchdogDelayNanoseconds
+        )
+        let isPreview: Bool
+        if case .success(let settings) = configuration {
+            isPreview = settings.preview
+        } else {
+            isPreview = false
+        }
+        self.idleSync = IdleSyncCoordinator(
+            driver: AppIdleSyncDriver(appModel: self),
+            isPreviewMode: isPreview
         )
         draftWorkspace.notify = { [weak self] message in self?.notify(message) }
         backendController.unexpectedExitHandler = { [weak self] in

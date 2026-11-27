@@ -23,7 +23,7 @@ SERVICE = "wecomcatch-gui"
 API_VERSION = "v1"
 IDENTITY_PATH = "/api/v1/runtime/identity"
 _ALLOWED = re.compile(
-    r"^/api/v1/(?:runtime/identity|evidence/status|evidence/files(?:/[^/]+)?|"
+    r"^/api/v1/(?:runtime/identity|sync/recommendation|evidence/status|evidence/files(?:/[^/]+)?|"
     r"evidence/conversations(?:/[^/]+/(?:messages|packet|files))?|"
     r"security/csrf|review-workflow/candidates(?:/[^/]+)?)$"
 )
@@ -208,6 +208,8 @@ class AgentClient:
     def request(self, command: str, conversation_id: str = "", **params):
         if command == "status":
             path = "/api/v1/evidence/status"
+        elif command == "sync-status":
+            path = "/api/v1/sync/recommendation"
         elif command == "search":
             path = "/api/v1/evidence/conversations"
         elif command == "files":
@@ -238,6 +240,7 @@ def capabilities() -> dict:
         "commands": [
             "capabilities",
             "status",
+            "sync-status",
             "search",
             "messages",
             "packet",
@@ -262,6 +265,7 @@ def capabilities() -> dict:
         "readOnlyCommands": [
             "capabilities",
             "status",
+            "sync-status",
             "search",
             "messages",
             "packet",
@@ -296,6 +300,7 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("capabilities", help="Offline capability description")
     commands.add_parser("status", help="Actual unfiltered archive counts and freshness")
+    commands.add_parser("sync-status", help="Read-only sync recommendation and baseline freshness")
     for name in ("search", "messages", "packet", "conversation-files"):
         command = commands.add_parser(name)
         if name != "search":
@@ -404,7 +409,7 @@ def main(argv=None) -> int:
             data = client.request("file", args.file_id)
         else:
             params = {}
-            if args.command != "status":
+            if args.command not in {"status", "sync-status"}:
                 params = {
                     "query": args.query,
                     "startDate": args.start_date,
