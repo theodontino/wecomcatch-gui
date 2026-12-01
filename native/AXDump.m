@@ -38,18 +38,6 @@ static void SetIfPresent(NSMutableDictionary *target, NSString *key, id value) {
     if (value != nil) target[key] = value;
 }
 
-static NSArray *AXActions(AXUIElementRef element) {
-    CFArrayRef names = NULL;
-    if (AXUIElementCopyActionNames(element, &names) != kAXErrorSuccess || names == NULL) return @[];
-    return CFBridgingRelease(names);
-}
-
-static NSNumber *AXSettable(AXUIElementRef element, CFStringRef name) {
-    Boolean settable = false;
-    if (AXUIElementIsAttributeSettable(element, name, &settable) != kAXErrorSuccess) return nil;
-    return @(settable);
-}
-
 static NSNumber *AXChildIndex(AXUIElementRef table, AXUIElementRef child) {
     CFTypeRef value = NULL;
     AXError error = AXUIElementCopyParameterizedAttributeValue(
@@ -62,50 +50,86 @@ static NSNumber *AXChildIndex(AXUIElementRef table, AXUIElementRef child) {
     return CFBridgingRelease(value);
 }
 
-static CGRect AXFrame(AXUIElementRef element) {
-    NSDictionary *point = AXPointValue(AXAttribute(element, kAXPositionAttribute));
-    NSDictionary *size = AXSizeValue(AXAttribute(element, kAXSizeAttribute));
-    if (!point || !size) return CGRectNull;
-    return CGRectMake([point[@"x"] doubleValue], [point[@"y"] doubleValue],
-                      [size[@"width"] doubleValue], [size[@"height"] doubleValue]);
+static BOOL RoleNeedsFrame(NSString *role) {
+    return [role isEqualToString:(__bridge NSString *)kAXWindowRole]
+        || [role isEqualToString:(__bridge NSString *)kAXScrollAreaRole]
+        || [role isEqualToString:(__bridge NSString *)kAXTableRole]
+        || [role isEqualToString:(__bridge NSString *)kAXScrollBarRole]
+        || [role isEqualToString:(__bridge NSString *)kAXRowRole]
+        || [role isEqualToString:(__bridge NSString *)kAXStaticTextRole]
+        || [role isEqualToString:(__bridge NSString *)kAXTextAreaRole]
+        || [role isEqualToString:(__bridge NSString *)kAXTextFieldRole]
+        || [role isEqualToString:(__bridge NSString *)kAXButtonRole];
+}
+
+static BOOL RoleNeedsText(NSString *role) {
+    return [role isEqualToString:(__bridge NSString *)kAXStaticTextRole]
+        || [role isEqualToString:(__bridge NSString *)kAXTextAreaRole]
+        || [role isEqualToString:(__bridge NSString *)kAXTextFieldRole]
+        || [role isEqualToString:(__bridge NSString *)kAXButtonRole]
+        || [role isEqualToString:(__bridge NSString *)kAXScrollBarRole]
+        || [role isEqualToString:(__bridge NSString *)kAXWindowRole];
 }
 
 static NSDictionary *DumpElement(AXUIElementRef element, NSInteger depth, NSInteger maxDepth, NSInteger maxChildren, CGRect parentViewport) {
     NSMutableDictionary *node = [NSMutableDictionary dictionary];
-    SetIfPresent(node, @"role", AXString(element, kAXRoleAttribute));
-    SetIfPresent(node, @"subrole", AXString(element, kAXSubroleAttribute));
-    SetIfPresent(node, @"title", AXString(element, kAXTitleAttribute));
-    SetIfPresent(node, @"value", AXString(element, kAXValueAttribute));
-    SetIfPresent(node, @"description", AXString(element, kAXDescriptionAttribute));
-    SetIfPresent(node, @"identifier", AXString(element, kAXIdentifierAttribute));
-    SetIfPresent(node, @"enabled", AXAttribute(element, kAXEnabledAttribute));
-    SetIfPresent(node, @"focused", AXAttribute(element, kAXFocusedAttribute));
-    SetIfPresent(node, @"selected", AXAttribute(element, kAXSelectedAttribute));
-    SetIfPresent(node, @"orientation", AXString(element, kAXOrientationAttribute));
-    SetIfPresent(node, @"position", AXPointValue(AXAttribute(element, kAXPositionAttribute)));
-    SetIfPresent(node, @"size", AXSizeValue(AXAttribute(element, kAXSizeAttribute)));
+    NSString *role = AXString(element, kAXRoleAttribute);
+    SetIfPresent(node, @"role", role);
+
+    if (RoleNeedsText(role)) {
+        SetIfPresent(node, @"title", AXString(element, kAXTitleAttribute));
+        SetIfPresent(node, @"value", AXString(element, kAXValueAttribute));
+        SetIfPresent(node, @"description", AXString(element, kAXDescriptionAttribute));
+    }
+    if ([role isEqualToString:(__bridge NSString *)kAXTextAreaRole]) {
+        SetIfPresent(node, @"focused", AXAttribute(element, kAXFocusedAttribute));
+    }
+    if ([role isEqualToString:(__bridge NSString *)kAXRowRole]) {
+        SetIfPresent(node, @"selected", AXAttribute(element, kAXSelectedAttribute));
+    }
+    if ([role isEqualToString:(__bridge NSString *)kAXScrollBarRole]) {
+        SetIfPresent(node, @"orientation", AXString(element, kAXOrientationAttribute));
+    }
+
+    CGRect elementFrame = CGRectNull;
+    if (RoleNeedsFrame(role)) {
+        NSDictionary *point = AXPointValue(AXAttribute(element, kAXPositionAttribute));
+        NSDictionary *size = AXSizeValue(AXAttribute(element, kAXSizeAttribute));
+        SetIfPresent(node, @"position", point);
+        SetIfPresent(node, @"size", size);
+        if (point && size) {
+            elementFrame = CGRectMake([point[@"x"] doubleValue], [point[@"y"] doubleValue],
+                                      [size[@"width"] doubleValue], [size[@"height"] doubleValue]);
+        }
+    }
 
     NSMutableArray *dumpedChildren = [NSMutableArray array];
-    if (depth < maxDepth) {
+    BOOL isTable = [role isEqualToString:(__bridge NSString *)kAXTableRole];
+    BOOL skipIrrelevantTable = CurrentConversationOnly
+        && isTable
+        && !CGRectIsNull(elementFrame)
+        && !((elementFrame.size.width >= 180 && elementFrame.size.width <= 400)
+             || elementFrame.size.width >= 450);
+
+    if (depth < maxDepth && !skipIrrelevantTable) {
         id children = AXAttribute(element, kAXChildrenAttribute);
         if ([children isKindOfClass:[NSArray class]]) {
             CGRect childViewport = parentViewport;
-            if ([AXString(element, kAXRoleAttribute) isEqualToString:(__bridge NSString *)kAXScrollAreaRole]) {
-                childViewport = AXFrame(element);
+            if ([role isEqualToString:(__bridge NSString *)kAXScrollAreaRole]) {
+                childViewport = elementFrame;
             }
+            BOOL tableWideEnough = isTable && !CGRectIsNull(elementFrame) && elementFrame.size.width >= 450;
             BOOL filterMessageRows = VisibleMessageRowsOnly
-                && [AXString(element, kAXRoleAttribute) isEqualToString:(__bridge NSString *)kAXTableRole]
-                && AXFrame(element).size.width >= 450
+                && tableWideEnough
                 && !CGRectIsNull(parentViewport);
-            BOOL fullMessageTable = !VisibleMessageRowsOnly
-                && [AXString(element, kAXRoleAttribute) isEqualToString:(__bridge NSString *)kAXTableRole]
-                && AXFrame(element).size.width >= 450;
+            BOOL fullMessageTable = !VisibleMessageRowsOnly && tableWideEnough;
             BOOL directVisibleRows = NO;
             BOOL directSelectedRows = NO;
             BOOL selectedConversationRows = CurrentConversationOnly
-                && [AXString(element, kAXRoleAttribute) isEqualToString:(__bridge NSString *)kAXTableRole]
-                && AXFrame(element).size.width >= 180
-                && AXFrame(element).size.width <= 400;
+                && isTable
+                && !CGRectIsNull(elementFrame)
+                && elementFrame.size.width >= 180
+                && elementFrame.size.width <= 400;
             if (filterMessageRows) {
                 id visibleRows = AXAttribute(element, kAXVisibleRowsAttribute);
                 if ([visibleRows isKindOfClass:[NSArray class]] && [visibleRows count] > 0) {
@@ -138,15 +162,22 @@ static NSDictionary *DumpElement(AXUIElementRef element, NSInteger depth, NSInte
                 : MIN((NSInteger)[children count], maxChildren);
             for (NSInteger index = 0; index < count; index++) {
                 AXUIElementRef child = (__bridge AXUIElementRef)children[index];
-                if (filterMessageRows && !directVisibleRows
-                    && [AXString(child, kAXRoleAttribute) isEqualToString:(__bridge NSString *)kAXRowRole]) {
-                    CGRect rowFrame = AXFrame(child);
-                    CGFloat viewportTop = parentViewport.origin.y;
-                    CGFloat viewportBottom = viewportTop + parentViewport.size.height;
-                    CGFloat rowTop = rowFrame.origin.y;
-                    CGFloat rowBottom = rowTop + rowFrame.size.height;
-                    if (CGRectIsNull(rowFrame) || rowBottom < viewportTop || rowTop > viewportBottom) {
-                        continue;
+                if (filterMessageRows && !directVisibleRows) {
+                    NSString *childRole = AXString(child, kAXRoleAttribute);
+                    if ([childRole isEqualToString:(__bridge NSString *)kAXRowRole]) {
+                        NSDictionary *p = AXPointValue(AXAttribute(child, kAXPositionAttribute));
+                        NSDictionary *s = AXSizeValue(AXAttribute(child, kAXSizeAttribute));
+                        CGRect rowFrame = (p && s)
+                            ? CGRectMake([p[@"x"] doubleValue], [p[@"y"] doubleValue],
+                                         [s[@"width"] doubleValue], [s[@"height"] doubleValue])
+                            : CGRectNull;
+                        CGFloat viewportTop = parentViewport.origin.y;
+                        CGFloat viewportBottom = viewportTop + parentViewport.size.height;
+                        CGFloat rowTop = rowFrame.origin.y;
+                        CGFloat rowBottom = rowTop + rowFrame.size.height;
+                        if (CGRectIsNull(rowFrame) || rowBottom < viewportTop || rowTop > viewportBottom) {
+                            continue;
+                        }
                     }
                 }
                 NSMutableDictionary *dumpedChild = [DumpElement(
@@ -251,7 +282,7 @@ int main(int argc, const char *argv[]) {
         }
 
         NSError *error = nil;
-        NSData *data = [NSJSONSerialization dataWithJSONObject:output options:NSJSONWritingPrettyPrinted error:&error];
+        NSData *data = [NSJSONSerialization dataWithJSONObject:output options:0 error:&error];
         if (!data) {
             fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
             return 1;

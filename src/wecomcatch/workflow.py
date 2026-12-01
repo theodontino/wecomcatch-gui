@@ -4,12 +4,14 @@ from datetime import datetime, timezone
 
 from .accessibility import (
     conversation_candidates_from_rows,
+    inspect,
     inspect_conversations,
     resolve_conversation_candidate,
 )
 from .config import load_config
 from .database import initialize, set_conversation_status
 from .directions import classify_current_directions
+from .extraction import extract_current_conversation
 from .history import load_current_to_top
 from .navigation import scroll_conversation_list, select_existing_conversation
 from .paths import RUNS_DIR
@@ -55,7 +57,9 @@ def archive_conversation_row(
             candidate_snapshot,
         )
         report["selection"] = selection
-        time.sleep(1.0)
+        report["selection_wait_seconds"] = _wait_for_selected_conversation(
+            config, expected_conversation
+        )
         history = load_current_to_top(config, expected_conversation)
         report["history_report"] = history["report_path"]
         report["conversation_id"] = history.get("conversation_id")
@@ -153,7 +157,7 @@ def _select_after_sidebar_scroll(
         try:
             scroll_conversation_list(position, config["application_names"])
             time.sleep(settle_seconds)
-            _, payload = inspect_conversations(config["application_names"])
+            _, payload = inspect_conversations(config["application_names"], visible_only=True)
             visible_candidates = conversation_candidates_from_rows(payload)
             resolved = resolve_conversation_candidate(visible_candidates, expected)
             result = select_existing_conversation(
@@ -187,6 +191,45 @@ def _select_after_sidebar_scroll(
     raise RuntimeError(
         "unable to locate conversation after sidebar scroll: " + " | ".join(errors[-4:])
     )
+
+
+def _wait_for_selected_conversation(
+    config: dict,
+    expected: dict = None,
+    max_wait: float = 1.0,
+    poll_interval: float = 0.12,
+) -> float:
+    """Poll until the right-hand message pane reflects the selected conversation."""
+    expected_title = " ".join(str((expected or {}).get("title") or "").split()).casefold()
+    if not expected_title:
+        wait = min(0.15, max_wait)
+        time.sleep(wait)
+        return round(wait, 3)
+
+    deadline = time.monotonic() + max_wait
+    started = time.monotonic()
+    time.sleep(min(poll_interval, max_wait))
+    while True:
+        try:
+            _, payload = inspect(
+                config["application_names"],
+                int(config.get("accessibility_max_depth", 14)),
+                int(config.get("accessibility_max_children", 5000)),
+                visible_messages_only=True,
+                current_conversation_only=True,
+            )
+            extracted = extract_current_conversation(payload, "selection-probe")
+            actual_title = " ".join(
+                str((extracted.get("conversation") or {}).get("title") or "").split()
+            ).casefold()
+            if actual_title == expected_title:
+                return round(time.monotonic() - started, 3)
+        except Exception:
+            return round(time.monotonic() - started, 3)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return round(time.monotonic() - started, 3)
+        time.sleep(min(poll_interval, remaining))
 
 
 def _expected_subtitle(candidate: dict = None):

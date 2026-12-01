@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -968,7 +969,32 @@ def status() -> dict:
     }
 
 
-def merge_messages(messages: list, canonical_order: bool = True) -> dict:
+def conversation_incremental_baseline(conversation_id: str) -> dict:
+    """Return archive completion status and ordered keys for incremental tail matching."""
+    initialize()
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT archive_status FROM conversation_current_state WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        rows = connection.execute(
+            """
+            SELECT message_type, content
+            FROM messages WHERE conversation_id = ?
+            ORDER BY sequence_order, created_at, rowid
+            """,
+            (conversation_id,),
+        ).fetchall()
+    keys = [(item["message_type"], item["content"]) for item in rows]
+    return {
+        "eligible": bool(row and row["archive_status"] == "complete" and keys),
+        "keys": keys,
+    }
+
+
+def merge_messages(
+    messages: list, canonical_order: bool = True, incremental_tail: bool = False
+) -> dict:
     if not messages:
         return {
             "inserted": 0,
@@ -1046,6 +1072,8 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                     snapshot_to_existing[index] = existing_index
                     consumed.add(existing_index)
 
+        tail_mode = bool(incremental_tail and existing and snapshot_to_existing)
+        existing_ids = {row["id"] for row in existing}
         next_orders = _orders_for_unmatched(existing, len(messages), snapshot_to_existing)
         for snapshot_index, message in enumerate(messages):
             existing_index = snapshot_to_existing.get(snapshot_index)
@@ -1076,6 +1104,7 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                 if better or canonical_order:
                     stored_direction = new_direction if direction_better else old_direction
                     stored_confidence = new_confidence if direction_better else old_confidence
+                    preserve_existing_order = not canonical_order or tail_mode
                     connection.execute(
                         """
                         UPDATE messages SET direction=?, confidence=?, source_image=?,
@@ -1087,8 +1116,12 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                             stored_confidence,
                             message.get("source_snapshot"),
                             json.dumps({"row": message.get("source_row")}),
-                            float(snapshot_index) if canonical_order else row["sequence_order"],
-                            message.get("source_row") if canonical_order else row["source_row"],
+                            row["sequence_order"]
+                            if preserve_existing_order
+                            else float(snapshot_index),
+                            row["source_row"]
+                            if preserve_existing_order
+                            else message.get("source_row"),
                             message.get("time_context") or row["time_context"],
                             message.get("sent_at"),
                             row["id"],
@@ -1101,6 +1134,10 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
             if not canonical_order:
                 skipped += 1
                 continue
+            message_id = message["id"]
+            if tail_mode and message_id in existing_ids:
+                tail_key = f"{message['id']}:tail:{next_orders[snapshot_index]}"
+                message_id = "sha256:" + hashlib.sha256(tail_key.encode("utf-8")).hexdigest()
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO messages (
@@ -1110,7 +1147,7 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    message["id"],
+                    message_id,
                     message["conversation_id"],
                     message.get("sent_at"),
                     message.get("sender"),
@@ -1121,7 +1158,7 @@ def merge_messages(messages: list, canonical_order: bool = True) -> dict:
                     message.get("source_snapshot"),
                     json.dumps({"row": message.get("source_row")}),
                     message.get("confidence"),
-                    float(snapshot_index) if canonical_order else next_orders[snapshot_index],
+                    next_orders[snapshot_index] if tail_mode else float(snapshot_index),
                     message.get("source_row"),
                     message["extracted_at"],
                 ),

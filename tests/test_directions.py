@@ -98,6 +98,59 @@ class DirectionScanTest(unittest.TestCase):
         self.assertEqual("partial", report["status"])
         self.assertEqual("direction_coverage_incomplete", report["error_code"])
 
+    def test_scans_reverse_from_bottom_and_stops_early_after_resolving_tail(self):
+        page = {"viewport_height": 100, "table_height": 300, "rows": [{"source_index": 1}]}
+        message = {
+            "conversation_id": "conversation",
+            "source_row": 1,
+            "content": "最新一条",
+            "direction": "incoming",
+        }
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(directions, "RUNS_DIR", Path(directory)),
+            patch.object(directions, "initialize"),
+            patch.object(
+                directions, "inspect", return_value=(Path(directory) / "snapshot.json", {})
+            ) as inspect_call,
+            patch.object(
+                directions,
+                "extract_current_conversation",
+                return_value={
+                    "conversation": {"id": "conversation", "title": "A", "subtitle": None}
+                },
+            ),
+            patch.object(
+                directions,
+                "direction_coverage",
+                side_effect=[
+                    {"text_total": 5, "text_known": 4, "text_unknown": 1, "non_text_total": 0},
+                    {"text_total": 5, "text_known": 5, "text_unknown": 0, "non_text_total": 0},
+                    {"text_total": 5, "text_known": 5, "text_unknown": 0, "non_text_total": 0},
+                ],
+            ),
+            patch.object(directions, "direction_counts", return_value={"incoming": 5}),
+            patch.object(directions, "get_message_scroll", return_value=0.0),
+            patch.object(directions, "read_visible_messages", return_value=page),
+            patch.object(directions, "normalize_visible_messages", return_value=[message]),
+            patch.object(directions, "merge_messages", return_value={"updated": 1}),
+            patch.object(directions, "scroll_message_history") as scroll_call,
+            patch.object(directions.time, "sleep"),
+        ):
+            report = directions.classify_current_directions(
+                {
+                    "application_names": ["WeCom"],
+                    "direction_scan": {"page_overlap": 0.8, "max_pages": 10, "settle_seconds": 0},
+                },
+                {"id": "conversation", "title": "A"},
+            )
+
+        self.assertEqual("complete", report["status"])
+        self.assertTrue(report.get("stopped_early"))
+        self.assertEqual(1, report["page_count"])
+        self.assertEqual(1.0, scroll_call.call_args_list[0].args[0])
+        self.assertEqual(1, inspect_call.call_count)
+
 
 if __name__ == "__main__":
     unittest.main()

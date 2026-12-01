@@ -64,10 +64,13 @@ def classify_current_directions(
     page_count = max(1, math.ceil(visible["table_height"] / page_height))
     page_count = min(page_count, int(settings["max_pages"]))
     positions = (
-        [index / (page_count - 1) for index in range(page_count)] if page_count > 1 else [1.0]
+        [1.0 - index / (page_count - 1) for index in range(page_count)] if page_count > 1 else [1.0]
     )
     report["planned_page_count"] = page_count
     covered_rows = set()
+    prev_row_set = None
+    prev_scroll = None
+    unchanged_pages = 0
     try:
         for page_index, position in enumerate(positions):
             if stop_requested and stop_requested():
@@ -75,9 +78,19 @@ def classify_current_directions(
                 report["error_code"] = "direction_coverage_incomplete"
                 report["stopped_reason"] = "teacher_requested"
                 break
-            scroll_message_history(position, config["application_names"])
-            time.sleep(float(settings["settle_seconds"]))
-            if expected_conversation:
+            already_there = (
+                page_index == 0
+                and original_scroll is not None
+                and abs(float(original_scroll) - position) <= 0.01
+            )
+            if not already_there:
+                scroll_message_history(position, config["application_names"])
+                time.sleep(float(settings["settle_seconds"]))
+            if (
+                expected_conversation
+                and page_index > 0
+                and (page_index % 8 == 0 or page_index + 1 == page_count)
+            ):
                 _, verification_payload = inspect(
                     config["application_names"],
                     config.get("accessibility_max_depth", 30),
@@ -94,6 +107,26 @@ def classify_current_directions(
                 if verified.get("id") != selected.get("id"):
                     raise RuntimeError("conversation changed during direction scan")
             page = read_visible_messages(config["application_names"])
+            row_set = frozenset(
+                row.get("source_index")
+                for row in page.get("rows", [])
+                if row.get("source_index") is not None
+            )
+            cur_scroll = page.get("scroll_value")
+            if (
+                row_set
+                and row_set == prev_row_set
+                and cur_scroll is not None
+                and prev_scroll is not None
+                and abs(float(cur_scroll) - float(prev_scroll)) < 0.001
+            ):
+                unchanged_pages += 1
+                if unchanged_pages >= 2:
+                    break
+                continue
+            unchanged_pages = 0
+            prev_row_set = row_set
+            prev_scroll = cur_scroll
             messages = normalize_visible_messages(page, selected["id"])
             merge = merge_messages(messages, canonical_order=False)
             covered_rows.update(

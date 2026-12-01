@@ -1071,6 +1071,40 @@ class NewModelTest(unittest.TestCase):
             self.assertEqual({"conversation_registry"}, message_targets)
             self.assertEqual({"conversation_registry"}, checkpoint_targets)
 
+    def test_incremental_tail_merge_preserves_order_and_resolves_local_id_collision(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE_PATH", Path(directory) / "test.sqlite3"),
+        ):
+            database.initialize()
+            database.merge_messages(
+                [
+                    message("id-0", "m0", source_row=0),
+                    message("id-1", "m1", source_row=1),
+                    message("id-2", "m2", source_row=2),
+                    message("id-3", "m3", source_row=3),
+                ]
+            )
+            # Tail snapshot overlaps m2, m3 and appends m4 with a colliding deterministic id
+            result = database.merge_messages(
+                [
+                    message("tail-2", "m2", source_row=0),
+                    message("tail-3", "m3", source_row=1),
+                    message("id-0", "m4", source_row=2),
+                ],
+                incremental_tail=True,
+            )
+            with database.connect() as conn:
+                rows = conn.execute(
+                    "SELECT id, content, sequence_order FROM messages ORDER BY sequence_order"
+                ).fetchall()
+
+            self.assertEqual(1, result["inserted"])
+            self.assertEqual(2, result["matched"])
+            self.assertEqual(["m0", "m1", "m2", "m3", "m4"], [row["content"] for row in rows])
+            self.assertEqual([0.0, 1.0, 2.0, 3.0, 4.0], [row["sequence_order"] for row in rows])
+            self.assertNotEqual("id-0", rows[-1]["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

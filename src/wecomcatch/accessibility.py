@@ -72,7 +72,7 @@ def inspect(
         raise RuntimeError(result.stderr.strip() or "Accessibility helper returned no data")
     payload = json.loads(result.stdout)
     with output_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
     return output_path, payload
 
 
@@ -80,6 +80,7 @@ def inspect_conversations(
     application_names: list,
     scroll_value: float = None,
     visible_only: bool = False,
+    max_rows: int = None,
 ) -> tuple[Path, dict]:
     from .navigation import read_conversation_rows
 
@@ -88,11 +89,12 @@ def inspect_conversations(
         application_names,
         scroll_value=scroll_value,
         visible_only=visible_only,
+        max_rows=max_rows,
     )
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output_path = DIAGNOSTICS_DIR / f"conversation-list-{timestamp}.json"
     with output_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
     return output_path, payload
 
 
@@ -114,7 +116,7 @@ def inspect_conversation_scan(
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output_path = DIAGNOSTICS_DIR / f"conversation-scan-{timestamp}.json"
     with output_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
     return output_path, payload
 
 
