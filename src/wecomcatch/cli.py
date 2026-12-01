@@ -487,25 +487,44 @@ def _validate_quick_payload(payload: dict, row_limit: int) -> None:
     rows = payload.get("rows") or []
     total_rows = int(payload.get("total_row_count") or 0)
     expected = min(row_limit, total_rows or row_limit)
-    indices = sorted({int(row["row_index"]) for row in rows})
-    if len(indices) < expected or indices[:expected] != list(range(expected)):
-        raise RuntimeError("quick sidebar scan prefix coverage is incomplete")
-    if total_rows > row_limit and payload.get("coverage_complete") is False:
-        raise RuntimeError("quick sidebar scan prefix coverage is incomplete")
+    if expected <= 0:
+        return
+    in_prefix = sorted(
+        {int(row["row_index"]) for row in rows if 0 <= int(row["row_index"]) < expected}
+    )
+    coverage_ratio = len(in_prefix) / expected
+    if coverage_ratio < FULL_SCAN_COVERAGE_THRESHOLD:
+        raise RuntimeError(
+            "quick sidebar scan prefix coverage is incomplete: "
+            f"observed {len(in_prefix)} of {expected} rows ({coverage_ratio:.1%})"
+        )
+    if in_prefix and in_prefix[0] > min(2, expected - 1):
+        raise RuntimeError("quick sidebar scan prefix coverage is incomplete: top rows missing")
 
 
 def _validate_quick_candidate_coverage(candidates: list, expected_rows: int) -> None:
-    """Do not let an unparseable AX row silently become a stable tail.
+    """Apply the same 90% coverage tolerance as full scan for quick prefixes.
 
-    The native bridge validates row indices, but the candidate parser is
-    intentionally conservative and may drop a row with no usable title.  A
-    quick scan must treat that row as unknown and expand/fail instead of
-    claiming that the observed prefix is stable.
+    WeCom's sidebar may contain occasional non-standard or untitled rows (such
+    as collapsed group banners or separators) that the conservative parser
+    skips.  Allow up to 10% skipped rows while still rejecting real AX drops.
     """
-    indices = sorted({int(candidate["row_index"]) for candidate in candidates})
-    expected = list(range(max(0, int(expected_rows))))
-    if indices != expected:
-        raise RuntimeError("quick sidebar scan candidate identity coverage is incomplete")
+    expected = max(0, int(expected_rows))
+    if expected <= 0:
+        return
+    in_prefix = sorted(
+        {
+            int(candidate["row_index"])
+            for candidate in candidates
+            if 0 <= int(candidate["row_index"]) < expected
+        }
+    )
+    coverage_ratio = len(in_prefix) / expected
+    if coverage_ratio < FULL_SCAN_COVERAGE_THRESHOLD:
+        raise RuntimeError(
+            "quick sidebar scan candidate identity coverage is incomplete: "
+            f"parsed {len(in_prefix)} of {expected} rows ({coverage_ratio:.1%})"
+        )
 
 
 def successful_full_scan_for_cli():

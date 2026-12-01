@@ -654,9 +654,14 @@ int main(int argc, const char *argv[]) {
             double nextPosition = 1.0;
             if (boundedPrefix && totalRowCount > visibleRowCount
                 && requestedRowLimit < (NSInteger)totalRowCount) {
-                NSInteger lowerBoundary = MAX((NSInteger)totalRowCount - requestedRowLimit, 0);
+                // Scrollbar 0.0 is top (row 0) and 1.0 is bottom (last row).
+                // Start just past requestedRowLimit and sweep upward to 0.0.
+                NSInteger startRow = MIN(
+                    (NSInteger)totalRowCount - visibleRowCount,
+                    requestedRowLimit
+                );
                 double denominator = MAX((NSInteger)totalRowCount - visibleRowCount, 1);
-                nextPosition = MIN(1.0, MAX(0.0, lowerBoundary / denominator));
+                nextPosition = MIN(1.0, MAX(0.0, (double)startRow / denominator));
             }
             NSString *scanError = nil;
             while (rounds < 500) {
