@@ -462,6 +462,31 @@ final class UIStateLogicTests: XCTestCase {
         XCTAssertEqual(appModel.globalActivityDestination, .pipeline)
     }
 
+    @MainActor
+    func testSyncTaskSurfacesTargetTitleAndWeComControlWarning() throws {
+        let appModel = AppModel()
+        let syncTask = try JSONDecoder().decode(
+            TaskInfo.self,
+            from: """
+            {
+              "id":"sync-live",
+              "command":"sync-start",
+              "status":"running",
+              "phase":"归档进行中 2/5",
+              "progress":45,
+              "startedAt":"2026-12-01T08:00:00Z",
+              "currentTargetTitle":"合成演示群"
+            }
+            """.data(using: .utf8)!
+        )
+        appModel.backgroundTasks = [syncTask]
+
+        XCTAssertTrue(syncTask.controlsWeComWindow)
+        XCTAssertEqual(appModel.globalActivity?.targetTitle, "合成演示群")
+        XCTAssertTrue(appModel.globalActivity?.controlsWeCom == true)
+        XCTAssertEqual(appModel.globalActivityDestination, .sync)
+    }
+
     private func startAllowed(
         selectedCount: Int = 1,
         modelEnabled: Bool = true,

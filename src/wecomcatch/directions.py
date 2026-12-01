@@ -86,11 +86,7 @@ def classify_current_directions(
             if not already_there:
                 scroll_message_history(position, config["application_names"])
                 time.sleep(float(settings["settle_seconds"]))
-            if (
-                expected_conversation
-                and page_index > 0
-                and (page_index % 8 == 0 or page_index + 1 == page_count)
-            ):
+            if expected_conversation:
                 _, verification_payload = inspect(
                     config["application_names"],
                     config.get("accessibility_max_depth", 30),

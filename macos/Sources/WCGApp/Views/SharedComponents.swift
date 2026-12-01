@@ -14,6 +14,8 @@ struct PipelineActivityInfo: Equatable {
     let progress: Double?      // nil 表示 indeterminate
     let etaSeconds: TimeInterval
     let startedAt: Date?
+    var targetTitle: String? = nil
+    var controlsWeCom: Bool = false
 }
 
 // MARK: - PageHeader
@@ -442,7 +444,7 @@ struct ToastView: View {
 
 // MARK: - GlobalActivityBar
 
-/// 全局活动条：在页面内容上方显示当前流水线活动，点击跳转对应页
+/// 全局活动条：在页面内容上方显示当前活动任务与目标会话，点击跳转对应页
 struct GlobalActivityBar: View {
     let activity: PipelineActivityInfo?
     var onTap: () -> Void
@@ -454,10 +456,16 @@ struct GlobalActivityBar: View {
                     ProgressView()
                         .controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(activity.title)
-                            .font(.headline)
-                        if let phase = activity.phase, !phase.isEmpty {
-                            Text(phase)
+                        HStack(spacing: 8) {
+                            Text(activity.title)
+                                .font(.headline)
+                            if activity.controlsWeCom {
+                                Pill(text: "请暂勿操作企微", tone: .amber)
+                            }
+                        }
+                        let detail = detailLine(activity)
+                        if !detail.isEmpty {
+                            Text(detail)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -469,6 +477,9 @@ struct GlobalActivityBar: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    Text("查看进度")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
@@ -481,6 +492,17 @@ struct GlobalActivityBar: View {
             .padding(.horizontal, 24)
             .padding(.top, 8)
         }
+    }
+
+    private func detailLine(_ activity: PipelineActivityInfo) -> String {
+        var parts: [String] = []
+        if let target = activity.targetTitle, !target.isEmpty {
+            parts.append("正在抓取：「\(target)」")
+        }
+        if let phase = activity.phase, !phase.isEmpty {
+            parts.append(phase)
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

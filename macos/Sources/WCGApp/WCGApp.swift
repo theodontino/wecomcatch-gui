@@ -72,26 +72,42 @@ struct WCGApp: App {
             }
         }
 
-        // 菜单栏常驻：显示后端状态与快捷操作
+        // 菜单栏常驻：显示后端状态、当前抓取对象与勿动提示
         MenuBarExtra {
             MenuBarView()
                 .environment(appModel)
                 .environment(\.locale, Locale(identifier: "zh_CN"))
         } label: {
-            Label {
-                Text("WCG")
-            } icon: {
-                Image(
-                    systemName: appModel.idleSync.phase == .syncing
-                        ? "arrow.triangle.2.circlepath.circle.fill"
-                        : appModel.backendStatus == .running
-                        ? "tray.full.fill"
-                        : "tray"
-                )
-                .symbolRenderingMode(.hierarchical)
+            HStack(spacing: 5) {
+                Image(systemName: menuBarSystemImage)
+                    .symbolRenderingMode(.hierarchical)
+                if let text = menuBarStatusText {
+                    Text(text)
+                        .font(.caption.monospacedDigit())
+                }
             }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private var menuBarSystemImage: String {
+        if appModel.idleSync.phase == .syncing || appModel.globalActivity != nil {
+            return "arrow.triangle.2.circlepath.circle.fill"
+        }
+        return appModel.backendStatus == .running ? "tray.full.fill" : "tray"
+    }
+
+    private var menuBarStatusText: String? {
+        guard let activity = appModel.globalActivity else { return nil }
+        let pctSuffix = activity.progress.map { " \(Int(min(1, max(0, $0)) * 100))%" } ?? ""
+        if let target = activity.targetTitle, !target.isEmpty {
+            let shortTarget = target.count > 8 ? String(target.prefix(8)) + "…" : target
+            let head = "抓取 \(shortTarget)\(pctSuffix)"
+            return activity.controlsWeCom ? "\(head) · 勿动企微" : head
+        }
+        return activity.controlsWeCom
+            ? "\(activity.title)\(pctSuffix) · 勿动企微"
+            : "\(activity.title)\(pctSuffix)"
     }
 
     private var colorScheme: ColorScheme? {

@@ -970,7 +970,7 @@ def status() -> dict:
 
 
 def conversation_incremental_baseline(conversation_id: str) -> dict:
-    """Return archive completion status and ordered keys for incremental tail matching."""
+    """Return archive completion status and ordered baseline rows for tail matching."""
     initialize()
     with connect() as connection:
         row = connection.execute(
@@ -979,16 +979,24 @@ def conversation_incremental_baseline(conversation_id: str) -> dict:
         ).fetchone()
         rows = connection.execute(
             """
-            SELECT message_type, content
+            SELECT message_type, content, sent_at, time_context
             FROM messages WHERE conversation_id = ?
             ORDER BY sequence_order, created_at, rowid
             """,
             (conversation_id,),
         ).fetchall()
-    keys = [(item["message_type"], item["content"]) for item in rows]
+    baseline_rows = [
+        {
+            "message_type": item["message_type"],
+            "content": item["content"],
+            "sent_at": item["sent_at"],
+            "time_context": item["time_context"],
+        }
+        for item in rows
+    ]
     return {
-        "eligible": bool(row and row["archive_status"] == "complete" and keys),
-        "keys": keys,
+        "eligible": bool(row and row["archive_status"] == "complete" and len(baseline_rows) >= 4),
+        "rows": baseline_rows,
     }
 
 

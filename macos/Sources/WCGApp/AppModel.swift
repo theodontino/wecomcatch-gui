@@ -47,7 +47,8 @@ final class AppModel {
                 phase: draftWorkspace.progressText ?? "正在填写",
                 progress: nil,
                 etaSeconds: 0,
-                startedAt: nil
+                startedAt: nil,
+                controlsWeCom: true
             )
         }
         if let pipelineActivity { return pipelineActivity }
@@ -58,7 +59,9 @@ final class AppModel {
             phase: task.phase,
             progress: task.progress.map { Double($0) / 100.0 },
             etaSeconds: 0,
-            startedAt: nil
+            startedAt: nil,
+            targetTitle: task.currentTargetTitle,
+            controlsWeCom: task.controlsWeComWindow
         )
     }
 

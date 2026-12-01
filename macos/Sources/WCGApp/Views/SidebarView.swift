@@ -91,6 +91,15 @@ struct MenuBarView: View {
                 Spacer()
             }
 
+            // 置顶活动任务进度与操作提示
+            if let task = appModel.backgroundTasks.first(where: \.isActive) {
+                Divider()
+                menuActiveTaskSection(task: task)
+            } else if appModel.draftWorkspace.batchBusy {
+                Divider()
+                menuDraftBusySection
+            }
+
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("空闲自动接管更新", isOn: $idleSync.enabled)
@@ -120,22 +129,6 @@ struct MenuBarView: View {
                 .font(.caption)
             }
 
-            // 运行中任务
-            if let task = appModel.backgroundTasks.first(where: { $0.status == "running" }) {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("正在运行")
-                        .font(.caption.bold())
-                    Text(task.command)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if let progress = task.progress {
-                        ProgressView(value: Double(progress) / 100.0)
-                            .progressViewStyle(.linear)
-                    }
-                }
-            }
-
             Divider()
             Button("打开主窗口") { focusMainWindow() }
             Button("驾驶舱") { appModel.currentPage = .overview; focusMainWindow() }
@@ -148,7 +141,98 @@ struct MenuBarView: View {
                 .keyboardShortcut("q")
         }
         .padding(10)
-        .frame(minWidth: 220)
+        .frame(minWidth: 260)
+    }
+
+    @ViewBuilder
+    private func menuActiveTaskSection(task: TaskInfo) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(task.displayTitle)
+                    .font(.caption.bold())
+                Spacer()
+                if let progress = task.progress {
+                    Text("\(progress)%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if task.controlsWeComWindow {
+                Text("正在控制企微窗口，请暂勿点击或滚动企微")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }
+            if let target = task.currentTargetTitle, !target.isEmpty {
+                Text("正在抓取：「\(target)」")
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            if let phase = task.phase, !phase.isEmpty {
+                Text(phase)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if let progress = task.progress {
+                ProgressView(value: Double(progress) / 100.0)
+                    .progressViewStyle(.linear)
+            }
+            if let summary = taskCountSummary(task) {
+                Text(summary)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                Button("查看抓取进度") {
+                    appModel.currentPage = appModel.globalActivityDestination
+                    focusMainWindow()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                if task.canStop {
+                    Button("安全停止") {
+                        Task { _ = await appModel.stopBackgroundTask(task) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(.orange)
+                }
+            }
+        }
+    }
+
+    private var menuDraftBusySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("正在填写反馈草稿")
+                .font(.caption.bold())
+            Text("正在操作企微输入框，请暂勿点击或切换窗口")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+            if let progress = appModel.draftWorkspace.progressText {
+                Text(progress)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Button("查看填写进度") {
+                appModel.currentPage = .conversations
+                focusMainWindow()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+    }
+
+    private func taskCountSummary(_ task: TaskInfo) -> String? {
+        let completed = task.completedCount ?? 0
+        let failed = task.failedCount ?? 0
+        let total = task.targetCount ?? 0
+        guard total > 0 || completed > 0 || failed > 0 else { return nil }
+        let base = failed > 0 ? "已完成 \(completed) · 失败隔离 \(failed)" : "已完成 \(completed)"
+        return total > 0 ? "\(base) / 共 \(total)" : base
     }
 
     private func menuRow(_ label: String, _ value: String) -> some View {

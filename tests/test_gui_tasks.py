@@ -638,6 +638,87 @@ class GuiCliTaskRecoveryTest(unittest.TestCase):
         self.assertTrue(stop_signaled.is_set())
         stop.assert_called_once_with("archive-fictional-stop")
 
+    def test_running_target_title_stays_in_memory_and_clears_on_finish(self):
+        monitor_entered = threading.Event()
+        allow_worker_exit = threading.Event()
+        calls = 0
+
+        def archive_status():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {
+                    "job_id": "archive-target-1",
+                    "job_status": "running",
+                    "target_count": 3,
+                    "batch": {
+                        "status": "running",
+                        "task_count": 3,
+                        "completed": 1,
+                        "running_tasks": [{"conversation_id": "conv-synthetic-1"}],
+                    },
+                }
+            monitor_entered.set()
+            allow_worker_exit.wait(timeout=1)
+            return {
+                "job_id": "archive-target-1",
+                "job_status": "exited",
+                "target_count": 3,
+                "batch": {"status": "complete", "task_count": 3, "completed": 3},
+            }
+
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "job": {
+                        "job_id": "archive-target-1",
+                        "job_status": "running",
+                        "target_count": 3,
+                        "batch": {
+                            "status": "running",
+                            "task_count": 3,
+                            "completed": 1,
+                            "running_tasks": [{"conversation_id": "conv-synthetic-1"}],
+                        },
+                    }
+                }
+            ),
+            stderr="",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            storage_dir = Path(directory) / "gui-tasks"
+            manager = GuiTaskManager(
+                storage_dir=storage_dir,
+                archive_status_interval_seconds=0.01,
+            )
+            with (
+                patch.object(manager, "_run_cli_process", return_value=completed),
+                patch("wecomcatch.jobs.archive_job_status", side_effect=archive_status),
+                patch.object(
+                    GuiTaskManager,
+                    "_resolve_running_target_title",
+                    return_value="虚构演示群",
+                ),
+            ):
+                task = manager.start_cli_task("sync-start")
+                self.assertTrue(monitor_entered.wait(timeout=1))
+                running = next(item for item in manager.snapshot() if item["id"] == task["id"])
+                self.assertEqual("虚构演示群", running["currentTargetTitle"])
+                persisted_running = (storage_dir / f"{task['id']}.json").read_text(encoding="utf-8")
+                self.assertNotIn("currentTargetTitle", persisted_running)
+                self.assertNotIn("虚构演示群", persisted_running)
+
+                allow_worker_exit.set()
+                finished = self._wait_until_finished(manager, task["id"])
+
+            self.assertEqual("complete", finished["status"])
+            self.assertIsNone(finished.get("currentTargetTitle"))
+            persisted_done = (storage_dir / f"{task['id']}.json").read_text(encoding="utf-8")
+            self.assertNotIn("currentTargetTitle", persisted_done)
+            self.assertNotIn("虚构演示群", persisted_done)
+
     @staticmethod
     def _wait_until_finished(manager, task_id):
         deadline = time.monotonic() + 2

@@ -102,12 +102,12 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
     stable = 0
     did_scroll = False
     try:
-        baseline = {"eligible": False, "keys": []}
+        baseline = {"eligible": False, "rows": []}
         if expected_conversation and expected_conversation.get("id"):
             try:
                 baseline = conversation_incremental_baseline(expected_conversation["id"])
             except Exception:
-                baseline = {"eligible": False, "keys": []}
+                baseline = {"eligible": False, "rows": []}
         if baseline["eligible"]:
             path, payload = inspect(
                 config["application_names"],
@@ -117,10 +117,7 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
             )
             extracted = extract_current_conversation(payload, str(path))
             extracted = _bind_expected_conversation(extracted, expected_conversation)
-            snapshot_keys = [
-                (message["message_type"], message["content"]) for message in extracted["messages"]
-            ]
-            if _has_gapless_tail_overlap(baseline["keys"], snapshot_keys):
+            if _has_gapless_tail_overlap(baseline["rows"], extracted["messages"]):
                 capture = _capture(report, extracted, path, original_scroll, incremental_tail=True)
                 report["incremental_short_circuit"] = True
                 report["conversation_id"] = extracted["conversation"]["id"]
@@ -187,19 +184,42 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
     return report
 
 
-def _has_gapless_tail_overlap(existing_keys: list, snapshot_keys: list) -> bool:
-    """Confirm the visible tail touches the end of the archived sequence without gaps."""
-    if not existing_keys or not snapshot_keys:
+def _has_gapless_tail_overlap(existing_rows: list, snapshot_messages: list) -> bool:
+    """Require >= 4 contiguous tail matches with compatible timestamps before skipping scroll."""
+    if len(existing_rows) < 4 or len(snapshot_messages) < 4:
         return False
+    existing_keys = [(row["message_type"], row["content"]) for row in existing_rows]
+    snapshot_keys = [(msg["message_type"], msg["content"]) for msg in snapshot_messages]
     matcher = SequenceMatcher(a=existing_keys, b=snapshot_keys, autojunk=False)
     blocks = [block for block in matcher.get_matching_blocks() if block.size > 0]
     if not blocks:
         return False
     if blocks[0].b != 0:
         return False
-    if blocks[-1].a + blocks[-1].size != len(existing_keys):
+    if blocks[-1].a + blocks[-1].size != len(existing_rows):
         return False
-    return sum(block.size for block in blocks) >= min(2, len(existing_keys))
+    if sum(block.size for block in blocks) < 4:
+        return False
+    for block in blocks:
+        for offset in range(block.size):
+            if not _baseline_timestamps_compatible(
+                existing_rows[block.a + offset],
+                snapshot_messages[block.b + offset],
+            ):
+                return False
+    return True
+
+
+def _baseline_timestamps_compatible(existing: dict, incoming: dict) -> bool:
+    existing_ctx = existing.get("time_context")
+    incoming_ctx = incoming.get("time_context")
+    if existing_ctx and incoming_ctx:
+        return existing_ctx == incoming_ctx
+    existing_sent = existing.get("sent_at")
+    incoming_sent = incoming.get("sent_at")
+    if existing_sent and incoming_sent:
+        return str(existing_sent)[:16] == str(incoming_sent)[:16]
+    return True
 
 
 def _wait_for_top_settle(

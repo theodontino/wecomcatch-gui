@@ -505,6 +505,15 @@ private struct TaskRow: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                if task.isActive, let target = task.currentTargetTitle, !target.isEmpty {
+                    Text("正在抓取：「\(target)」")
+                        .font(.caption.weight(.medium))
+                }
+                if task.controlsWeComWindow {
+                    Text("同步期间请暂勿手动点击或滚动企业微信窗口")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 if let phase = task.phase, !phase.isEmpty {
                     Text(phase)
                         .font(.caption)

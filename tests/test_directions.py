@@ -149,7 +149,7 @@ class DirectionScanTest(unittest.TestCase):
         self.assertTrue(report.get("stopped_early"))
         self.assertEqual(1, report["page_count"])
         self.assertEqual(1.0, scroll_call.call_args_list[0].args[0])
-        self.assertEqual(1, inspect_call.call_count)
+        self.assertEqual(2, inspect_call.call_count)
 
 
 if __name__ == "__main__":
