@@ -20,7 +20,7 @@ WCG 0.8 不依赖 Student Track 1.4 或尚未建立的 Communication Policy API�
 本地复核仍应工作。handoff v1 保持不变，并继续支持证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 
-当前 **0.8.0** 提供“处理流水线 → 逐项证据复核与中转”与独立 `bin/wcg-agent` 入口：候选列表/详情只读，confirm/publish/recover 默认预演，明确执行后才保存本机审批、发布不可变本地包或修复未完成的本地包写入。重复确认保留首次时间，重复发布不增加包；恢复不重试 ST 消费。`accepted + pending_review` 仍须 ST 教师复核。此处不声明 release、GUI 验收完成或真实 ST 消费已验证；操作方法见 [Agent 证据流程](docs/AGENT_EVIDENCE_WORKFLOW.md)。
+当前 **0.8.1** 提供“处理流水线 → 逐项证据复核与中转”与独立 `bin/wcg-agent` 入口：候选列表/详情只读，confirm/publish/recover 默认预演，明确执行后才保存本机审批、发布不可变本地包或修复未完成的本地包写入。重复确认保留首次时间，重复发布不增加包；恢复不重试 ST 消费。`accepted + pending_review` 仍须 ST 教师复核。此处不声明 release、GUI 验收完成或真实 ST 消费已验证；操作方法见 [Agent 证据流程](docs/AGENT_EVIDENCE_WORKFLOW.md)。
 
 WCL（WeComCatch Legacy）是独立保留的历史版本，只维护其既有 OpenClaw 相关能力；WCG 不再记录或扩展该能力。
 
