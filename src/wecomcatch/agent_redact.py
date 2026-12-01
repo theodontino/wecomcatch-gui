@@ -220,10 +220,15 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
         entry = convs.get(conv.get("id", conversation_id))
         conv["title"] = _redact_title(entry, conv.get("title") or "")
         out["conversation"] = conv
-        out["items"] = [
-            {**it, "messageContent": redact_text(it.get("messageContent") or "", entry)}
-            for it in data.get("items") or []
-        ]
+        masked_items = []
+        for it in data.get("items") or []:
+            msg = dict(it.get("message") or {})
+            if isinstance(msg.get("content"), str):
+                msg["content"] = redact_text(msg["content"], entry)
+            if isinstance(msg.get("sender"), str) and msg["sender"]:
+                msg["sender"] = f"成员#{entry['code']}" if entry else "[成员]"
+            masked_items.append({**it, "message": msg})
+        out["items"] = masked_items
     return out
 
 

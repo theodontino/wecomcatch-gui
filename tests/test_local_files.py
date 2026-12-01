@@ -80,13 +80,62 @@ class LocalFileExportTest(unittest.TestCase):
             "synthetic-scan",
         )
         rows = [
-            ("conv-alpha", "m1", "2026-09-10T09:00:00+08:00", "老师", "outgoing", "大家看一下本周练习"),
-            ("conv-alpha", "m2", "2026-09-10T09:01:00+08:00", "老师", "outgoing", "[文件] 物理期中分析.pdf 1.2MB"),
-            ("conv-alpha", "m3", "2026-09-10T09:02:00+08:00", "家长甲", "incoming", "收到，晚上让孩子订正"),
-            ("conv-alpha", "m4", "2026-09-10T10:00:00+08:00", "老师", "outgoing", "下周发 模考安排.docx 还没下载"),
-            ("conv-alpha", "m5", "2026-09-11T08:00:00+08:00", "老师", "outgoing", "转发 通用通知.xlsx"),
-            ("conv-beta", "m6", "2026-09-11T08:30:00+08:00", "家长乙", "incoming", "我也收到了 通用通知.xlsx"),
-            ("conv-filtered", "m7", "2026-09-10T09:01:00+08:00", "系统", "incoming", "物理期中分析.pdf"),
+            (
+                "conv-alpha",
+                "m1",
+                "2026-09-10T09:00:00+08:00",
+                "老师",
+                "outgoing",
+                "大家看一下本周练习",
+            ),
+            (
+                "conv-alpha",
+                "m2",
+                "2026-09-10T09:01:00+08:00",
+                "老师",
+                "outgoing",
+                "[文件] 物理期中分析.pdf 1.2MB",
+            ),
+            (
+                "conv-alpha",
+                "m3",
+                "2026-09-10T09:02:00+08:00",
+                "家长甲",
+                "incoming",
+                "收到，晚上让孩子订正",
+            ),
+            (
+                "conv-alpha",
+                "m4",
+                "2026-09-10T10:00:00+08:00",
+                "老师",
+                "outgoing",
+                "下周发 模考安排.docx 还没下载",
+            ),
+            (
+                "conv-alpha",
+                "m5",
+                "2026-09-11T08:00:00+08:00",
+                "老师",
+                "outgoing",
+                "转发 通用通知.xlsx",
+            ),
+            (
+                "conv-beta",
+                "m6",
+                "2026-09-11T08:30:00+08:00",
+                "家长乙",
+                "incoming",
+                "我也收到了 通用通知.xlsx",
+            ),
+            (
+                "conv-filtered",
+                "m7",
+                "2026-09-10T09:01:00+08:00",
+                "系统",
+                "incoming",
+                "物理期中分析.pdf",
+            ),
         ]
         grouped: dict[str, list[dict]] = {}
         for idx, (conv_id, msg_id, sent_at, sender, direction, content) in enumerate(rows, start=1):
@@ -206,7 +255,9 @@ class LocalFileExportTest(unittest.TestCase):
             with redirect_stdout(buf2):
                 code2 = agent_client.main(["file", file_id])
             self.assertEqual(0, code2)
-            self.assertEqual("物理期中分析.pdf", json.loads(buf2.getvalue())["data"]["file"]["title"])
+            self.assertEqual(
+                "物理期中分析.pdf", json.loads(buf2.getvalue())["data"]["file"]["title"]
+            )
 
             buf3 = io.StringIO()
             with redirect_stdout(buf3):
@@ -225,12 +276,16 @@ class LocalFileExportTest(unittest.TestCase):
 
         def fake_get(self_client, path, params=None):
             if path == "/api/v1/runtime/identity":
-                return {"service": "wecomcatch-gui", "apiVersion": "v1", "appVersion": agent_client.__version__}
+                return {
+                    "service": "wecomcatch-gui",
+                    "apiVersion": "v1",
+                    "appVersion": agent_client.__version__,
+                }
             if path == "/api/v1/sync/recommendation":
                 return {"recommended_mode": "quick", "full_required": False}
             return self.client.get(path, params=params).json()
 
-        def fake_post(self_client, path, body):
+        def fake_post(self_client, path, body, **kwargs):
             posted.append((path, body))
             return {"ok": True, "path": path, "body": body}
 

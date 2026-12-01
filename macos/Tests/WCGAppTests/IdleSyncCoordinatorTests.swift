@@ -181,4 +181,122 @@ final class IdleSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.phase, .syncing)
         XCTAssertEqual(driver.startCount, 1)
     }
+
+    func testEmergencyStopDuringAsyncStartStopsTaskAndNeverEntersSyncing() async {
+        let probe = FakeActivityProbe()
+        probe.idle = 120
+        let driver = DelayedStartDriver()
+        let coordinator = IdleSyncCoordinator(
+            probe: probe,
+            driver: driver,
+            defaults: defaults,
+            isPreviewMode: false
+        )
+        coordinator.idleThresholdSeconds = 90
+        coordinator.enabled = true
+        coordinator.stopMonitoring()
+
+        let evalTask = Task { await coordinator.evaluateOnce() }
+        await driver.waitUntilStarted()
+        await coordinator.emergencyStop()
+        driver.resumeStart()
+        await evalTask.value
+
+        XCTAssertFalse(coordinator.enabled)
+        XCTAssertEqual(coordinator.phase, .pausedByEmergencyStop)
+        XCTAssertNil(coordinator.activeAutoTaskID)
+        XCTAssertEqual(driver.stoppedTaskIDs, ["delayed-sync"])
+    }
+
+    func testYieldingWaitsUntilBackendConfirmsTermination() async {
+        let probe = FakeActivityProbe()
+        probe.idle = 120
+        let driver = SlowStopDriver()
+        let coordinator = IdleSyncCoordinator(
+            probe: probe,
+            driver: driver,
+            defaults: defaults,
+            isPreviewMode: false
+        )
+        coordinator.idleThresholdSeconds = 90
+        coordinator.enabled = true
+        coordinator.stopMonitoring()
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        await coordinator.evaluateOnce(now: t0)
+        XCTAssertEqual(coordinator.phase, .syncing)
+
+        // 用户移动键鼠，后端返回 stopping（仍活跃）-> 先进入 yielding，而非直接宣告已让权
+        probe.idle = 0.2
+        await coordinator.evaluateOnce(now: t0.addingTimeInterval(5))
+        XCTAssertEqual(coordinator.phase, .yielding)
+
+        // 停止失败场景：再轮询一次不应启动新任务，直到后端事件确认终止
+        await coordinator.evaluateOnce(now: t0.addingTimeInterval(7))
+        XCTAssertEqual(coordinator.phase, .yielding)
+        XCTAssertEqual(driver.startCount, 1)
+
+        driver.busy = false
+        coordinator.notifyTaskFinished(taskId: "slow-stop-1", isSyncTask: true, now: t0.addingTimeInterval(8))
+        XCTAssertEqual(coordinator.phase, .yieldedToUser)
+    }
+}
+
+@MainActor
+private final class DelayedStartDriver: IdleSyncTaskDriver {
+    var stoppedTaskIDs: [String] = []
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var startGate: CheckedContinuation<Void, Never>?
+
+    func startQuickSync() async throws -> TaskInfo {
+        startWaiter?.resume()
+        startWaiter = nil
+        await withCheckedContinuation { continuation in
+            startGate = continuation
+        }
+        let json = #"{"id":"delayed-sync","command":"sync-start","status":"running"}"#
+        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+    }
+
+    func waitUntilStarted() async {
+        if startGate != nil { return }
+        await withCheckedContinuation { continuation in
+            startWaiter = continuation
+        }
+    }
+
+    func resumeStart() {
+        startGate?.resume()
+        startGate = nil
+    }
+
+    func stopTask(taskId: String) async throws -> TaskInfo {
+        stoppedTaskIDs.append(taskId)
+        let json = #"{"id":"\#(taskId)","command":"sync-start","status":"stopped"}"#
+        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+    }
+
+    func hasActiveBlockingTask() -> Bool { false }
+    func activeTaskID() -> String? { nil }
+}
+
+@MainActor
+private final class SlowStopDriver: IdleSyncTaskDriver {
+    var startCount = 0
+    var busy = false
+
+    func startQuickSync() async throws -> TaskInfo {
+        startCount += 1
+        busy = true
+        let json = #"{"id":"slow-stop-\#(startCount)","command":"sync-start","status":"running"}"#
+        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+    }
+
+    func stopTask(taskId: String) async throws -> TaskInfo {
+        let json = #"{"id":"\#(taskId)","command":"sync-start","status":"running","phase":"stopping","stopRequested":true}"#
+        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+    }
+
+    func hasActiveBlockingTask() -> Bool { busy }
+    func activeTaskID() -> String? { busy ? "slow-stop-\(startCount)" : nil }
 }

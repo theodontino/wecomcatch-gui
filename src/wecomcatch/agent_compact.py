@@ -220,9 +220,20 @@ def format_compact(command: str, data: dict) -> str:
         conv = data.get("conversation") or {}
         lines = [f"{conv.get('title')} ({conv.get('id')}) total={data.get('total', 0)}"]
         for item in data.get("items") or []:
-            lines.append(
-                f"[{item.get('sentAt') or ''}] {item.get('matchStatus')} | "
-                f"{item.get('fileTitle') or item.get('messageContent') or ''}"
-            )
+            msg = item.get("message") or {}
+            when = msg.get("timeContext") or msg.get("sentAt") or ""
+            files = [f.get("title") or "" for f in (item.get("localFiles") or []) if f.get("title")]
+            if not files:
+                files = list(item.get("mentionedFilenames") or [])
+            file_part = f" files={','.join(files)}" if files else ""
+            body = (msg.get("content") or "").replace("\n", " ")[:80]
+            lines.append(f"[{when}] {item.get('matchStatus')}{file_part} | {body}")
+        return "\n".join(lines)
+    if command == "doctor":
+        lines = [f"overall={data.get('overallStatus')} observedAt={data.get('observedAt') or ''}"]
+        for chk in data.get("checks") or []:
+            err = chk.get("error") or {}
+            extra = f" ({err.get('code')}: {err.get('cause') or err.get('message')})" if err else ""
+            lines.append(f"- {chk.get('id')} [{chk.get('status')}] {chk.get('title')}{extra}")
         return "\n".join(lines)
     return str(data)

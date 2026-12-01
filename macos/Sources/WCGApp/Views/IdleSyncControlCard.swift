@@ -66,7 +66,7 @@ struct IdleSyncControlCard: View {
     private func pillTone(for phase: IdleSyncPhase) -> PillTone {
         switch phase {
         case .syncing: return .blue
-        case .yieldedToUser, .pausedByEmergencyStop: return .amber
+        case .yielding, .yieldedToUser, .pausedByEmergencyStop: return .amber
         case .coolingDown: return .green
         case .disabled, .userActive, .screenLocked, .wecomNotRunning: return .neutral
         }

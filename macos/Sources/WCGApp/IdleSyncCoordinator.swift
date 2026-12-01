@@ -54,6 +54,7 @@ enum IdleSyncPhase: String, Equatable {
     case wecomNotRunning
     case coolingDown
     case syncing
+    case yielding
     case yieldedToUser
     case pausedByEmergencyStop
 
@@ -65,7 +66,8 @@ enum IdleSyncPhase: String, Equatable {
         case .wecomNotRunning: return "未检测到企业微信运行"
         case .coolingDown: return "刚完成同步，冷却待命中"
         case .syncing: return "电脑空闲，正在快速更新消息…"
-        case .yieldedToUser: return "检测到你回到电脑，已立刻让出控制权"
+        case .yielding: return "正在请求停止，等待企微释放控制权…"
+        case .yieldedToUser: return "检测到你回到电脑，已让出控制权"
         case .pausedByEmergencyStop: return "已急停并关闭自动接管"
         }
     }
@@ -87,6 +89,8 @@ final class IdleSyncCoordinator {
                 }
                 startMonitoring()
             } else {
+                generation &+= 1
+                yieldingTaskID = nil
                 stopMonitoring()
                 if phase != .pausedByEmergencyStop {
                     phase = .disabled
@@ -120,6 +124,10 @@ final class IdleSyncCoordinator {
     @ObservationIgnored private let isPreviewMode: Bool
     @ObservationIgnored nonisolated(unsafe) private var monitorTask: Task<Void, Never>?
     @ObservationIgnored private let yieldIdleCutoff: TimeInterval = 1.5
+    @ObservationIgnored private var generation: Int = 0
+    @ObservationIgnored private var isStartingSync: Bool = false
+    @ObservationIgnored private var yieldingTaskID: String?
+    @ObservationIgnored private var yieldTargetPhase: IdleSyncPhase = .yieldedToUser
 
     deinit {
         monitorTask?.cancel()
@@ -164,6 +172,15 @@ final class IdleSyncCoordinator {
     }
 
     func notifyTaskFinished(taskId: String, isSyncTask: Bool = false, now: Date = Date()) {
+        if yieldingTaskID == taskId {
+            yieldingTaskID = nil
+            activeAutoTaskID = nil
+            lastTriggeredAt = now
+            if enabled {
+                phase = yieldTargetPhase
+            }
+            return
+        }
         if activeAutoTaskID == taskId {
             activeAutoTaskID = nil
             lastTriggeredAt = now
@@ -182,11 +199,13 @@ final class IdleSyncCoordinator {
 
     /// 一键急停：立即请求停止当前活跃任务并关闭空闲自动接管。
     func emergencyStop() async {
+        generation &+= 1
         enabled = false
         phase = .pausedByEmergencyStop
         lastError = nil
-        let targetID = activeAutoTaskID ?? driver.activeTaskID()
+        let targetID = activeAutoTaskID ?? yieldingTaskID ?? driver.activeTaskID()
         activeAutoTaskID = nil
+        yieldingTaskID = nil
         if let targetID {
             do {
                 _ = try await driver.stopTask(taskId: targetID)
@@ -210,17 +229,38 @@ final class IdleSyncCoordinator {
         let locked = probe.isScreenLocked()
         lastIdleSeconds = idle
 
-        // 正在自动同步时：用户一动键鼠或锁屏，立刻停止并让权。
+        // 已请求让权等待后端停止确认期间，保持 yielding，直到任务真正结束
+        if yieldingTaskID != nil {
+            if !driver.hasActiveBlockingTask() {
+                yieldingTaskID = nil
+                activeAutoTaskID = nil
+                phase = yieldTargetPhase
+            } else {
+                phase = .yielding
+            }
+            return
+        }
+
+        // 正在自动同步时：用户一动键鼠或锁屏，先进入 yielding 并保留任务追踪，直到停止成功及后端终止确认。
         if let autoTaskID = activeAutoTaskID {
             if locked || idle < yieldIdleCutoff {
-                activeAutoTaskID = nil
+                let targetPhase: IdleSyncPhase = locked ? .screenLocked : .yieldedToUser
+                yieldingTaskID = autoTaskID
+                yieldTargetPhase = targetPhase
+                phase = .yielding
                 lastTriggeredAt = now
                 lastYieldedAt = now
-                phase = locked ? .screenLocked : .yieldedToUser
                 do {
-                    _ = try await driver.stopTask(taskId: autoTaskID)
+                    let stopped = try await driver.stopTask(taskId: autoTaskID)
+                    activeAutoTaskID = nil
+                    if !stopped.isActive {
+                        yieldingTaskID = nil
+                        phase = targetPhase
+                    }
                 } catch {
+                    yieldingTaskID = nil
                     lastError = error.localizedDescription
+                    phase = .yielding
                 }
             } else {
                 phase = .syncing
@@ -252,16 +292,29 @@ final class IdleSyncCoordinator {
             return
         }
 
+        guard !isStartingSync else { return }
+        isStartingSync = true
+        let startGen = generation
+        defer { isStartingSync = false }
         lastError = nil
         do {
             let task = try await driver.startQuickSync()
+            // 异步等待期间若用户已急停、关闭开关或代数变化，立即补停而不进入 syncing。
+            if !enabled || phase == .pausedByEmergencyStop || startGen != generation {
+                activeAutoTaskID = nil
+                lastTriggeredAt = now
+                _ = try? await driver.stopTask(taskId: task.id)
+                return
+            }
             activeAutoTaskID = task.id
             lastTriggeredAt = now
             phase = .syncing
         } catch {
             lastError = error.localizedDescription
             lastTriggeredAt = now
-            phase = .coolingDown
+            if enabled && phase != .pausedByEmergencyStop {
+                phase = .coolingDown
+            }
         }
     }
 }

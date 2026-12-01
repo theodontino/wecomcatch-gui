@@ -32,7 +32,7 @@ _ALLOWED = re.compile(
 
 _POST_ALLOWED = re.compile(
     r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
-    r"tasks/sync-start|tasks/[^/]+/stop|conversations/[^/]+/draft)$"
+    r"doctor/run|tasks/sync-start|tasks/[^/]+/stop|conversations/[^/]+/draft)$"
 )
 _WRITE_COMMANDS = {"confirm", "publish", "recover"}
 _ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill"}
@@ -70,9 +70,9 @@ class AgentClient:
             url += "?" + urlencode(params)
         return self._send(Request(url, method="GET"))
 
-    def _send(self, request: Request):
+    def _send(self, request: Request, timeout: int = 10):
         try:
-            with self.opener.open(request, timeout=10) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as error:
             if 300 <= error.code < 400:
@@ -96,19 +96,32 @@ class AgentClient:
                 "evidence_conversation_not_found": "Conversation was not found or is filtered.",
                 "evidence_file_not_found": "Local WeCom file was not found.",
                 "evidence_archive_unavailable": "Local archive is unavailable.",
+                "csrf_rejected": "Backend rejected local request authentication.",
+                "preview_read_only": "Preview mode permits only read-only operations.",
+                "full_scan_required": "A full sidebar scan baseline is required before quick mode.",
+                "draft_operation_disabled": "Enable draft-fill-v1 authorization in WCG settings first.",
+                "draft_mode_disabled": "Enable draft-fill-v1 authorization in WCG settings first.",
+                "draft_authorization_required": "Enable draft-fill-v1 authorization in WCG settings first.",
+                "input_not_empty": "Target WeCom input box already has a draft; refused to overwrite.",
+                "existing_draft_present": "Target WeCom input box already has a draft; refused to overwrite.",
+                "conversation_ambiguous": "Multiple WeCom chats share this title; select manually in WeCom.",
+                "duplicate_conversation_title": "Multiple WeCom chats share this title; select manually in WeCom.",
+                "conversation_not_found": "Target conversation was not found in WeCom.",
+                "target_not_found": "Target conversation was not found in WeCom.",
+                "target_mismatch": "Focused WeCom chat did not match target; retry or select manually.",
+                "composer_not_found": "WeCom message input box was not found or window is minimized.",
+                "wecom_busy": "Another WCG operation currently controls WeCom.",
+                "wecom_control_busy": "Another WCG operation currently controls WeCom.",
+                "wecom_not_found": "WeCom desktop window is not running or not visible.",
+                "accessibility_unavailable": "macOS Accessibility permission is required for WCG.",
+                "wecom_window_resize_failed": "Failed to normalize WeCom window size; bring WeCom to front.",
+                "draft_helper_timeout": "Timed out interacting with WeCom draft input; retry.",
+                "draft_helper_missing": "Bundled WeCom draft helper is missing; run doctor.",
+                "draft_helper_build_failed": "Failed to build WeCom draft helper; run doctor.",
+                "draft_empty": "Draft text cannot be empty.",
+                "draft_invalid": "Draft text contains unsupported control characters.",
+                "draft_too_long": "Draft text exceeds maximum allowed length.",
             }
-            messages.update(
-                {
-                    "csrf_rejected": "Backend rejected local request authentication.",
-                    "preview_read_only": "Preview mode permits only read-only operations.",
-                    "full_scan_required": "A full sidebar scan baseline is required before quick mode.",
-                    "draft_operation_disabled": "Enable draft-fill-v1 authorization in WCG settings first.",
-                    "input_not_empty": "Target WeCom input box already has a draft; refused to overwrite.",
-                    "conversation_ambiguous": "Multiple WeCom chats share this title; select manually in WeCom.",
-                    "conversation_not_found": "Target conversation was not found in WeCom.",
-                    "wecom_busy": "Another WCG operation currently controls WeCom.",
-                }
-            )
             workflow_codes = {
                 "segment_not_found",
                 "source_mismatch",
@@ -129,8 +142,15 @@ class AgentClient:
                 messages[code] = (
                     "Local review workflow rejected the operation; review its current state."
                 )
+            retryable = error.code >= 500 or code in {
+                "wecom_busy",
+                "wecom_control_busy",
+                "draft_helper_timeout",
+                "wecom_window_resize_failed",
+                "target_mismatch",
+            }
             if code in messages:
-                raise AgentError(code, messages[code], error.code >= 500) from error
+                raise AgentError(code, messages[code], retryable) from error
             raise AgentError(
                 "agent_backend_error", "Backend request failed.", error.code >= 500
             ) from error
@@ -143,7 +163,7 @@ class AgentClient:
                 "agent_invalid_response", "Backend returned an invalid response."
             ) from error
 
-    def _post(self, path: str, body: dict):
+    def _post(self, path: str, body: dict, timeout: int = 10):
         if not _POST_ALLOWED.fullmatch(path):
             raise AgentError("agent_route_not_allowed", "Route is not allowed for POST.")
         csrf = self._get("/api/v1/security/csrf")
@@ -170,7 +190,8 @@ class AgentClient:
                     "Origin": self.base_url,
                     "X-CSRF-Token": token,
                 },
-            )
+            ),
+            timeout=timeout,
         )
 
     def workflow(self, command: str, candidate_id: str = "", body: dict | None = None):
@@ -263,6 +284,7 @@ class AgentClient:
             return self._post(
                 f"/api/v1/conversations/{quote(target, safe='')}/draft",
                 {"text": body["text"]},
+                timeout=45,
             )
         raise AgentError("agent_invalid_arguments", "Unknown action command.")
 
@@ -271,6 +293,9 @@ class AgentClient:
             path = "/api/v1/evidence/status"
         elif command == "sync-status":
             path = "/api/v1/sync/recommendation"
+        elif command == "doctor":
+            self.verify_identity()
+            return self._post("/api/v1/doctor/run", {}, timeout=45)
         elif command == "search":
             path = "/api/v1/evidence/conversations"
         elif command == "files":
@@ -302,6 +327,7 @@ def capabilities() -> dict:
             "capabilities",
             "status",
             "sync-status",
+            "doctor",
             "search",
             "messages",
             "packet",
@@ -347,6 +373,7 @@ def capabilities() -> dict:
             "capabilities",
             "status",
             "sync-status",
+            "doctor",
             "search",
             "messages",
             "packet",
@@ -391,6 +418,7 @@ def _parser():
     for read_name, read_help in (
         ("status", "Actual unfiltered archive counts and freshness"),
         ("sync-status", "Read-only sync recommendation and baseline freshness"),
+        ("doctor", "Run runtime, Accessibility, WeCom, and exchange diagnostics"),
     ):
         sub = commands.add_parser(read_name, help=read_help)
         sub.add_argument("--compact", action="store_true", dest="sub_compact")
@@ -556,6 +584,7 @@ def main(argv=None) -> int:
         read_only_compact = {
             "status",
             "sync-status",
+            "doctor",
             "search",
             "messages",
             "packet",
@@ -640,7 +669,7 @@ def main(argv=None) -> int:
                 )
         else:
             params = {}
-            if args.command not in {"status", "sync-status"}:
+            if args.command not in {"status", "sync-status", "doctor"}:
                 params = {
                     "query": args.query,
                     "startDate": args.start_date,

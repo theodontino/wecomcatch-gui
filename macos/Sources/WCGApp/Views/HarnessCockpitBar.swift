@@ -71,7 +71,7 @@ struct HarnessCockpitBar: View {
         switch phase {
         case .syncing: .blue
         case .userActive, .coolingDown: .green
-        case .yieldedToUser, .screenLocked, .wecomNotRunning: .amber
+        case .yielding, .yieldedToUser, .screenLocked, .wecomNotRunning: .amber
         case .pausedByEmergencyStop: .red
         case .disabled: .neutral
         }

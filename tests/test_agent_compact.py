@@ -145,6 +145,49 @@ class AgentCompactTest(unittest.TestCase):
                         "agent_invalid_arguments",
                     )
 
+    def test_conversation_files_and_doctor_compact_formatting(self):
+        from wecomcatch.agent_compact import format_compact
+
+        conv_files = {
+            "conversation": {"id": "conv-a", "title": "Synthetic A"},
+            "total": 1,
+            "items": [
+                {
+                    "message": {
+                        "sentAt": "2026-01-03T10:00:00+08:00",
+                        "timeContext": "2026-01-03 10:00",
+                        "content": "See attached DemoReport.pdf",
+                    },
+                    "matchStatus": "matched",
+                    "mentionedFilenames": ["DemoReport.pdf"],
+                    "localFiles": [{"title": "DemoReport.pdf"}],
+                }
+            ],
+        }
+        rendered_cf = format_compact("conversation-files", conv_files)
+        self.assertIn(
+            "[2026-01-03 10:00] matched files=DemoReport.pdf | See attached DemoReport.pdf",
+            rendered_cf,
+        )
+
+        rendered_doc = format_compact(
+            "doctor",
+            {
+                "overallStatus": "attention",
+                "observedAt": "2026-01-03T10:00:00Z",
+                "checks": [
+                    {
+                        "id": "accessibility",
+                        "title": "macOS 辅助功能",
+                        "status": "warning",
+                        "error": {"code": "accessibility_unavailable", "cause": "需要授权"},
+                    }
+                ],
+            },
+        )
+        self.assertIn("overall=attention", rendered_doc)
+        self.assertIn("accessibility_unavailable: 需要授权", rendered_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

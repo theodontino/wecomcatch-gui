@@ -210,8 +210,6 @@ def _match_record_against_messages(record: dict, messages: list[dict]) -> tuple[
             {key: value for key, value in msg.items() if not key.startswith("_")}
             | {"timeDeltaSeconds": delta}
         )
-        if len(matches) >= 20:
-            break
     if not matches:
         return "unmatched_local_only", []
     matches.sort(
@@ -220,8 +218,12 @@ def _match_record_against_messages(record: dict, messages: list[dict]) -> tuple[
             item["timeDeltaSeconds"] if item["timeDeltaSeconds"] is not None else 0,
         )
     )
+    top_matches = matches[:20]
+    confidence = "inferred_unique" if len(matches) == 1 else "ambiguous"
+    for item in top_matches:
+        item["matchConfidence"] = confidence
     status = "matched" if len(matches) == 1 else "ambiguous"
-    return status, matches
+    return status, top_matches
 
 
 def _chat_matches_for_file(
@@ -284,8 +286,12 @@ def _chat_matches_for_file(
             item["timeDeltaSeconds"] if item["timeDeltaSeconds"] is not None else 0,
         )
     )
-    status = "matched" if len(matches) == 1 else "ambiguous"
-    return status, matches
+    top_matches = matches[:20]
+    confidence = "inferred_unique" if len(top_matches) == 1 else "ambiguous"
+    for item in top_matches:
+        item["matchConfidence"] = confidence
+    status = "matched" if len(top_matches) == 1 else "ambiguous"
+    return status, top_matches
 
 
 def _message_context(connection, conversation_id: str, position: int, radius: int = 2):
