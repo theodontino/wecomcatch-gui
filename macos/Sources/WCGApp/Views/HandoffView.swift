@@ -769,7 +769,7 @@ private struct PublishedTable: View {
         HStack(spacing: 8) {
             Text("会话").frame(minWidth: 180, alignment: .leading).font(.caption.bold())
             Text("消息").frame(width: 50, alignment: .leading).font(.caption.bold())
-            Text("ST 回执").frame(width: 120, alignment: .leading).font(.caption.bold())
+            Text("ST 回执").frame(width: 200, alignment: .leading).font(.caption.bold())
             Text("发布时间").frame(maxWidth: .infinity, alignment: .leading).font(.caption.bold())
             Text("操作").frame(width: 70, alignment: .trailing).font(.caption.bold())
         }
@@ -790,7 +790,7 @@ private struct PublishedTable: View {
                 .frame(width: 50, alignment: .leading)
 
             receiptPill(item.receipt)
-                .frame(width: 120, alignment: .leading)
+                .frame(width: 200, alignment: .leading)
 
             Text(formatTime(item.producedAt))
                 .font(.caption2)
@@ -811,13 +811,13 @@ private struct PublishedTable: View {
         if let receipt, let status = receipt.status {
             switch status {
             case "accepted":
-                Pill(text: "已接收", tone: .green)
+                Pill(text: ReceiptPresentation.label(receipt), tone: .green)
             case "duplicate":
-                Pill(text: "重复已跳过", tone: .green)
+                Pill(text: ReceiptPresentation.label(receipt), tone: .green)
             case "rejected":
-                Pill(text: "需人工处理", tone: .amber)
+                Pill(text: ReceiptPresentation.label(receipt), tone: .amber)
             case "retryable_failure":
-                Pill(text: "稍后重试", tone: .amber)
+                Pill(text: ReceiptPresentation.label(receipt), tone: .amber)
             default:
                 Pill(text: status, tone: .neutral)
             }

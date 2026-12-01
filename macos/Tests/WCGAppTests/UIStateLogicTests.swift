@@ -41,10 +41,57 @@ final class UIStateLogicTests: XCTestCase {
     func testDraftRetryPolicyKeepsAmbiguousIdentityManualOnly() {
         XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_not_available"))
         XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_snapshot_failed"))
+        XCTAssertTrue(DraftRetryPolicy.allowsAutomaticRetry(for: "current_conversation_not_target"))
         XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "conversation_not_available"))
+        XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "current_conversation_not_target"))
         XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "conversation_identity_ambiguous"))
+        XCTAssertTrue(DraftRetryPolicy.allowsManualSelection(for: "student_mapping_missing"))
+        XCTAssertTrue(
+            DraftRetryPolicy.offersAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: true
+            )
+        )
+        XCTAssertFalse(
+            DraftRetryPolicy.offersAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: false
+            )
+        )
+        XCTAssertTrue(
+            DraftRetryPolicy.shouldRunAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: true,
+                useCurrentSelection: false
+            )
+        )
+        XCTAssertFalse(
+            DraftRetryPolicy.shouldRunAutomaticRetry(
+                for: "current_conversation_not_target",
+                retryable: true,
+                useCurrentSelection: true
+            )
+        )
         XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "conversation_identity_ambiguous"))
+        XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "student_mapping_missing"))
         XCTAssertFalse(DraftRetryPolicy.allowsAutomaticRetry(for: "existing_draft_present"))
+    }
+
+    func testAutomaticRetryRunsAtMostOnce() async {
+        var attempts: [String] = []
+        let final = await OneAutomaticRetry.run(
+            firstAttempt: {
+                attempts.append("first")
+                return "retryable_failure"
+            },
+            shouldRetry: { $0 == "retryable_failure" },
+            retryAttempt: {
+                attempts.append("retry")
+                return "retryable_failure"
+            }
+        )
+        XCTAssertEqual("retryable_failure", final)
+        XCTAssertEqual(["first", "retry"], attempts)
     }
 
     func testSearchableChoiceFilteringUsesOnlyConfiguredNameOrTitle() {
@@ -72,6 +119,119 @@ final class UIStateLogicTests: XCTestCase {
             "学号只用于展示，不参与名称搜索"
         )
         XCTAssertEqual(2, SearchableChoiceFiltering.filter(choices, query: " ").count)
+    }
+
+    func testConversationMapperSearchesUsefulIdentityFieldsWithoutGuessingDuplicates() throws {
+        let student = try decode(
+            """
+            {
+              "itemId":"item-1",
+              "studentId":"student-1",
+              "businessId":"SZS001",
+              "displayName":"林同学",
+              "textSha256":"synthetic",
+              "conversationId":null,
+              "conversationCandidates":[],
+              "status":"mapping_missing"
+            }
+            """,
+            as: DraftPackagePreviewItem.self
+        )
+        let otherStudent = try decode(
+            """
+            {
+              "itemId":"item-2",
+              "studentId":"student-2",
+              "businessId":"SZS002",
+              "displayName":"周同学",
+              "textSha256":"synthetic",
+              "conversationId":null,
+              "conversationCandidates":[],
+              "status":"mapping_missing"
+            }
+            """,
+            as: DraftPackagePreviewItem.self
+        )
+        let conversations = [
+            Conversation(
+                id: "conversation-title",
+                title: "林同学家长",
+                subtitle: "虚构一班",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+            Conversation(
+                id: "conversation-subtitle",
+                title: "虚构家长会话",
+                subtitle: "SZS001",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+            Conversation(
+                id: "duplicate-a",
+                title: "同名家长",
+                subtitle: "账号甲",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+            Conversation(
+                id: "duplicate-b",
+                title: "同名家长",
+                subtitle: "账号乙",
+                archiveStatus: "complete",
+                messageCount: 1,
+                lastArchivedAt: nil,
+                lastSeenAt: nil
+            ),
+        ]
+
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterStudents(
+                [student, otherStudent],
+                query: "SZS001"
+            ).map(\.itemId),
+            ["item-1"]
+        )
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterConversations(
+                conversations,
+                query: "林同学",
+                student: student
+            ).map(\.id),
+            ["conversation-title"]
+        )
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterConversations(
+                conversations,
+                query: "SZS001",
+                student: student
+            ).map(\.id),
+            ["conversation-subtitle"]
+        )
+        XCTAssertEqual(
+            ConversationMappingPolicy.filterConversations(
+                conversations,
+                query: "同名家长",
+                student: student
+            ).map(\.id),
+            ["duplicate-a", "duplicate-b"]
+        )
+        XCTAssertNil(ConversationMappingPolicy.defaultConversationID(for: student))
+
+        var mappingInProgress = student
+        mappingInProgress.status = "ready"
+        mappingInProgress.mappingSaved = true
+        XCTAssertTrue(ConversationMappingPolicy.needsMapper(mappingInProgress))
+
+        mappingInProgress.status = "failed"
+        mappingInProgress.retryable = false
+        XCTAssertFalse(ConversationMappingPolicy.needsMapper(mappingInProgress))
     }
 
     func testConversationListRefreshesForEveryCompletedConversationAndStateChange() throws {
@@ -300,6 +460,31 @@ final class UIStateLogicTests: XCTestCase {
 
         XCTAssertEqual(appModel.globalActivity?.kind, "deterministic-screen")
         XCTAssertEqual(appModel.globalActivityDestination, .pipeline)
+    }
+
+    @MainActor
+    func testSyncTaskSurfacesTargetTitleAndWeComControlWarning() throws {
+        let appModel = AppModel()
+        let syncTask = try JSONDecoder().decode(
+            TaskInfo.self,
+            from: """
+            {
+              "id":"sync-live",
+              "command":"sync-start",
+              "status":"running",
+              "phase":"归档进行中 2/5",
+              "progress":45,
+              "startedAt":"2026-12-01T08:00:00Z",
+              "currentTargetTitle":"合成演示群"
+            }
+            """.data(using: .utf8)!
+        )
+        appModel.backgroundTasks = [syncTask]
+
+        XCTAssertTrue(syncTask.controlsWeComWindow)
+        XCTAssertEqual(appModel.globalActivity?.targetTitle, "合成演示群")
+        XCTAssertTrue(appModel.globalActivity?.controlsWeCom == true)
+        XCTAssertEqual(appModel.globalActivityDestination, .sync)
     }
 
     private func startAllowed(

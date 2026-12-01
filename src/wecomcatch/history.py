@@ -2,9 +2,10 @@ import hashlib
 import json
 import time
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 
 from .accessibility import inspect
-from .database import initialize, merge_messages
+from .database import conversation_incremental_baseline, initialize, merge_messages
 from .extraction import extract_current_conversation
 from .layout import analyze_layout
 from .navigation import get_message_scroll, scroll_message_history
@@ -99,13 +100,42 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
     report["report_path"] = str(report_path)
     _persist_report(report)
     stable = 0
+    did_scroll = False
     try:
+        baseline = {"eligible": False, "rows": []}
+        if expected_conversation and expected_conversation.get("id"):
+            try:
+                baseline = conversation_incremental_baseline(expected_conversation["id"])
+            except Exception:
+                baseline = {"eligible": False, "rows": []}
+        if baseline["eligible"]:
+            path, payload = inspect(
+                config["application_names"],
+                config["accessibility_max_depth"],
+                config["accessibility_max_children"],
+                current_conversation_only=True,
+            )
+            extracted = extract_current_conversation(payload, str(path))
+            extracted = _bind_expected_conversation(extracted, expected_conversation)
+            if _has_gapless_tail_overlap(baseline["rows"], extracted["messages"]):
+                capture = _capture(report, extracted, path, original_scroll, incremental_tail=True)
+                report["incremental_short_circuit"] = True
+                report["conversation_id"] = extracted["conversation"]["id"]
+                report["final_message_count"] = capture["message_count"]
+                report["stable_rounds"] = 0
+                report["status"] = "complete"
+                return report
+
         for round_index in range(int(settings["fast_top_max_rounds"])):
             before = get_message_scroll(config["application_names"])
+            did_scroll = True
             scroll_message_history(0.0, config["application_names"])
-            time.sleep(float(settings["top_load_seconds"]))
-            after = get_message_scroll(config["application_names"])
-            loaded = after > float(settings["fast_top_epsilon"])
+            after, loaded = _wait_for_top_settle(
+                config["application_names"],
+                float(settings["top_load_seconds"]),
+                float(settings["fast_top_epsilon"]),
+                stable,
+            )
             stable = 0 if loaded else stable + 1
             report["rounds"].append(
                 {
@@ -143,14 +173,78 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
         report["error"] = str(error)
         raise
     finally:
-        try:
-            scroll_message_history(original_scroll, config["application_names"])
-            report["restored_scroll"] = original_scroll
-        except Exception as restore_error:
-            report["restore_error"] = str(restore_error)
+        if did_scroll:
+            try:
+                scroll_message_history(original_scroll, config["application_names"])
+                report["restored_scroll"] = original_scroll
+            except Exception as restore_error:
+                report["restore_error"] = str(restore_error)
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
         _persist_report(report)
     return report
+
+
+def _has_gapless_tail_overlap(existing_rows: list, snapshot_messages: list) -> bool:
+    """Require >= 4 contiguous tail matches with compatible timestamps before skipping scroll."""
+    if len(existing_rows) < 4 or len(snapshot_messages) < 4:
+        return False
+    existing_keys = [(row["message_type"], row["content"]) for row in existing_rows]
+    snapshot_keys = [(msg["message_type"], msg["content"]) for msg in snapshot_messages]
+    matcher = SequenceMatcher(a=existing_keys, b=snapshot_keys, autojunk=False)
+    blocks = [block for block in matcher.get_matching_blocks() if block.size > 0]
+    if not blocks:
+        return False
+    if blocks[0].b != 0:
+        return False
+    if blocks[-1].a + blocks[-1].size != len(existing_rows):
+        return False
+    if sum(block.size for block in blocks) < 4:
+        return False
+    for block in blocks:
+        for offset in range(block.size):
+            if not _baseline_timestamps_compatible(
+                existing_rows[block.a + offset],
+                snapshot_messages[block.b + offset],
+            ):
+                return False
+    return True
+
+
+def _baseline_timestamps_compatible(existing: dict, incoming: dict) -> bool:
+    existing_ctx = existing.get("time_context")
+    incoming_ctx = incoming.get("time_context")
+    if existing_ctx and incoming_ctx:
+        return existing_ctx == incoming_ctx
+    existing_sent = existing.get("sent_at")
+    incoming_sent = incoming.get("sent_at")
+    if existing_sent and incoming_sent:
+        return str(existing_sent)[:16] == str(incoming_sent)[:16]
+    return True
+
+
+def _wait_for_top_settle(
+    app_names: list,
+    max_wait: float,
+    epsilon: float,
+    stable_count: int,
+) -> tuple[float, bool]:
+    """Poll scrollbar deflection early instead of unconditionally sleeping full top_load_seconds."""
+    if max_wait <= 0:
+        after = get_message_scroll(app_names)
+        return after, after > epsilon
+    budget = min(max_wait, 0.8 if stable_count == 0 else 0.4)
+    step = min(0.2, budget)
+    deadline = time.monotonic() + budget
+    after = 0.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(step, remaining))
+        after = get_message_scroll(app_names)
+        if after > epsilon:
+            return after, True
+    return after, False
 
 
 def _bind_expected_conversation(extracted: dict, expected: dict) -> dict:
@@ -199,9 +293,9 @@ def _inspect_capture(report, config, requested_position):
     return _capture(report, extracted, path, requested_position)
 
 
-def _capture(report, extracted, snapshot_path, requested_position):
+def _capture(report, extracted, snapshot_path, requested_position, incremental_tail: bool = False):
     messages = extracted["messages"]
-    merge = merge_messages(messages)
+    merge = merge_messages(messages, incremental_tail=incremental_tail)
     directory = CONVERSATIONS_DIR / extracted["conversation"]["id"]
     directory.mkdir(parents=True, exist_ok=True)
     output_path = directory / f"history-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jsonl"

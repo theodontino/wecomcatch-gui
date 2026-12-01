@@ -8,6 +8,11 @@ struct BackendIdentity: Codable, Equatable {
     let apiVersion: String
     let appVersion: String
     let pid: Int32
+    var preview: Bool? = nil
+
+    func matchesPreviewMode(_ expected: Bool) -> Bool {
+        (preview == true) == expected
+    }
 }
 
 struct OperationalError: Codable, Equatable {
@@ -191,6 +196,7 @@ struct TaskInfo: Codable {
     let results: [TaskResultItem]?
     let failures: [TaskFailure]?
     let operationalState: OperationalState?
+    var currentTargetTitle: String? = nil
 }
 
 /// TaskInfo 仅按关键字段判等：用于 onChange 检测任务列表整体状态变化，
@@ -237,6 +243,7 @@ extension TaskInfo: Equatable {
             && lhs.stopRequested == rhs.stopRequested
             && lhs.restartable == rhs.restartable
             && lhs.operationalState == rhs.operationalState
+            && lhs.currentTargetTitle == rhs.currentTargetTitle
     }
 }
 
@@ -247,6 +254,10 @@ extension TaskInfo {
 
     var canStop: Bool {
         isActive && stopRequested != true && phase != "stopping"
+    }
+
+    var controlsWeComWindow: Bool {
+        isActive && ["sync-start", "direction-repair"].contains(command)
     }
 
     var displayTitle: String {
@@ -617,6 +628,11 @@ struct DirectoryRefreshResponse: Codable {
 struct BindingAcceptResponse: Codable {
     let suggestion: BindingSuggestion
     let mapping: SourceIdentityMapping
+}
+
+struct DirectoryMappingRequest: Encodable {
+    let studentId: String
+    let conversationId: String
 }
 
 struct SourceIdentityMapping: Codable {

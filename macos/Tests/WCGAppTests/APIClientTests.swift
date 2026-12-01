@@ -27,8 +27,37 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(identity.service, "wecomcatch-gui")
         XCTAssertEqual(identity.apiVersion, "v1")
-        XCTAssertEqual(identity.appVersion, "0.8.0-beta.1")
+        XCTAssertEqual(identity.appVersion, "0.8.0")
         XCTAssertEqual(identity.pid, 4242)
+    }
+
+    func testEvidenceStatusUsesReadOnlyRouteAndActualMessageFreshness() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/evidence/status")
+            return (makeResponse(url: request.url!), #"{"conversationCount":2,"messageCount":321,"unknownDirectionCount":1,"freshness":{"latestMessageSentAt":"2026-09-06T08:18:00+08:00"}}"#.data(using: .utf8)!)
+        }
+        let status = try await APIClient(baseURL: testBaseURL).fetchEvidenceStatus()
+        XCTAssertEqual(status.messageCount, 321)
+        XCTAssertEqual(status.freshness.latestMessageSentAt, "2026-09-06T08:18:00+08:00")
+    }
+
+    func testEvidencePacketKeepsAppliedFiltersAndManualReviewBoundary() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/evidence/conversations/synthetic-chat/packet")
+            let query = Dictionary(uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            XCTAssertEqual(query["query"], "schedule & reply")
+            XCTAssertEqual(query["startDate"], "2026-09-01")
+            XCTAssertEqual(query["endDate"], "2026-09-06")
+            return (makeResponse(url: request.url!), ##"{"conversationId":"synthetic-chat","title":"Synthetic","matchCount":1,"contextCount":3,"truncated":false,"manualReview":true,"markdown":"# Review\nSynthetic evidence"}"##.data(using: .utf8)!)
+        }
+        let packet = try await APIClient(baseURL: testBaseURL).fetchEvidencePacket(
+            conversationID: "synthetic-chat", filters: EvidenceFilters(query: "schedule & reply", startDate: "2026-09-01", endDate: "2026-09-06")
+        )
+        XCTAssertTrue(packet.manualReview)
+        XCTAssertEqual(packet.contextCount, 3)
+        XCTAssertTrue(packet.markdown.contains("Synthetic evidence"))
     }
 
     func testRunDoctorDecodesStructuredChecks() async throws {
@@ -426,6 +455,36 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(lastId, 5, "lastEventId 应为最大 id（5），而非最后一个帧的 id（1）")
     }
 
+    func testSSEByteStreamDecoderFlushesImmediatelyOnEmptyLineWhileOpen() throws {
+        var decoder = APIClient.SSEByteStreamDecoder()
+        let firstFrame = "id: 11\nevent: task\ndata: {\"id\":\"t-11\"}\n\n".utf8
+        var yielded: [ServerEvent] = []
+        for byte in firstFrame {
+            if let event = decoder.feed(byte) {
+                yielded.append(event)
+            }
+        }
+        XCTAssertEqual(yielded.count, 1, "开放流收到空行时应立即吐出完整帧，不等流关闭")
+        XCTAssertEqual(yielded[0].id, 11)
+        XCTAssertEqual(decoder.lastEventId, 11)
+
+        // CRLF 帧结束后再跟半截未完成帧，不应提前触发；finish 后才收敛剩余缓冲
+        let secondAndPartial = "id: 12\r\nevent: task\r\ndata: {\"id\":\"t-12\"}\r\n\r\nid: 13\ndata: {\"id\":\"t-13\"}".utf8
+        for byte in secondAndPartial {
+            if let event = decoder.feed(byte) {
+                yielded.append(event)
+            }
+        }
+        XCTAssertEqual(yielded.count, 2)
+        XCTAssertEqual(yielded[1].id, 12)
+        if let trailing = decoder.finish() {
+            yielded.append(trailing)
+        }
+        XCTAssertEqual(yielded.count, 3)
+        XCTAssertEqual(yielded[2].id, 13)
+        XCTAssertEqual(decoder.lastEventId, 13)
+    }
+
     // MARK: - 错误处理
 
     func testErrorStringResponse() async {
@@ -666,6 +725,46 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(json["conversationIds"] as? [String], ["synthetic-chat"])
     }
 
+    func testSaveDirectoryMappingPostsIdentifiersAndDecodesMapping() async throws {
+        var capturedRequest: URLRequest?
+        MockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/api/v1/security/csrf") {
+                return (makeResponse(url: request.url!), #"{"token":"mapping-token"}"#.data(using: .utf8)!)
+            }
+            capturedRequest = request
+            let response = """
+            {
+              "sourceId":"source-test",
+              "conversationId":"conversation-test",
+              "conversationTitle":"虚构家长会话",
+              "studentId":"student-test",
+              "studentBusinessId":"SZS001",
+              "studentName":"林同学",
+              "snapshotVersion":"directory-test",
+              "status":"valid"
+            }
+            """
+            return (makeResponse(url: request.url!), response.data(using: .utf8)!)
+        }
+
+        let mapping = try await APIClient(baseURL: testBaseURL).saveDirectoryMapping(
+            studentId: "student-test",
+            conversationId: "conversation-test"
+        )
+
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.url?.path, "/api/v1/directory/mappings")
+        XCTAssertEqual(request.httpMethod, "POST")
+        let body = try XCTUnwrap(extractBody(from: request))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["studentId"] as? String, "student-test")
+        XCTAssertEqual(json["conversationId"] as? String, "conversation-test")
+        XCTAssertEqual(mapping.studentId, "student-test")
+        XCTAssertEqual(mapping.conversationId, "conversation-test")
+        XCTAssertEqual(mapping.status, "valid")
+    }
+
     func testUnreadRestoreAuthorizationIsSeparateAndNeverRequestsSend() async throws {
         var capturedRequest: URLRequest?
         MockURLProtocol.handler = { request in
@@ -747,6 +846,40 @@ final class APIClientTests: XCTestCase {
     }
 
     // MARK: - 查询参数
+
+    func testFetchAllConversationsLoadsPastFirstPage() async throws {
+        var requestedOffsets: [Int] = []
+        MockURLProtocol.handler = { request in
+            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+            let query = Dictionary(
+                uniqueKeysWithValues: (components?.queryItems ?? []).map { ($0.name, $0.value ?? "") }
+            )
+            let offset = Int(query["offset"] ?? "") ?? -1
+            requestedOffsets.append(offset)
+            XCTAssertEqual(query["limit"], "250")
+
+            let count = offset == 0 ? 250 : 2
+            let page = (0..<count).map { index in
+                let absoluteIndex = offset + index
+                return [
+                    "id": "conversation-\(absoluteIndex)",
+                    "title": "虚构会话 \(absoluteIndex)",
+                    "subtitle": "虚构副标题 \(absoluteIndex)",
+                ]
+            }
+            let body = try JSONSerialization.data(withJSONObject: page)
+            return (makeResponse(url: request.url!), body)
+        }
+
+        let conversations = try await APIClient(baseURL: testBaseURL)
+            .fetchAllConversations(pageSize: 250)
+
+        XCTAssertEqual(requestedOffsets, [0, 250])
+        XCTAssertEqual(conversations.count, 252)
+        XCTAssertEqual(conversations[249].id, "conversation-249")
+        XCTAssertEqual(conversations[250].id, "conversation-250")
+        XCTAssertEqual(conversations[251].id, "conversation-251")
+    }
 
     func testQueryParameters() async throws {
         // 验证查询参数正确拼接到 URL

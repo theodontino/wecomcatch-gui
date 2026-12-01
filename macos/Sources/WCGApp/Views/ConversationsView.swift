@@ -1,17 +1,27 @@
 // ConversationsView.swift - 已归档会话浏览页
 // 左右分栏：左侧搜索 + 会话列表，右侧消息流证据
 
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+
+enum EvidenceTab: String, CaseIterable, Identifiable {
+    case chats = "chats"
+    case files = "files"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .chats: "聊天记录"
+        case .files: "本地文件"
+        }
+    }
+}
 
 struct ConversationsView: View {
     @Environment(AppModel.self) private var appModel
 
-    @State private var conversations: [Conversation] = []
-    @State private var selected: Conversation? = nil
-    @State private var messages: [Message] = []
-    @State private var query: String = ""
-    @State private var loadingMessages: Bool = false
+    @State private var activeTab: EvidenceTab = .chats
     @State private var operations = DraftOperationSettings(
         draftInsertionEnabled: false,
         draftAuthorizationVersion: nil,
@@ -26,44 +36,62 @@ struct ConversationsView: View {
     @State private var requiresCurrentSelection: Bool = false
     @State private var draftRetryCode: String?
     @State private var eventRefreshTask: Task<Void, Never>?
+    @State private var pendingNavigationTask: Task<Void, Never>?
     @State private var directionPreview: DirectionRepairPreview?
     @State private var directionTask: TaskInfo?
     @State private var directionStarting = false
-    @State private var conversationsLoading = true
-    @State private var conversationsError: String?
-    @State private var messagesError: String?
     @State private var operationsError: String?
     @State private var directionPreviewError: String?
+    @State private var archiveStatus: EvidenceArchiveStatus?
+    @State private var archiveStatusError: String?
+    @State private var preparingPacket = false
+    @State private var packetResult: String?
+    @State private var packetError: String?
 
-    private var filtered: [Conversation] {
-        let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lowered.isEmpty else { return conversations }
-        return conversations.filter { item in
-            let title = (item.title ?? "").lowercased()
-            let subtitle = (item.subtitle ?? "").lowercased()
-            return title.contains(lowered) || subtitle.contains(lowered)
-        }
-    }
+    private var workspace: EvidenceWorkspace { appModel.evidenceWorkspace }
+    private var selected: Conversation? { workspace.selected }
+    private var conversationsLoading: Bool { workspace.isSearching }
+    private var conversationsError: String? { workspace.conversationsError }
+    private var messagesError: String? { workspace.messagesError }
 
     var body: some View {
+        @Bindable var evidence = workspace
         VStack(alignment: .leading, spacing: 0) {
             // 页面标题区
             VStack(alignment: .leading, spacing: 16) {
                 PageHeader(
                     eyebrow: "证据库",
-                    title: "已归档会话",
-                    description: "浏览本机保存的会话与消息证据；每完成一个会话或任务进入新状态时自动更新。"
+                    title: "聊天与本地文件",
+                    description: "搜索全部本机归档聊天，或按文件名/类型浏览企微本地收发文件并双向定位上下文。",
+                    action: AnyView(
+                        Picker("视图切换", selection: $activeTab) {
+                            ForEach(EvidenceTab.allCases) { tab in
+                                Text(tab.title).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 200)
+                    )
                 )
             }
             .padding(24)
 
+            if activeTab == .files {
+                LocalFilesView { conversationID, messageID in
+                    appModel.pendingConversationID = conversationID
+                    appModel.pendingMessageID = messageID
+                    activeTab = .chats
+                    openPendingConversation()
+                }
+            } else {
             if let conversationsError {
                 CoreLoadFailureCard(title: "会话证据读取失败", message: conversationsError) {
                     Task { await loadConversations() }
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 16)
-            } else if conversationsLoading && conversations.isEmpty {
+            } else if conversationsLoading && workspace.results.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("正在读取会话证据…").foregroundStyle(.secondary)
@@ -80,72 +108,85 @@ struct ConversationsView: View {
                 .padding(.bottom, 16)
             }
 
-            DraftPackageSection(
-                conversations: conversations,
-                operations: operations
-            )
-            .padding(.horizontal, 24)
-            .padding(.bottom, 16)
-
-            directionRepairCard
+            DisclosureGroup("草稿中转与消息方向修复") {
+                DraftPackageSection(
+                    operations: operations,
+                    workspace: appModel.draftWorkspace
+                )
+                directionRepairCard
+            }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 16)
+                .padding(.bottom, 12)
+
+            evidenceSearchBar
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
 
             // 主从分栏
             HSplitView {
                 // 左侧：搜索 + 会话列表
                 VStack(spacing: 0) {
                     HStack {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("搜索会话标题", text: $query)
-                            .textFieldStyle(.plain)
-                        if !query.isEmpty {
-                            Button {
-                                query = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    .padding(8)
-                    .glassBackground(cornerRadius: 8)
-                    .padding(12)
+                        Text("匹配会话 · \(workspace.totalConversations)")
+                            .font(.caption.bold())
+                        Spacer()
+                        if workspace.isSearching { ProgressView().controlSize(.small) }
+                    }.padding(12)
 
                     List(selection: Binding(
                         get: { selected },
                         set: { newValue in
                             guard selected?.id != newValue?.id else { return }
-                            selected = newValue
                             if let conversation = newValue {
-                                Task { await openConversation(conversation) }
+                                let hit = workspace.results.first { $0.id == conversation.id }
+                                workspace.openConversation(conversation, preferredMessageID: hit?.firstMessageId)
                             } else {
+                                if let selected, !workspace.results.contains(where: { $0.id == selected.id }) {
+                                    return
+                                }
+                                workspace.clearSelection()
                                 clearSelectionState()
                             }
                         }
                     )) {
-                        ForEach(filtered, id: \.id) { conversation in
-                            ConversationRow(conversation: conversation, isSelected: selected?.id == conversation.id)
-                                .tag(conversation)
+                        ForEach(workspace.results) { result in
+                            ConversationRow(
+                                conversation: result.conversation,
+                                isSelected: selected?.id == result.id,
+                                matchCount: workspace.appliedFilters.hasActiveFilters ? result.matchCount : nil
+                            )
+                                .tag(result.conversation)
                         }
                     }
                     .listStyle(.plain)
+                    if workspace.hasLoaded && workspace.results.isEmpty && !workspace.isSearching {
+                        EmptyState(title: "无匹配会话", body: "试试其他正文关键词，或清除日期范围。")
+                            .padding(12)
+                    }
                 }
                 .frame(minWidth: 280)
 
                 // 右侧：消息流
                 VStack(alignment: .leading, spacing: 0) {
                     if let selected {
+                        if !workspace.results.contains(where: { $0.id == selected.id }) {
+                            Text("当前打开的是引用会话；原有筛选结果保持不变。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                        }
                         if let messagesError {
-                            CoreLoadFailureCard(title: "消息证据读取失败", message: messagesError) {
+                            CoreLoadFailureCard(title: "上下文未完成加载", message: messagesError) {
                                 Task { await openConversation(selected) }
                             }
                             .padding(16)
                         }
                         MessagePane(
                             conversation: selected,
-                            messages: messages,
-                            loading: loadingMessages,
+                            messages: workspace.messages,
+                            loading: workspace.isLoadingMessages,
+                            workspace: evidence,
                             draft: $draft,
                             draftEnabled: operations.draftInsertionEnabled == true,
                             draftBusy: draftBusy,
@@ -168,19 +209,20 @@ struct ConversationsView: View {
                 }
                 .frame(minWidth: 420)
             }
+            }
         }
         .task {
-            async let conversationsTask: Void = loadConversations()
+            workspace.ensureLoaded()
+            openPendingConversation()
             async let settingsTask: Void = loadOperations()
             async let directionTaskLoad: Void = loadDirectionPreview()
-            _ = await (conversationsTask, settingsTask, directionTaskLoad)
+            async let statusTask: Void = loadArchiveStatus()
+            _ = await (settingsTask, directionTaskLoad, statusTask)
         }
-        .onChange(of: filtered.map(\.id)) { _, visibleIDs in
-            guard ConversationSelectionPolicy.shouldClear(
-                selectedID: selected?.id,
-                visibleIDs: visibleIDs
-            ) else { return }
-            selected = nil
+        .onChange(of: workspace.results.map(\.id)) { _, _ in
+            openPendingConversation()
+        }
+        .onChange(of: selected?.id) { _, _ in
             clearSelectionState()
         }
         .onChange(of: appModel.backgroundTasks) { oldTasks, newTasks in
@@ -197,7 +239,112 @@ struct ConversationsView: View {
             eventRefreshTask?.cancel()
             eventRefreshTask = Task { await loadConversations() }
         }
-        .onDisappear { eventRefreshTask?.cancel() }
+        .onDisappear {
+            eventRefreshTask?.cancel()
+            pendingNavigationTask?.cancel()
+        }
+    }
+
+    private var evidenceSearchBar: some View {
+        @Bindable var evidence = workspace
+        return VStack(alignment: .leading, spacing: 8) {
+            if let archiveStatus {
+                Text("本机归档 · \(archiveStatus.conversationCount) 个会话 · \(archiveStatus.messageCount) 条消息 · 最新正文 \(archiveStatus.freshness.latestMessageSentAt.map { String($0.prefix(16)).replacingOccurrences(of: "T", with: " ") } ?? "时间未知")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let archiveStatusError {
+                Text(archiveStatusError).font(.caption).foregroundStyle(.orange)
+            }
+            HStack(spacing: 8) {
+                TextField("搜索会话或消息正文", text: $evidence.query)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { evidence.startSearch() }
+                TextField("起始日期 YYYY-MM-DD", text: $evidence.startDate)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 180)
+                    .onSubmit { evidence.startSearch() }
+                TextField("结束日期 YYYY-MM-DD", text: $evidence.endDate)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 180)
+                    .onSubmit { evidence.startSearch() }
+                Button("搜索") { evidence.startSearch() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(evidence.isSearching)
+                if evidence.isSearching {
+                    Button("取消搜索") { evidence.cancelSearch() }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button("清除筛选") {
+                        evidence.query = ""
+                        evidence.startDate = ""
+                        evidence.endDate = ""
+                        evidence.startSearch()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            Text(evidence.isSearching
+                 ? "正在搜索全部归档，完成后更新结果；可以取消并保留此前结果。"
+                 : "日期包含起止当天，按消息记录的日期筛选；打开结果后仍显示完整上下文，命中消息会标出。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if evidence.appliedFilters.hasActiveFilters {
+                HStack {
+                    Text("当前结果：\(evidence.appliedFilters.query.isEmpty ? "全部正文" : evidence.appliedFilters.query) · \(evidence.appliedFilters.startDate.isEmpty ? "不限起始" : evidence.appliedFilters.startDate) 至 \(evidence.appliedFilters.endDate.isEmpty ? "不限结束" : evidence.appliedFilters.endDate)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(preparingPacket ? "正在整理证据…" : "导出复核材料…") {
+                        Task { await exportReviewPacket() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(selected == nil || evidence.isSearching || evidence.isLoadingMessages || preparingPacket)
+                    .help("导出当前会话的命中消息及相邻上下文，保留来源引用；不生成待办结论。")
+                }
+            } else {
+                Text("输入关键词或日期后，可导出所选会话的命中证据和相邻上下文。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let packetError {
+                Text(packetError).font(.caption).foregroundStyle(.orange)
+            } else if let packetResult {
+                Text(packetResult).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func loadArchiveStatus() async {
+        do {
+            archiveStatus = try await appModel.apiClient.fetchEvidenceStatus()
+            archiveStatusError = nil
+        } catch {
+            archiveStatusError = "归档时间读取失败，可重新进入页面重试。"
+        }
+    }
+
+    @MainActor
+    private func exportReviewPacket() async {
+        guard let selected, workspace.appliedFilters.hasActiveFilters else { return }
+        preparingPacket = true
+        packetResult = nil
+        packetError = nil
+        defer { preparingPacket = false }
+        do {
+            let packet = try await appModel.apiClient.fetchEvidencePacket(conversationID: selected.id, filters: workspace.appliedFilters)
+            let panel = NSSavePanel()
+            panel.title = "保存本机复核材料"
+            panel.nameFieldStringValue = "evidence-review.md"
+            panel.allowedContentTypes = [.plainText]
+            panel.canCreateDirectories = true
+            let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+                panel.begin { continuation.resume(returning: $0) }
+            }
+            guard response == .OK, let url = panel.url else { return }
+            try packet.markdown.write(to: url, atomically: true, encoding: .utf8)
+            packetResult = "已保存 \(packet.contextCount) 条复核证据\(packet.truncated ? "（达到导出上限，请缩小筛选）" : "")；待回复与行动项仍需人工确认。"
+        } catch {
+            packetError = "复核材料保存失败：\(error.localizedDescription)"
+        }
     }
 
     private var directionRepairCard: some View {
@@ -261,63 +408,42 @@ struct ConversationsView: View {
 
     /// 加载会话列表
     private func loadConversations() async {
-        await MainActor.run { conversationsLoading = true }
-        do {
-            let refreshed = try await appModel.apiClient.fetchConversations(limit: 250, offset: 0)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                conversations = refreshed
-                conversationsError = nil
-                conversationsLoading = false
-                if let selectedID = selected?.id {
-                    selected = refreshed.first(where: { $0.id == selectedID })
+        workspace.refresh()
+    }
+
+    private func openPendingConversation() {
+        guard let pendingID = appModel.pendingConversationID else { return }
+        if let pending = workspace.results.first(where: { $0.id == pendingID }) {
+            appModel.pendingConversationID = nil
+            workspace.openConversation(pending.conversation, preferredMessageID: appModel.pendingMessageID)
+            return
+        }
+        // Evidence links must resolve independently of the retained search filters.
+        pendingNavigationTask?.cancel()
+        pendingNavigationTask = Task {
+            do {
+                let conversations = try await appModel.apiClient.fetchAllConversations()
+                guard !Task.isCancelled, appModel.pendingConversationID == pendingID else { return }
+                appModel.pendingConversationID = nil
+                if let conversation = conversations.first(where: { $0.id == pendingID }) {
+                    workspace.openConversation(conversation, preferredMessageID: appModel.pendingMessageID)
+                } else {
+                    appModel.pendingMessageID = nil
+                    appModel.notify("该会话不在可用本机归档中")
                 }
-                if let pendingID = appModel.pendingConversationID,
-                   let pending = refreshed.first(where: { $0.id == pendingID }) {
-                    appModel.pendingConversationID = nil
-                    selected = pending
-                    Task { await openConversation(pending) }
-                }
-            }
-        } catch {
-            await MainActor.run {
-                conversationsError = error.localizedDescription
-                conversationsLoading = false
+            } catch {
+                if !Task.isCancelled { appModel.notify(error.localizedDescription) }
             }
         }
     }
 
     /// 选中会话后加载消息流
     private func openConversation(_ conversation: Conversation) async {
-        await MainActor.run {
-            loadingMessages = true
-            messagesError = nil
-            messages = []
-            draft = ""
-            requiresCurrentSelection = false
-            draftRetryCode = nil
-        }
-        do {
-            let result = try await appModel.apiClient.fetchMessages(conversationId: conversation.id, limit: 300)
-            await MainActor.run {
-                guard selected?.id == conversation.id else { return }
-                messages = result
-                loadingMessages = false
-            }
-        } catch {
-            await MainActor.run {
-                guard selected?.id == conversation.id else { return }
-                loadingMessages = false
-                messagesError = error.localizedDescription
-            }
-        }
+        workspace.openConversation(conversation)
     }
 
     private func clearSelectionState() {
-        messages = []
-        messagesError = nil
         draft = ""
-        loadingMessages = false
         requiresCurrentSelection = false
         draftRetryCode = nil
     }
@@ -400,14 +526,6 @@ enum ConversationRefreshPolicy {
     }
 }
 
-private enum DraftSafetyViolation: LocalizedError {
-    case unknownSendState
-
-    var errorDescription: String? {
-        "草稿接口返回了未知发送状态，已停止后续操作"
-    }
-}
-
 /// 草稿失败后的安全分流策略：自动重试只处理可重新观测的临时状态，身份歧义仍必须人工确认。
 enum DraftRetryPolicy {
     static let manualSelectionCodes: Set<String> = [
@@ -416,6 +534,9 @@ enum DraftRetryPolicy {
         "conversation_changed",
         "current_conversation_not_target",
         "conversation_mismatch",
+        "student_mapping_missing",
+        "student_mapping_ambiguous",
+        "student_mapping_changed",
     ]
 
     static let automaticRetryCodes: Set<String> = [
@@ -423,6 +544,7 @@ enum DraftRetryPolicy {
         "conversation_changed",
         "conversation_snapshot_failed",
         "composer_not_found",
+        "current_conversation_not_target",
         "conversation_mismatch",
         "draft_helper_timeout",
         "wecom_control_busy",
@@ -438,13 +560,30 @@ enum DraftRetryPolicy {
         guard let code else { return false }
         return automaticRetryCodes.contains(code)
     }
+
+    static func offersAutomaticRetry(for code: String?, retryable: Bool) -> Bool {
+        retryable && allowsAutomaticRetry(for: code)
+    }
+
+    static func shouldRunAutomaticRetry(
+        for code: String?,
+        retryable: Bool,
+        useCurrentSelection: Bool
+    ) -> Bool {
+        !useCurrentSelection && offersAutomaticRetry(for: code, retryable: retryable)
+    }
 }
 
-private struct DraftFillAttempt {
-    let ok: Bool
-    let systemFailure: Bool
-    let needsManualSelection: Bool
-    let message: String
+enum OneAutomaticRetry {
+    static func run<Output>(
+        firstAttempt: () async -> Output,
+        shouldRetry: (Output) -> Bool,
+        retryAttempt: () async -> Output
+    ) async -> Output {
+        let first = await firstAttempt()
+        guard shouldRetry(first) else { return first }
+        return await retryAttempt()
+    }
 }
 
 /// Student Track 已批准草稿包的内存态工作台。
@@ -452,19 +591,19 @@ private struct DraftFillAttempt {
 private struct DraftPackageSection: View {
     @Environment(AppModel.self) private var appModel
 
-    let conversations: [Conversation]
     let operations: DraftOperationSettings
 
-    @State private var package: StudentTrackDraftPackage?
-    @State private var preview: DraftPackagePreview?
+    @Bindable var workspace: DraftWorkspace
     @State private var showingImporter = false
-    @State private var busyItemID: String?
-    @State private var batchBusy = false
-    @State private var progressText: String?
+    @State private var showingMapper = false
+    @State private var mapperItemID: String?
 
     private var enabled: Bool { operations.draftInsertionEnabled == true }
     private var readyItems: [DraftPackagePreviewItem] {
-        preview?.items.filter { $0.status == "ready" } ?? []
+        workspace.preview?.items.filter { $0.status == "ready" } ?? []
+    }
+    private var mapperItems: [DraftPackagePreviewItem] {
+        workspace.preview?.items.filter(ConversationMappingPolicy.needsMapper) ?? []
     }
 
     var body: some View {
@@ -472,41 +611,66 @@ private struct DraftPackageSection: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Student Track · no-send")
+                        Text("Student Track")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .textCase(.uppercase)
                         Text("导入已批准反馈草稿").font(.headline)
-                        Text("服务端校验版本与哈希；每条填入前重新定位企微会话，已有草稿绝不覆盖。")
+                        Text("查看反馈内容，确认目标会话后填入企微。发送由你在企微完成。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("选择 JSON") { showingImporter = true }
+                    Button(workspace.importing ? "正在导入…" : "导入草稿包") { showingImporter = true }
                         .buttonStyle(.bordered)
-                        .disabled(batchBusy)
-                    if preview != nil {
-                        Button(batchBusy ? "批量填入中…" : "批量填入 \(readyItems.count) 条（不发送）") {
-                            Task { await fillReadyItems() }
+                        .disabled(workspace.isBusy)
+                }
+
+                HStack(spacing: 10) {
+                    if workspace.preview != nil {
+                        if !mapperItems.isEmpty {
+                            Button("选择会话 · \(mapperItems.count) 条") {
+                                mapperItemID = nil
+                                showingMapper = true
+                            }
+                                .buttonStyle(.bordered)
+                                .disabled(workspace.isBusy)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!enabled || batchBusy || readyItems.isEmpty)
+                        Spacer()
+                        if workspace.batchBusy {
+                            Button(workspace.stopRequested ? "正在停止…" : "停止批量") {
+                                workspace.requestStop()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(workspace.stopRequested)
+                            .help("完成当前一条后停止，保留剩余草稿和处理结果。")
+                        } else {
+                            Button("填入待处理草稿 · \(readyItems.count) 条") {
+                                Task { await workspace.fillReadyItems() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!enabled || workspace.isBusy || readyItems.isEmpty)
+                        }
                     }
                 }
 
                 if !enabled {
-                    Text("草稿操作尚未授权；可先导入并校验，填入按钮保持禁用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text("首次填写前，请先在设置中启用草稿填入。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("前往设置") { appModel.currentPage = .settings }
+                            .buttonStyle(.link)
+                    }
                 }
 
-                if let progressText {
+                if let progressText = workspace.progressText {
                     Text(progressText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                if let preview {
+                if let preview = workspace.preview {
                     Divider()
                     ScrollView {
                         LazyVStack(spacing: 8) {
@@ -524,7 +688,25 @@ private struct DraftPackageSection: View {
             allowedContentTypes: [.json],
             allowsMultipleSelection: false
         ) { result in
-            Task { await importPackage(result) }
+            Task { await workspace.importPackage(result) }
+        }
+        .sheet(isPresented: $showingMapper) {
+            ConversationMapperView(
+                items: mapperItemID == nil ? mapperItems : (workspace.preview?.items.filter { $0.status != "filled" } ?? []),
+                initialItemID: mapperItemID,
+                operationsEnabled: enabled,
+                busyItemID: workspace.busyItemID,
+                onSaveAndRetry: { itemID, conversationID in
+                    await workspace.saveMappingAndRetry(itemID: itemID, conversationID: conversationID, enabled: enabled)
+                },
+                onRetry: { itemID, useCurrentSelection in
+                    await workspace.retryMappedItem(
+                        itemID: itemID,
+                        useCurrentSelection: useCurrentSelection
+                    )
+                }
+            )
+            .environment(appModel)
         }
     }
 
@@ -542,21 +724,48 @@ private struct DraftPackageSection: View {
                 Pill(text: statusPill(item), tone: statusTone(item))
             }
 
-            if ["mapping_missing", "mapping_ambiguous"].contains(item.status) {
-                HStack(spacing: 8) {
-                    SearchableSingleChoicePicker(
-                        title: "目标会话",
-                        placeholder: "选择归档会话…",
-                        choices: conversationSearchChoices(for: item),
-                        selection: conversationBinding(for: item.itemId)
-                    )
-                    .frame(minWidth: 220)
+            if let title = item.conversationCandidates.first(where: {
+                $0.conversationId == item.conversationId
+            })?.conversationTitle {
+                Text("目标会话：\(title)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
-                    manualButtons(for: item)
+            if let text = workspace.text(for: item.itemId) {
+                DisclosureGroup("查看草稿 · \(text.count) 字") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("复制草稿") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            appModel.notify("草稿已复制，可在企微手动粘贴")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 8)
+                }
+                .font(.callout)
+            }
+
+            if ["mapping_missing", "mapping_ambiguous"].contains(item.status) {
+                HStack {
+                    Text("请在专用映射器中搜索全部本地归档并人工确认。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("选择会话") {
+                        mapperItemID = item.itemId
+                        showingMapper = true
+                    }
+                        .buttonStyle(.bordered)
+                        .disabled(workspace.isBusy)
                 }
             } else if item.status == "needs_current_selection" {
                 HStack {
-                    Text("请先在企微手动打开正确的目标会话并保持选中。")
+                    Text("请先在企微手动打开正确的目标会话并保持选中，再使用当前会话重试。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -565,11 +774,22 @@ private struct DraftPackageSection: View {
             } else if item.status == "ready" {
                 HStack {
                     Spacer()
-                    Button(busyItemID == item.itemId ? "正在定位…" : "填入企微（不发送）") {
-                        Task { await fillSingle(item) }
+                    Button(workspace.busyItemID == item.itemId ? "正在定位…" : "填入企微（不发送）") {
+                        Task { await workspace.fillSingle(item) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!enabled || batchBusy || busyItemID != nil)
+                    .disabled(!enabled || workspace.isBusy)
+                }
+            } else if item.status == "failed", item.errorCode == "existing_draft_present" {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("请先处理企微输入框中的已有内容，再重试；也可以展开草稿后复制。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("已处理已有内容，重新填入") {
+                        Task { await workspace.fillSingle(item) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!enabled || workspace.isBusy)
                 }
             } else if item.status == "failed", item.retryable == true {
                 HStack {
@@ -590,313 +810,43 @@ private struct DraftPackageSection: View {
 
     @ViewBuilder
     private func manualButtons(for item: DraftPackagePreviewItem) -> some View {
-        Button("仅本次使用") {
-            Task { await fillSingle(item, useCurrentSelection: true, mappingDecision: "once") }
+        Button("用当前会话重试") {
+            Task { await workspace.fillSingle(item, useCurrentSelection: true, mappingDecision: "once") }
         }
-        .buttonStyle(.bordered)
-        .disabled(!enabled || item.conversationId == nil || batchBusy || busyItemID != nil)
 
-        Button("确认并记住") {
-            Task { await fillSingle(item, useCurrentSelection: true, mappingDecision: "remember") }
+        Button("用当前会话重试，成功后记住") {
+            Task { await workspace.fillSingle(item, useCurrentSelection: true, mappingDecision: "remember") }
         }
-        .buttonStyle(.bordered)
-        .tint(.orange)
-        .disabled(!enabled || item.conversationId == nil || batchBusy || busyItemID != nil)
     }
 
     @ViewBuilder
     private func retryButtons(for item: DraftPackagePreviewItem) -> some View {
         HStack(spacing: 8) {
-            if DraftRetryPolicy.allowsAutomaticRetry(for: item.errorCode) {
-                Button(busyItemID == item.itemId ? "正在重新匹配…" : "自动重新匹配并填入") {
+            if DraftRetryPolicy.offersAutomaticRetry(
+                for: item.errorCode,
+                retryable: item.retryable == true
+            ) {
+                Button(workspace.busyItemID == item.itemId ? "正在重新匹配…" : "重新定位并填入") {
                     Task {
-                        await fillSingle(item, useCurrentSelection: false, mappingDecision: "none")
+                        await workspace.fillSingle(item, useCurrentSelection: false, mappingDecision: "none")
                     }
                 }
-                .buttonStyle(.bordered)
-                .tint(.orange)
-                .disabled(!enabled || batchBusy || busyItemID != nil)
+                .buttonStyle(.borderedProminent)
+            } else if item.conversationId != nil {
+                Button("已在企微选好，填入当前会话") {
+                    Task { await workspace.fillSingle(item, useCurrentSelection: true, mappingDecision: "once") }
+                }
+                .buttonStyle(.borderedProminent)
             }
 
             if item.conversationId != nil, item.errorCode != "existing_draft_present" {
-                manualButtons(for: item)
-            }
-        }
-    }
-
-    private func importPackage(_ result: Result<[URL], Error>) async {
-        do {
-            let urls = try result.get()
-            guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            let values = try url.resourceValues(forKeys: [.fileSizeKey])
-            guard (values.fileSize ?? 0) <= 1_048_576 else {
-                throw CocoaError(.fileReadTooLarge)
-            }
-            let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-            let decoded = try JSONDecoder().decode(StudentTrackDraftPackage.self, from: data)
-            let validated = try await appModel.apiClient.previewDraftPackage(rawJSON: data)
-            guard validated.messageSent == false else {
-                throw DraftSafetyViolation.unknownSendState
-            }
-            await MainActor.run {
-                package = decoded
-                preview = validated
-                progressText = "已校验 \(validated.items.count) 条；草稿正文仅保留在当前窗口内存中。"
-                appModel.notify("草稿包校验通过；没有发送任何消息")
-            }
-        } catch {
-            await MainActor.run {
-                package = nil
-                preview = nil
-                progressText = nil
-                appModel.notify(error.localizedDescription)
-            }
-        }
-    }
-
-    private func fillSingle(
-        _ item: DraftPackagePreviewItem,
-        useCurrentSelection: Bool = false,
-        mappingDecision: String = "none"
-    ) async {
-        await MainActor.run { busyItemID = item.itemId }
-        let result = await performFill(
-            item,
-            useCurrentSelection: useCurrentSelection,
-            mappingDecision: mappingDecision,
-            forceRelocate: !useCurrentSelection
-        )
-        await MainActor.run {
-            busyItemID = nil
-            appModel.notify(result.ok
-                ? "\(item.displayName)的草稿已填入；没有发送\(result.message.isEmpty ? "" : "；\(result.message)")"
-                : result.message)
-        }
-    }
-
-    /// 批量操作严格串行，系统级错误立即停批；单条定位失败转人工，不阻塞后续条目。
-    private func fillReadyItems() async {
-        let targets = readyItems
-        guard !targets.isEmpty else { return }
-        await MainActor.run { batchBusy = true }
-        var filled = 0
-        var failed = 0
-        var manual = 0
-        var stopped = false
-
-        for (index, item) in targets.enumerated() {
-            await MainActor.run {
-                busyItemID = item.itemId
-                progressText = "正在处理 \(index + 1) / \(targets.count)：\(item.displayName)"
-            }
-            let result = await performFill(item)
-            if result.ok { filled += 1 }
-            else if result.needsManualSelection { manual += 1 }
-            else { failed += 1 }
-            if result.systemFailure {
-                stopped = true
-                break
-            }
-        }
-
-        await MainActor.run {
-            busyItemID = nil
-            batchBusy = false
-            progressText = "已填入 \(filled) · 失败 \(failed) · 转人工 \(manual)；没有发送"
-            appModel.notify(stopped
-                ? "批量因系统异常停止：已填入 \(filled)，失败 \(failed)，转人工 \(manual)；没有发送"
-                : "批量完成：已填入 \(filled)，失败 \(failed)，转人工 \(manual)；没有发送")
-        }
-    }
-
-    private func performFill(
-        _ original: DraftPackagePreviewItem,
-        useCurrentSelection: Bool = false,
-        mappingDecision: String = "none",
-        forceRelocate: Bool = false
-    ) async -> DraftFillAttempt {
-        var item = currentItem(original.itemId) ?? original
-        if forceRelocate && !useCurrentSelection {
-            // 自动重试必须丢弃旧行号；企微侧栏可能在上一次失败后已经重排。
-            item.liveRowIndex = nil
-            item.liveExpectedSubtitle = ""
-        }
-        do {
-            if !useCurrentSelection && item.liveRowIndex == nil {
-                item = try await locate(item)
-                update(item)
-                if item.status != "ready" {
-                    return DraftFillAttempt(
-                        ok: false,
-                        systemFailure: false,
-                        needsManualSelection: true,
-                        message: item.error ?? "请先在企微手动确认目标会话"
-                    )
+                Menu("更多操作") {
+                    manualButtons(for: item)
                 }
-            }
-            guard let conversationId = item.conversationId,
-                  let text = package?.items.first(where: { $0.itemId == item.itemId })?.text
-            else {
-                return DraftFillAttempt(ok: false, systemFailure: false, needsManualSelection: true, message: "请先选择企微会话")
-            }
-
-            let response = try await appModel.apiClient.fillDraft(
-                conversationId: conversationId,
-                text: text,
-                useCurrentSelection: useCurrentSelection,
-                liveRowIndex: item.liveRowIndex,
-                liveExpectedSubtitle: item.liveExpectedSubtitle ?? "",
-                studentId: item.studentId,
-                mappingDecision: mappingDecision
-            )
-            guard response.messageSent == false else {
-                throw DraftSafetyViolation.unknownSendState
-            }
-            item.status = "filled"
-            item.error = response.mappingWarning
-            item.mappingSaved = response.mappingSaved
-            item.retryable = false
-            update(item)
-            return DraftFillAttempt(
-                ok: true,
-                systemFailure: false,
-                needsManualSelection: false,
-                message: response.mappingSaved == true ? "会话映射已记住" : (response.mappingWarning ?? "")
-            )
-        } catch let error as APIError {
-            let needsSelection = DraftRetryPolicy.allowsManualSelection(for: error.code)
-            item.status = needsSelection ? "needs_current_selection" : "failed"
-            item.error = error.localizedDescription
-            item.errorCode = error.code
-            item.retryable = error.retryable && error.code != "existing_draft_present"
-            item.mappingDecision = mappingDecision
-            item.useCurrentSelection = useCurrentSelection
-            if !useCurrentSelection {
-                // 失败后的下一次操作必须重新读取会话列表，不能复用旧行号。
-                item.liveRowIndex = nil
-                item.liveExpectedSubtitle = ""
-            }
-            update(item)
-            return DraftFillAttempt(
-                ok: false,
-                systemFailure: error.scope != "item",
-                needsManualSelection: needsSelection,
-                message: error.localizedDescription
-            )
-        } catch {
-            item.status = "failed"
-            item.error = error.localizedDescription
-            item.errorCode = "internal_error"
-            item.retryable = false
-            update(item)
-            return DraftFillAttempt(
-                ok: false,
-                systemFailure: true,
-                needsManualSelection: false,
-                message: error.localizedDescription
-            )
-        }
-    }
-
-    private func locate(_ original: DraftPackagePreviewItem) async throws -> DraftPackagePreviewItem {
-        var item = original
-        guard let conversationId = item.conversationId else {
-            item.status = "mapping_missing"
-            item.error = "请先选择企微会话"
-            return item
-        }
-
-        var match = try await appModel.apiClient.matchLiveDraftConversations(
-            conversationIds: [conversationId], scope: "recent"
-        ).matches.first
-        if match?.status == "not_found" {
-            match = try await appModel.apiClient.matchLiveDraftConversations(
-                conversationIds: [conversationId], scope: "extended"
-            ).matches.first
-        }
-        if match?.status == "not_found" {
-            match = try await appModel.apiClient.matchLiveDraftConversations(
-                conversationIds: [conversationId], scope: "expanded"
-            ).matches.first
-        }
-
-        if match?.status == "ready" {
-            item.status = "ready"
-            item.liveRowIndex = match?.rowIndex
-            item.liveExpectedSubtitle = match?.expectedSubtitle ?? ""
-            item.error = nil
-            item.errorCode = nil
-            item.retryable = true
-        } else {
-            item.status = "needs_current_selection"
-            item.liveRowIndex = nil
-            item.liveExpectedSubtitle = ""
-            if match?.status == "ambiguous" {
-                item.error = "会话匹配存在歧义，请人工确认"
-                item.errorCode = "conversation_identity_ambiguous"
-                item.retryable = false
-            } else {
-                item.error = "企微前 250 个会话均未找到，请人工确认"
-                item.errorCode = "conversation_not_available"
-                item.retryable = true
+                .fixedSize()
             }
         }
-        return item
-    }
-
-    private func currentItem(_ itemID: String) -> DraftPackagePreviewItem? {
-        preview?.items.first { $0.itemId == itemID }
-    }
-
-    private func update(_ item: DraftPackagePreviewItem) {
-        guard var value = preview,
-              let index = value.items.firstIndex(where: { $0.itemId == item.itemId })
-        else { return }
-        value.items[index] = item
-        preview = value
-    }
-
-    private func conversationBinding(for itemID: String) -> Binding<String> {
-        Binding(
-            get: { currentItem(itemID)?.conversationId ?? "" },
-            set: { newValue in
-                guard var item = currentItem(itemID) else { return }
-                item.conversationId = newValue.isEmpty ? nil : newValue
-                update(item)
-            }
-        )
-    }
-
-    private func candidateChoices(for item: DraftPackagePreviewItem) -> [DraftConversationCandidate] {
-        if !item.conversationCandidates.isEmpty { return item.conversationCandidates }
-        return conversations.map {
-            DraftConversationCandidate(conversationId: $0.id, conversationTitle: $0.title)
-        }
-    }
-
-    private func conversationSearchChoices(for item: DraftPackagePreviewItem) -> [SearchableChoice] {
-        let candidates = candidateChoices(for: item)
-        var titleCounts: [String: Int] = [:]
-        for candidate in candidates {
-            let title = (candidate.conversationTitle ?? "未命名会话")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            titleCounts[title, default: 0] += 1
-        }
-        return candidates.map { candidate in
-            let title = (candidate.conversationTitle ?? "未命名会话")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subtitle = titleCounts[title, default: 0] > 1
-                ? "会话标识 · \(String(candidate.conversationId.suffix(8)))"
-                : nil
-            return SearchableChoice(
-                id: candidate.conversationId,
-                title: title,
-                searchText: title,
-                subtitle: subtitle
-            )
-        }
+        .disabled(!enabled || workspace.isBusy)
     }
 
     private func statusText(_ item: DraftPackagePreviewItem) -> String {
@@ -934,6 +884,7 @@ private struct DraftPackageSection: View {
 private struct ConversationRow: View {
     let conversation: Conversation
     let isSelected: Bool
+    var matchCount: Int? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -954,6 +905,11 @@ private struct ConversationRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if let matchCount {
+                    Text("\(matchCount) 条命中证据")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
             if let status = conversation.archiveStatus {
@@ -984,6 +940,7 @@ private struct MessagePane: View {
     let conversation: Conversation
     let messages: [Message]
     let loading: Bool
+    @Bindable var workspace: EvidenceWorkspace
     @Binding var draft: String
     let draftEnabled: Bool
     let draftBusy: Bool
@@ -991,6 +948,7 @@ private struct MessagePane: View {
     let retryCode: String?
     let onFill: (Bool) -> Void
     let onAutomaticRetry: () -> Void
+    @State private var draftExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -999,7 +957,7 @@ private struct MessagePane: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(conversation.title ?? "未命名会话")
                         .font(.title3.bold())
-                    Text("\(messages.count) 条可见证据")
+                    Text("\(messages.count) / \(workspace.messageTotal) 条上下文证据")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1008,28 +966,54 @@ private struct MessagePane: View {
             }
             .padding(16)
 
+            if workspace.unknownDirectionCount > 0 {
+                Text("\(workspace.unknownDirectionCount) 条文本方向未知；请人工确认收发方，不能据此确认待回复。")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            } else {
+                Text("回复状态尚未自动判断，请结合完整上下文确认。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+
             Divider()
 
             if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在加载消息…").foregroundStyle(.secondary)
+                    Text("正在加载完整上下文 · \(messages.count) / \(workspace.messageTotal)…")
+                        .foregroundStyle(.secondary)
+                    Button("取消加载") { workspace.cancelMessageLoading() }
+                        .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if messages.isEmpty {
-                EmptyState(title: "无消息证据", body: "该会话尚未归档消息正文。")
+                EmptyState(
+                    title: workspace.messagesError == nil ? "无消息证据" : "尚未读取完整上下文",
+                    body: workspace.messagesError == nil ? "该会话尚未归档消息正文。" : "可点击上方重试，重新读取已有归档。"
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(messages, id: \.id) { message in
-                                MessageRow(message: message)
+                                MessageRow(
+                                    message: message,
+                                    isMatch: workspace.appliedFilters.hasActiveFilters
+                                        && workspace.matchingMessageIds.contains(message.id)
+                                )
                                     .id(message.id)
                             }
                         }
                         .padding(16)
+                        .scrollTargetLayout()
                     }
+                    .scrollPosition(id: $workspace.readAnchorID, anchor: .top)
                     .onAppear { scrollToPendingMessage(proxy) }
                     .onChange(of: messages.map(\.id)) { _, _ in
                         scrollToPendingMessage(proxy)
@@ -1039,7 +1023,8 @@ private struct MessagePane: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup("企微草稿\(draftEnabled ? "" : " · 需授权")", isExpanded: $draftExpanded) {
+              VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("企微草稿").font(.caption.bold())
                     Spacer()
@@ -1113,6 +1098,7 @@ private struct MessagePane: View {
                         .fixedSize()
                     }
                 }
+              }
             }
             .padding(12)
         }
@@ -1129,9 +1115,11 @@ private struct MessagePane: View {
 /// 单条消息卡片
 private struct MessageRow: View {
     let message: Message
+    var isMatch = false
 
     private var senderLabel: String {
-        let direction = messageDirectionLabel(message.direction)
+        let direction = MessageDirection(rawValue: message.direction ?? "") == .unknown
+            ? "方向未知 · 需人工确认" : messageDirectionLabel(message.direction)
         if let sender = message.sender, !sender.isEmpty { return "\(direction) · \(sender)" }
         return direction
     }
@@ -1147,6 +1135,7 @@ private struct MessageRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
+                if isMatch { Pill(text: "命中", tone: .blue) }
                 Text(senderLabel).font(.caption.bold())
                 Spacer()
                 Text(timeLabel)
@@ -1167,5 +1156,10 @@ private struct MessageRow: View {
         }
         .padding(10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            if isMatch {
+                RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.6), lineWidth: 1)
+            }
+        }
     }
 }

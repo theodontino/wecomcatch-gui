@@ -33,8 +33,24 @@ final class AppModel {
     var dashboardSupplementStatus = DashboardSupplementStatus()
     var dashboardExceptionSummary = DashboardExceptionSummary()
     var dashboardContext = DashboardContext()
+    let draftWorkspace: DraftWorkspace
+    let evidenceWorkspace: EvidenceWorkspace
+    let localFilesWorkspace: LocalFilesWorkspace
+    let reviewWorkflow: ReviewWorkflowWorkspace
+    private(set) var idleSync: IdleSyncCoordinator!
 
     var globalActivity: PipelineActivityInfo? {
+        if draftWorkspace.batchBusy {
+            return PipelineActivityInfo(
+                kind: "draft-fill",
+                title: "填写反馈草稿",
+                phase: draftWorkspace.progressText ?? "正在填写",
+                progress: nil,
+                etaSeconds: 0,
+                startedAt: nil,
+                controlsWeCom: true
+            )
+        }
         if let pipelineActivity { return pipelineActivity }
         guard let task = activeBackgroundTask else { return nil }
         return PipelineActivityInfo(
@@ -43,11 +59,14 @@ final class AppModel {
             phase: task.phase,
             progress: task.progress.map { Double($0) / 100.0 },
             etaSeconds: 0,
-            startedAt: nil
+            startedAt: nil,
+            targetTitle: task.currentTargetTitle,
+            controlsWeCom: task.controlsWeComWindow
         )
     }
 
     var globalActivityDestination: Page {
+        if draftWorkspace.batchBusy { return .conversations }
         if pipelineActivity != nil { return .pipeline }
         switch activeBackgroundTask?.command {
         case "roster-gate", "triage-publish": return .pipeline
@@ -58,28 +77,72 @@ final class AppModel {
 
     let apiClient: APIClient
     private let backendController: any BackendProcessControlling
+    private let launchConfiguration: Result<BackendLaunchConfiguration, BackendIssue>
     private var automaticRestartUsed = false
 
     // SSE 监听任务句柄，避免重复启动
-    private var listenerTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
-    private var activeTaskWatchdog: Task<Void, Never>?
+    // Handles are written on MainActor; deinit only cancels them after model release.
+    @ObservationIgnored nonisolated(unsafe) private var listenerTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var activeTaskWatchdog: Task<Void, Never>?
     private let activeTaskWatchdogDelayNanoseconds: UInt64
+
+    deinit {
+        listenerTask?.cancel()
+        toastTask?.cancel()
+        activeTaskWatchdog?.cancel()
+    }
 
     init(
         baseURL: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         backendController: any BackendProcessControlling = BackendProcessController.shared,
-        activeTaskWatchdogDelayNanoseconds: UInt64 = 12_000_000_000
+        activeTaskWatchdogDelayNanoseconds: UInt64 = 12_000_000_000,
+        bundleInfo: [String: Any] = Bundle.main.infoDictionary ?? [:],
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
     ) {
-        let resolvedBaseURL = baseURL ?? Self.resolveAPIBaseURL(environment: environment)
+        let configuration: Result<BackendLaunchConfiguration, BackendIssue>
+        do {
+            configuration = .success(try BackendLaunchConfiguration.resolve(
+                info: bundleInfo, bundleIdentifier: bundleIdentifier
+            ))
+        } catch let issue as BackendIssue {
+            configuration = .failure(issue)
+        } catch {
+            configuration = .failure(BackendIssue(code: .previewConfigurationInvalid, message: "预览配置无效"))
+        }
+        self.launchConfiguration = configuration
+        let resolvedBaseURL: URL
+        switch configuration {
+        case .success(let settings) where settings.preview:
+            resolvedBaseURL = URL(string: "http://127.0.0.1:\(settings.port)")!
+        case .success:
+            resolvedBaseURL = baseURL ?? Self.resolveAPIBaseURL(environment: environment)
+        case .failure:
+            resolvedBaseURL = URL(string: "http://127.0.0.1:0")!
+        }
         self.apiBaseURL = resolvedBaseURL
         self.apiClient = APIClient(baseURL: resolvedBaseURL)
+        self.draftWorkspace = DraftWorkspace(apiClient: self.apiClient)
+        self.evidenceWorkspace = EvidenceWorkspace(apiClient: self.apiClient)
+        self.localFilesWorkspace = LocalFilesWorkspace(api: self.apiClient)
+        self.reviewWorkflow = ReviewWorkflowWorkspace(api: self.apiClient)
         self.backendController = backendController
         self.activeTaskWatchdogDelayNanoseconds = max(
             10_000_000,
             activeTaskWatchdogDelayNanoseconds
         )
+        let isPreview: Bool
+        if case .success(let settings) = configuration {
+            isPreview = settings.preview
+        } else {
+            isPreview = false
+        }
+        self.idleSync = IdleSyncCoordinator(
+            driver: AppIdleSyncDriver(appModel: self),
+            isPreviewMode: isPreview
+        )
+        draftWorkspace.notify = { [weak self] message in self?.notify(message) }
         backendController.unexpectedExitHandler = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.recoverAfterUnexpectedExit()
@@ -104,6 +167,11 @@ final class AppModel {
 
     /// 探测后端是否在线，在线则拉取概览数据
     func probeBackend() async {
+        if case .failure(let issue) = launchConfiguration {
+            backendStatus = .error
+            backendIssue = issue
+            return
+        }
         backendStatus = .unknown
         backendIssue = nil
         backendConflict = nil
@@ -129,8 +197,9 @@ final class AppModel {
     }
 
     private func connectToBackend() async throws {
+        let settings = try launchConfiguration.get()
         let identity = try await apiClient.fetchBackendIdentity()
-        guard identity.service == "wecomcatch-gui", identity.apiVersion == "v1" else {
+        guard identity.matchesPreviewMode(settings.preview), identity.service == "wecomcatch-gui", identity.apiVersion == "v1" else {
             throw BackendValidationError.incompatibleService
         }
         if let expectedVersion = Bundle.main.object(
@@ -430,6 +499,7 @@ final class AppModel {
         // 终态事件是刷新概览指标的明确触发点；不使用固定轮询，且只补一
         // 次后端快照，确保跨页任务结果能及时反映到概览和异常计数。
         if !task.isActive {
+            idleSync.notifyTaskFinished(taskId: task.id, isSyncTask: task.command == "sync-start")
             Task { @MainActor [weak self] in
                 do {
                     try await self?.refreshDashboard()
@@ -449,6 +519,7 @@ private struct ActiveTaskFreshnessSnapshot: Equatable {
     let id: String
     let status: String
     let phase: String?
+    let currentTargetTitle: String?
     let progress: Int?
     let completedCount: Int?
     let failedCount: Int?
@@ -464,6 +535,7 @@ private struct ActiveTaskFreshnessSnapshot: Equatable {
         id = task.id
         status = task.status
         phase = task.phase
+        currentTargetTitle = task.currentTargetTitle
         progress = task.progress
         completedCount = task.completedCount
         failedCount = task.failedCount

@@ -351,9 +351,14 @@ def utc_now() -> str:
 
 
 @contextmanager
-def connect_gui():
-    GUI_DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(GUI_DATABASE_PATH, timeout=1)
+def connect_gui(*, read_only: bool = False):
+    if read_only:
+        connection = sqlite3.connect(
+            GUI_DATABASE_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=1
+        )
+    else:
+        GUI_DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(GUI_DATABASE_PATH, timeout=1)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA foreign_keys=ON")
@@ -947,9 +952,10 @@ def save_setting(key: str, value) -> None:
         )
 
 
-def load_settings() -> dict:
-    initialize_gui_database()
-    with connect_gui() as connection:
+def load_settings(*, read_only: bool = False) -> dict:
+    if not read_only:
+        initialize_gui_database()
+    with connect_gui(read_only=read_only) as connection:
         rows = connection.execute("SELECT key, value_json FROM settings ORDER BY key").fetchall()
     return {row["key"]: json.loads(row["value_json"]) for row in rows}
 
@@ -1381,6 +1387,7 @@ def delete_review_data() -> dict:
         connection.execute("DELETE FROM source_identity_mappings")
         connection.execute("DELETE FROM directory_snapshots")
         connection.execute("DELETE FROM saved_search_answers")
+        connection.execute("DELETE FROM settings WHERE key='reviewWorkflowApprovals'")
     return counts
 
 
@@ -1575,8 +1582,8 @@ def _suggest_semester(package: dict, directory: dict) -> Optional[str]:
     return matches[0]["id"] if len(matches) == 1 else None
 
 
-def get_triage_segment(segment_id: str, *, source_id: str = "") -> dict:
-    items = list_triage_segments(segment_id=segment_id, source_id=source_id)
+def get_triage_segment(segment_id: str, *, source_id: str = "", read_only: bool = False) -> dict:
+    items = list_triage_segments(segment_id=segment_id, source_id=source_id, read_only=read_only)
     if not items:
         raise ValueError("triage segment not found")
     return items[0]
@@ -1588,8 +1595,11 @@ def list_triage_segments(
     limit: int = 0,
     offset: int = 0,
     source_id: str = "",
+    *,
+    read_only: bool = False,
 ) -> list:
-    initialize_gui_database()
+    if not read_only:
+        initialize_gui_database()
     conditions, parameters = [], []
     if status:
         conditions.append("s.status=?")
@@ -1605,7 +1615,7 @@ def list_triage_segments(
     if limit > 0:
         pagination = " LIMIT ? OFFSET ?"
         parameters.extend((limit, max(0, offset)))
-    with connect_gui() as connection:
+    with connect_gui(read_only=read_only) as connection:
         rows = connection.execute(
             f"SELECT s.* FROM triage_segments s {where} ORDER BY s.updated_at DESC{pagination}",
             parameters,

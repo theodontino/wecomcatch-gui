@@ -11,6 +11,9 @@ struct OverviewView: View {
                 // 页面标题
                 headerSection
 
+                // Harness 驾驶舱置顶控制条
+                HarnessCockpitBar()
+
                 // 指标卡片网格
                 if let overview = appModel.lastOverview {
                     metricsGrid(overview)
@@ -26,13 +29,16 @@ struct OverviewView: View {
             }
             .padding(24)
         }
+        .task {
+            appModel.localFilesWorkspace.ensureLoaded()
+        }
     }
 
     private var headerSection: some View {
         PageHeader(
-            eyebrow: "WCG 本机工作台",
-            title: "从企微归档到受控交付",
-            description: "保存本机已加载的会话证据，完成确定性筛选，并把不可变中转包交给 Student Track；WCG 不发送消息。",
+            eyebrow: "WCG 驾驶舱",
+            title: "企业微信本机出口与受控操作",
+            description: "本机归档聊天记录与收发文件，供你与 AI 随时检索、双向溯源或受控填草稿；绝不自动发送消息。",
             action: AnyView(
                 Button("立即同步") {
                     Task { await appModel.startRecommendedSync() }
@@ -59,6 +65,14 @@ struct OverviewView: View {
                 systemImage: "chart.pie"
             )
             MetricCard(label: "消息", value: "\(overview.messages)", systemImage: "text.bubble")
+            MetricCard(
+                label: "本机企微文件",
+                value: appModel.localFilesWorkspace.hasLoaded
+                    ? (appModel.localFilesWorkspace.accessible ? "\(appModel.localFilesWorkspace.totalFiles)" : "需权限")
+                    : "—",
+                systemImage: "doc.on.doc",
+                accent: appModel.localFilesWorkspace.hasLoaded && !appModel.localFilesWorkspace.accessible ? .orange : nil
+            )
             MetricCard(
                 label: "已发布包",
                 value: metricValue(overview.messagePackages, available: appModel.dashboardSupplementStatus.handoffLoaded),

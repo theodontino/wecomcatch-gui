@@ -47,6 +47,10 @@ XCTest 使用 `URLProtocol` 合成响应，不连接本机真实后端。扫描�
 `messageSent=false`、结构化
 安全错误保留 `code/scope/retryable`，250 行 expanded 匹配和搜索单选过滤不改变 no-send 边界。
 
+草稿工作区回归还应覆盖：切页保留导入包和逐条结果、取消或失败的导入保留原包、
+停止后续填不重复已完成条目、停止后不再自动重试，以及系统错误停批与单条错误继续的区别。
+后端用临时库和假企微验证：唯一会话重排行号后仍能填入；被排除的旧映射不造成预览和填写结论不一致。
+
 ### 3. API-only 边界
 
 FastAPI 根路径必须为 404，`/api/v1/overview` 必须可用。仓库不得重新出现活动 `web/` 或 `legacy/webui/`；历史 WebUI 只存在于 Git 历史，不进入 CI 构建/测试、格式化、运行或打包链。
@@ -138,3 +142,18 @@ checker 还会核对证据文件名、项目版本、实际 tag/HEAD、`.app` �
 ## 真实数据核对
 
 必须进行真实环境只读烟测时，先用 SQLite backup API 创建副本，并记录真实数据库的 SHA-256、大小、修改时间和核心行数。测试只指向副本，模型和 ST 仍使用假服务。结束后重新核对真实 archive 字节级不变；真实 `gui.sqlite3`、Keychain、企业微信草稿和中转目录不得被自动测试写入。
+
+
+## 会话证据检索回归
+
+定向运行 `test_evidence_browser.py`、Swift `EvidenceWorkspaceTests`，并结合已有 APIClient、AppModel、UIStateLogic、ModelDecoding 与 DraftWorkspace 回归。
+
+新增合成案例覆盖：589 个会话中首批 250 个只含 36 个匹配、全库含 70 个；321 条消息中命中位于第 311 条；分页无丢失和重复；字面正文搜索；日期两端包含、带时区的日历日期、空日期与非法范围；未知方向不被改写；重复点击、取消、迟到响应、空结果、同条件刷新与改变条件后定位。
+
+真实归档验收只能使用 SQLite backup 创建的副本，并在前后核对原库大小、修改时间和摘要。GUI 路径为搜索 → 打开命中 → 完整上下文 → 切换工作台 → 返回会话证据；另测无结果及同日起止筛选。不要为该验收开启同步、方向修复、云模型实验工具或企微会话。
+
+## Agent 与 UI 共用证据流程
+
+定向运行 test_evidence_browser、test_agent_client、test_gui_api，以及 Swift 的 EvidenceWorkspace、APIClient、AppModel、BackendProcessController 等相关回归。合成集成案例验证共享服务、HTTP API 与 CLI 的 packet 数据一致，且只读读取不修改归档文件。
+
+打包验收必须在复制后的交付 app 上严格核验签名，再执行其内置 wcg-agent capabilities 与帮助；CLI 包装采用 Mach-O，避免 shell 脚本的扩展属性签名随复制丢失。真实 Mac 上验证 UI 导出的 Markdown 与 CLI packet.markdown 完全一致；退出再打开预览 app，确认预览端口身份及强制副本路径，最后核验真实数据库未变。

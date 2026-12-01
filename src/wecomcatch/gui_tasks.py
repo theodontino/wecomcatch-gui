@@ -56,7 +56,7 @@ _PERSISTED_TASK_FIELDS = (
 )
 _ACTIVE_TASK_STATUSES = {"queued", "pending", "running"}
 _TERMINAL_TASK_RETENTION_SECONDS = 15 * 60
-_ARCHIVE_STATUS_INTERVAL_SECONDS = 2.0
+_ARCHIVE_STATUS_INTERVAL_SECONDS = 0.8
 _ARCHIVE_STATUS_MAX_CONSECUTIVE_FAILURES = 5
 
 
@@ -129,7 +129,7 @@ class GuiTaskManager:
                 "id": task_id,
                 "command": command,
                 "status": "running",
-                "phase": "starting",
+                "phase": "正在扫描企微会话列表…" if command == "sync-start" else "starting",
                 "progress": 2,
                 "startedAt": _now(),
                 "finishedAt": None,
@@ -563,6 +563,7 @@ class GuiTaskManager:
             stopReason="teacher_requested",
             stopRequested=False,
             restartable=True,
+            currentTargetTitle=None,
             finishedAt=_now(),
         )
         with self._lock:
@@ -736,7 +737,11 @@ class GuiTaskManager:
         restore_unread: bool = False,
         scan_mode: Optional[str] = None,
     ) -> None:
-        self._update(task_id, phase="running", progress=15)
+        self._update(
+            task_id,
+            phase="正在扫描企微会话列表…" if command == "sync-start" else "running",
+            progress=15,
+        )
         environment = dict(os.environ)
         source_path = str(PROJECT_ROOT / "src")
         environment["PYTHONPATH"] = source_path + (
@@ -994,6 +999,31 @@ class GuiTaskManager:
         failed = int(batch.get("failed") or 0) + int(batch.get("partial") or 0)
         return completed, failed
 
+    @staticmethod
+    def _resolve_running_target_title(status: dict) -> Optional[str]:
+        batch = status.get("batch") if isinstance(status.get("batch"), dict) else {}
+        running = batch.get("running_tasks")
+        if not isinstance(running, list) or not running or not isinstance(running[0], dict):
+            return None
+        conversation_id = running[0].get("conversation_id")
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
+            return None
+        try:
+            from .database import connect
+
+            with connect() as connection:
+                row = connection.execute(
+                    "SELECT title FROM conversation_current_state WHERE id = ?",
+                    (conversation_id,),
+                ).fetchone()
+            title = row["title"] if row is not None else None
+            if not title:
+                return None
+            cleaned = " ".join(str(title).split())[:40]
+            return cleaned or None
+        except Exception:
+            return None
+
     def _start_archive_monitor(self, task_id: str, job_id: str) -> None:
         thread = threading.Thread(
             target=self._monitor_archive_job,
@@ -1022,13 +1052,20 @@ class GuiTaskManager:
                         errorCode="archive_stop_failed",
                         stopRequested=False,
                         restartable=True,
+                        currentTargetTitle=None,
                         finishedAt=_now(),
                     )
                     with self._lock:
                         self._stop_requests.discard(task_id)
                     return
                 stop_signaled = True
-                self._update(task_id, status="running", phase="stopping", stopRequested=True)
+                self._update(
+                    task_id,
+                    status="running",
+                    phase="stopping",
+                    stopRequested=True,
+                    currentTargetTitle=None,
+                )
             try:
                 status = archive_job_status()
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -1041,15 +1078,17 @@ class GuiTaskManager:
                         progress=100,
                         error="归档状态连续不可读，任务已停止；请刷新后重试",
                         errorCode="archive_status_unavailable",
+                        currentTargetTitle=None,
                         finishedAt=_now(),
                     )
                     return
-                visible_state = ("归档状态暂不可读，正在自动恢复", None)
+                visible_state = ("归档状态暂不可读，正在自动恢复", None, None)
                 if visible_state != last_visible_state:
                     self._update(
                         task_id,
                         status="running",
                         phase=visible_state[0],
+                        currentTargetTitle=None,
                     )
                     last_visible_state = visible_state
                 time.sleep(self._archive_status_interval_seconds)
@@ -1063,6 +1102,7 @@ class GuiTaskManager:
                     progress=100,
                     error="归档任务状态已被另一个任务取代",
                     errorCode="archive_job_replaced",
+                    currentTargetTitle=None,
                     finishedAt=_now(),
                 )
                 return
@@ -1082,6 +1122,7 @@ class GuiTaskManager:
                         completedCount=completed,
                         failedCount=failed,
                         failureStrategy="isolate",
+                        currentTargetTitle=None,
                         finishedAt=_now(),
                     )
                 elif batch.get("status") == "partial" and int(batch.get("remaining") or 0) == 0:
@@ -1095,6 +1136,7 @@ class GuiTaskManager:
                         completedCount=completed,
                         failedCount=failed,
                         failureStrategy="isolate",
+                        currentTargetTitle=None,
                         finishedAt=_now(),
                     )
                 else:
@@ -1105,13 +1147,18 @@ class GuiTaskManager:
                         progress=100,
                         error="同步未完全完成；请检查异常后重试",
                         errorCode="archive_job_incomplete",
+                        currentTargetTitle=None,
                         finishedAt=_now(),
                     )
                 return
 
+            batch = status.get("batch") if isinstance(status.get("batch"), dict) else {}
+            total = int(batch.get("task_count") or status.get("target_count") or 0)
+            current_title = self._resolve_running_target_title(status)
             visible_state = (
                 self._archive_task_phase(status),
                 self._archive_task_progress(status),
+                current_title,
             )
             if visible_state != last_visible_state:
                 completed, failed = self._archive_task_counts(status)
@@ -1120,9 +1167,11 @@ class GuiTaskManager:
                     status="running",
                     phase=visible_state[0],
                     progress=visible_state[1],
+                    targetCount=total or None,
                     completedCount=completed,
                     failedCount=failed,
                     failureStrategy="isolate",
+                    currentTargetTitle=current_title,
                 )
                 last_visible_state = visible_state
             time.sleep(self._archive_status_interval_seconds)

@@ -16,6 +16,7 @@ enum BackendIssueCode: String, Equatable, Sendable {
     case backendExited = "backend_exited"
     case processDidNotExit = "process_did_not_exit"
     case incompatibleService = "incompatible_service"
+    case previewConfigurationInvalid = "preview_configuration_invalid"
 }
 
 struct BackendIssue: Equatable, Sendable {
@@ -117,19 +118,89 @@ struct SystemBackendProcessInspector: BackendProcessInspecting {
     }
 }
 
+/// Preview settings are supplied by the isolated app bundle, never by inherited environment.
+struct BackendLaunchConfiguration: Equatable {
+    let preview: Bool
+    let port: Int
+    let dataRoot: URL?
+    let syntheticWorkflow: Bool
+
+    static func resolve(info: [String: Any], bundleIdentifier: String?) throws -> Self {
+        let previewIdentifier = bundleIdentifier?.contains(".preview.") == true
+            || bundleIdentifier?.hasSuffix(".preview") == true
+        let hasPreviewMetadata = ["WCGPreviewMode", "WCGPreviewDataRoot", "WCGPreviewPort", "WCGPreviewSyntheticWorkflow"]
+            .contains { info[$0] != nil }
+        guard previewIdentifier || hasPreviewMetadata else {
+            return Self(preview: false, port: 3_210, dataRoot: nil, syntheticWorkflow: false)
+        }
+        guard previewIdentifier, info["WCGPreviewMode"] as? Bool == true,
+              let path = info["WCGPreviewDataRoot"] as? String,
+              path.hasPrefix("/"), !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let port = info["WCGPreviewPort"] as? Int,
+              (1_024...65_535).contains(port), port != 3_210 else {
+            throw BackendIssue(code: .previewConfigurationInvalid, message: "预览配置无效；未连接或启动本机服务")
+        }
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let support = home.appendingPathComponent("Library/Application Support")
+        let protectedRoots = [support.appendingPathComponent("WCG"),
+                              support.appendingPathComponent("WCC Student Track Exchange")]
+        guard root.path != "/", root != home,
+              !protectedRoots.contains(where: {
+                  let protected = $0.resolvingSymlinksInPath().standardizedFileURL.path
+                  return root.path == protected || root.path.hasPrefix(protected + "/")
+                      || protected.hasPrefix(root.path + "/")
+              }) else {
+            throw BackendIssue(code: .previewConfigurationInvalid, message: "预览数据目录必须与正式数据隔离")
+        }
+        return Self(preview: true, port: port, dataRoot: root, syntheticWorkflow: info["WCGPreviewSyntheticWorkflow"] as? Bool == true)
+    }
+
+    func isolatedEnvironment(inherited: [String: String]) -> [String: String] {
+        guard preview, let dataRoot else { return inherited }
+        var environment = inherited.filter { !$0.key.hasPrefix("WECOMCATCH_") && $0.key != "WCG_API_BASE_URL" }
+        let runtime = dataRoot.appendingPathComponent("runtime")
+        environment["WECOMCATCH_PREVIEW"] = "1"
+        if syntheticWorkflow { environment["WECOMCATCH_PREVIEW_WORKFLOW"] = "1" }
+        environment["WECOMCATCH_API_PORT"] = String(port)
+        environment["WECOMCATCH_RUNTIME_DIR"] = runtime.path
+        environment["WECOMCATCH_BUILD_DIR"] = dataRoot.appendingPathComponent("cache/build").path
+        environment["WECOMCATCH_GUI_DATABASE_PATH"] = runtime.appendingPathComponent("gui.sqlite3").path
+        environment["WECOMCATCH_SEMANTIC_DATABASE_PATH"] = runtime.appendingPathComponent("semantic.sqlite3").path
+        environment["WECOMCATCH_CONFIG_PATH"] = dataRoot.appendingPathComponent("config.local.json").path
+        environment["WECOMCATCH_ST_EXCHANGE_ROOT"] = dataRoot.appendingPathComponent("student-track-exchange").path
+        return environment
+    }
+}
+
+extension BackendIssue: Error {}
+
 final class BackendProcessController: BackendProcessControlling, @unchecked Sendable {
     static let shared = BackendProcessController()
 
     private let lock = NSLock()
     private let inspector: BackendProcessInspecting
+    private let configuration: Result<BackendLaunchConfiguration, BackendIssue>
     private var process: Process?
     private var adoptedPID: Int32?
     private var adoptedExitSource: DispatchSourceProcess?
     private var expectedStopPIDs: Set<Int32> = []
     private var exitHandler: (@Sendable () -> Void)?
 
-    init(inspector: BackendProcessInspecting = SystemBackendProcessInspector()) {
+    init(
+        inspector: BackendProcessInspecting = SystemBackendProcessInspector(),
+        info: [String: Any] = Bundle.main.infoDictionary ?? [:],
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) {
         self.inspector = inspector
+        do {
+            configuration = .success(try BackendLaunchConfiguration.resolve(info: info, bundleIdentifier: bundleIdentifier))
+        } catch let issue as BackendIssue {
+            configuration = .failure(issue)
+        } catch {
+            configuration = .failure(BackendIssue(code: .previewConfigurationInvalid, message: "预览配置无效"))
+        }
     }
 
     var unexpectedExitHandler: (@Sendable () -> Void)? {
@@ -156,6 +227,11 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
 
     /// 启动当前 .app 自带的后端。仅自动接管可执行路径严格匹配的旧 WCG。
     func startBundledBackend() -> BackendLaunchResult {
+        let settings: BackendLaunchConfiguration
+        switch configuration {
+        case .success(let value): settings = value
+        case .failure(let issue): return .failed(issue)
+        }
         lock.lock()
         if process?.isRunning == true {
             lock.unlock()
@@ -180,7 +256,7 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
             )
         }
 
-        if let listener = inspector.listener(on: 3_210) {
+        if let listener = inspector.listener(on: settings.port) {
             let conflict = BackendConflict(
                 pid: listener.pid,
                 processName: listener.processName,
@@ -203,8 +279,9 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
             )
         }
 
-        let dataRoot = applicationSupport.appendingPathComponent("WCG", isDirectory: true)
-        let cacheRoot = caches.appendingPathComponent("WCG", isDirectory: true)
+        let dataRoot = settings.dataRoot ?? applicationSupport.appendingPathComponent("WCG", isDirectory: true)
+        let cacheRoot = settings.preview ? dataRoot.appendingPathComponent("cache", isDirectory: true)
+            : caches.appendingPathComponent("WCG", isDirectory: true)
         do {
             try fileManager.createDirectory(at: dataRoot, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
@@ -214,7 +291,7 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
             )
         }
 
-        var environment = ProcessInfo.processInfo.environment
+        var environment = settings.isolatedEnvironment(inherited: ProcessInfo.processInfo.environment)
         environment["WECOMCATCH_PROJECT_ROOT"] = resources.path
         environment["WECOMCATCH_RUNTIME_DIR"] = dataRoot.appendingPathComponent("runtime").path
         environment["WECOMCATCH_BUILD_DIR"] = cacheRoot.appendingPathComponent("build").path
@@ -252,7 +329,8 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
 
     /// 健康实例若确实来自当前 App 包，则纳入退出监听和 App 生命周期管理。
     func adoptExistingBackend(pid: Int32) -> Bool {
-        guard let executable = bundledExecutableURL,
+        guard case .success = configuration,
+              let executable = bundledExecutableURL,
               isBundledBackend(pid: pid, executable: executable)
         else { return false }
 
@@ -280,7 +358,12 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
 
     /// 调用前必须使用刚刚展示给用户的冲突快照；PID 变化时拒绝操作。
     func terminateConflictAndRestart(_ conflict: BackendConflict) -> BackendLaunchResult {
-        guard let current = inspector.listener(on: 3_210),
+        let settings: BackendLaunchConfiguration
+        switch configuration {
+        case .success(let value): settings = value
+        case .failure(let issue): return .failed(issue)
+        }
+        guard let current = inspector.listener(on: settings.port),
               current.pid == conflict.pid,
               current.processName == conflict.processName
         else {

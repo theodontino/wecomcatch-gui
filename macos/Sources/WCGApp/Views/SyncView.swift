@@ -47,6 +47,8 @@ struct SyncView: View {
                     description: "请保持 Mac 解锁且不要同时手动调整企微窗口。系统不会发送任何消息。"
                 )
 
+                IdleSyncControlCard()
+
                 scanModeCard
 
                 if let taskLoadError {
@@ -502,6 +504,15 @@ private struct TaskRow: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                }
+                if task.isActive, let target = task.currentTargetTitle, !target.isEmpty {
+                    Text("正在抓取：「\(target)」")
+                        .font(.caption.weight(.medium))
+                }
+                if task.controlsWeComWindow {
+                    Text("同步期间请暂勿手动点击或滚动企业微信窗口")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
                 if let phase = task.phase, !phase.isEmpty {
                     Text(phase)

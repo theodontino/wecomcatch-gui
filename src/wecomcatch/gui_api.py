@@ -40,6 +40,7 @@ from .drafting import (
     save_draft_operation_settings,
 )
 from .error_catalog import error_detail, normalize_error_detail
+from .evidence_browser import register_evidence_routes
 from .exceptions import (
     CATEGORY_LABELS,
     VALID_CATEGORIES,
@@ -112,6 +113,7 @@ from .handoff import (
 )
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
+from .local_files import register_local_file_routes
 from .message_packages import (
     MessagePackageError,
     count_candidate_message_packages,
@@ -125,7 +127,9 @@ from .paths import (
     DATABASE_PATH,
     EXPORTS_DIR,
     GUI_DATABASE_PATH,  # noqa: F401 - isolated tests and compatibility patches use this seam
+    WECOM_LOCAL_DATA_ROOT,
 )
+from .review_workflow import preview_workflow_request_allowed, register_review_workflow_routes
 from .scan_policy import scan_recommendation
 from .semantic_search import answer_search_query, check_embedding_model, clear_index, index_status
 from .summary_service import (
@@ -553,6 +557,11 @@ class DraftFillRequest(BaseModel):
     mappingDecision: str = Field(default="none", pattern="^(none|once|remember)$")
 
 
+class DirectoryMappingRequest(BaseModel):
+    studentId: str = Field(min_length=1, max_length=128)
+    conversationId: str = Field(min_length=1, max_length=256)
+
+
 class DraftLiveMatchRequest(BaseModel):
     conversationIds: list[str] = Field(min_length=1, max_length=100)
     scope: str = Field(default="visible", pattern="^(visible|recent|extended|expanded|auto)$")
@@ -718,6 +727,9 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     del static_directory
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
+    register_evidence_routes(app, lambda: DATABASE_PATH)
+    register_local_file_routes(app, lambda: DATABASE_PATH, lambda: WECOM_LOCAL_DATA_ROOT)
+    register_review_workflow_routes(app, _exclusive_pipeline_operation)
     csrf_token = secrets.token_urlsafe(32)
     configured_port = api_port()
     configured_host = f"127.0.0.1:{configured_port}"
@@ -779,6 +791,20 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 status_code=403,
             )
         if request.method in MUTATING_METHODS:
+            if os.environ.get("WECOMCATCH_PREVIEW") == "1" and not (
+                request.method == "POST"
+                and preview_workflow_request_allowed(request.url.path, source_profile()["id"])
+            ):
+                return JSONResponse(
+                    {
+                        "detail": error_detail(
+                            "preview_read_only",
+                            message="当前为归档副本试用，只允许检索、上下文与本机复核材料导出",
+                            retryable=False,
+                        )
+                    },
+                    status_code=403,
+                )
             if origin != configured_origin:
                 return JSONResponse(
                     {
@@ -823,12 +849,15 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.get("/api/v1/runtime/identity")
     def runtime_identity():
-        return {
+        identity = {
             "service": "wecomcatch-gui",
             "apiVersion": "v1",
             "appVersion": __version__,
             "pid": os.getpid(),
         }
+        if os.environ.get("WECOMCATCH_PREVIEW") == "1":
+            identity["preview"] = True
+        return identity
 
     @app.post("/api/v1/doctor/run")
     def doctor():
@@ -1081,6 +1110,7 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                         allow_explicit_ambiguous=(
                             request.useCurrentSelection and mapping_decision != "none"
                         ),
+                        excluded_conversation_ids=_filtered_conversation_ids(),
                     )
                 except DraftPackageError as error:
                     if (
@@ -1245,6 +1275,33 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
             return _refresh_roster()
         except (sqlite3.Error, RuntimeError, ValueError) as error:
             raise HTTPException(409, _directory_refresh_error_detail(error)) from error
+
+    @app.post("/api/v1/directory/mappings")
+    def save_directory_mapping(request: DirectoryMappingRequest):
+        try:
+            mapping = _prepare_explicit_draft_mapping(
+                request.studentId,
+                request.conversationId,
+            )
+            return save_source_identity_mapping(
+                **mapping,
+                replace_student_conversations=True,
+            )
+        except DraftPackageError as error:
+            raise HTTPException(
+                409,
+                {
+                    "code": error.code,
+                    "message": str(error),
+                    "scope": "item",
+                    "retryable": False,
+                },
+            ) from error
+        except ValueError as error:
+            raise HTTPException(
+                409,
+                error_detail("roster_snapshot_missing", retryable=True),
+            ) from error
 
     @app.post("/api/v1/directory/binding-suggestions/{suggestion_id}/accept")
     def accept_binding_suggestion(suggestion_id: str):

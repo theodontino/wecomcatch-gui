@@ -38,9 +38,9 @@ extension Page {
 
     var sidebarTitle: String {
         switch self {
-        case .overview: return "工作台"
+        case .overview: return "驾驶舱"
         case .pipeline: return "处理流水线"
-        case .conversations: return "会话证据"
+        case .conversations: return "聊天与文件"
         case .handoff: return "中转包"
         case .settings: return "设置"
         default: return label
@@ -49,9 +49,9 @@ extension Page {
 
     var sidebarSystemImage: String {
         switch self {
-        case .overview: return "rectangle.grid.2x2"
+        case .overview: return "gauge.with.dots.needle.33percent"
         case .pipeline: return "flowchart.fill"
-        case .conversations: return "quote.bubble"
+        case .conversations: return "bubble.left.and.text.bubble.right"
         case .handoff: return "shippingbox"
         case .settings: return "gearshape"
         default: return systemImage

@@ -153,6 +153,37 @@ class DraftPackageTest(unittest.TestCase):
                 allow_explicit_ambiguous=True,
             )
 
+    def test_preview_and_fill_ignore_an_excluded_old_mapping(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(gui_database, "GUI_DATABASE_PATH", Path(directory) / "gui.sqlite3"),
+        ):
+            gui_database.initialize_gui_database()
+            with gui_database.connect_gui() as connection:
+                for conversation_id in ("test-current", "test-excluded"):
+                    connection.execute(
+                        """INSERT INTO source_identity_mappings
+                           (source_id, conversation_id, identity_kind, identity_key,
+                            conversation_title, student_id, student_business_id, student_name,
+                            snapshot_version, confirmed_at, status)
+                           VALUES ('test-source', ?, 'conversation', ?, '虚构家长',
+                                   'test-student-1', 'TEST-001', '虚构学生',
+                                   'test-snapshot', '2099-01-02T03:00:00Z', 'valid')""",
+                        (conversation_id, conversation_id),
+                    )
+            excluded = {"test-excluded"}
+            preview = draft_packages.preview_draft_package(
+                build_package(), source_id="test-source", excluded_conversation_ids=excluded
+            )
+            self.assertEqual("ready", preview["items"][0]["status"])
+            self.assertEqual("test-current", preview["items"][0]["conversationId"])
+            draft_packages.assert_draft_student_mapping(
+                "test-student-1",
+                "test-current",
+                source_id="test-source",
+                excluded_conversation_ids=excluded,
+            )
+
     def test_preview_and_mapping_guard_ignore_foreign_source(self):
         with (
             tempfile.TemporaryDirectory() as directory,

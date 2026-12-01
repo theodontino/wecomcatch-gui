@@ -276,24 +276,20 @@ final class APIClient {
                               (200..<300).contains(http.statusCode) else {
                             throw APIError.invalidResponse
                         }
-                        // 逐帧收集行，遇到空行时调用 parseSSEFrame 解析
-                        var frameLines: [String] = []
-                        for try await line in bytes.lines {
+                        // 按原始字节切行（AsyncBytes.lines 会跳过空行，导致 SSE 帧在流期间无法及时触发）
+                        var decoder = SSEByteStreamDecoder(lastEventId: lastEventId)
+                        for try await byte in bytes {
                             if Task.isCancelled { break }
-                            if line.isEmpty {
-                                if let event = Self.parseSSEFrame(frameLines, lastEventId: &lastEventId) {
-                                    continuation.yield(event)
-                                }
-                                frameLines = []
-                            } else {
-                                frameLines.append(line)
-                            }
-                        }
-                        // 流结束时处理最后一个未以空行结尾的帧
-                        if !frameLines.isEmpty {
-                            if let event = Self.parseSSEFrame(frameLines, lastEventId: &lastEventId) {
+                            if let event = decoder.feed(byte) {
+                                lastEventId = decoder.lastEventId
                                 continuation.yield(event)
                             }
+                        }
+                        if !Task.isCancelled, let trailing = decoder.finish() {
+                            lastEventId = decoder.lastEventId
+                            continuation.yield(trailing)
+                        } else {
+                            lastEventId = decoder.lastEventId
                         }
                         // 流正常结束（服务端关闭）— 重置退避后重连
                         backoff = 1.0
@@ -376,6 +372,53 @@ final class APIClient {
         return events
     }
 
+    /// 逐字节增量解析 SSE 流，保留空行（\n\n / \r\n\r\n）作为即时帧分隔符。
+    struct SSEByteStreamDecoder {
+        var lastEventId: Int
+        private var lineBuffer = Data()
+        private var frameLines: [String] = []
+
+        init(lastEventId: Int = 0) {
+            self.lastEventId = lastEventId
+        }
+
+        mutating func feed(_ byte: UInt8) -> ServerEvent? {
+            guard byte == 0x0A else {
+                lineBuffer.append(byte)
+                return nil
+            }
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+            lineBuffer.removeAll(keepingCapacity: true)
+            if line.isEmpty {
+                let event = APIClient.parseSSEFrame(frameLines, lastEventId: &lastEventId)
+                frameLines.removeAll(keepingCapacity: true)
+                return event
+            }
+            frameLines.append(line)
+            return nil
+        }
+
+        mutating func finish() -> ServerEvent? {
+            if !lineBuffer.isEmpty {
+                if lineBuffer.last == 0x0D {
+                    lineBuffer.removeLast()
+                }
+                let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+                lineBuffer.removeAll(keepingCapacity: false)
+                if !line.isEmpty {
+                    frameLines.append(line)
+                }
+            }
+            guard !frameLines.isEmpty else { return nil }
+            let event = APIClient.parseSSEFrame(frameLines, lastEventId: &lastEventId)
+            frameLines.removeAll(keepingCapacity: false)
+            return event
+        }
+    }
+
     // MARK: - 4. 会话、消息与受控草稿
 
     /// GET /api/v1/conversations
@@ -384,6 +427,20 @@ final class APIClient {
             URLQueryItem(name: "limit", value: String(limit)),
             URLQueryItem(name: "offset", value: String(offset)),
         ])
+    }
+
+    /// 分页读取全部本地归档会话。映射器只读本地归档，不扩大企微实时扫描范围。
+    func fetchAllConversations(pageSize: Int = 250) async throws -> [Conversation] {
+        let resolvedPageSize = max(1, min(pageSize, 250))
+        var offset = 0
+        var result: [Conversation] = []
+
+        while true {
+            let page = try await fetchConversations(limit: resolvedPageSize, offset: offset)
+            result.append(contentsOf: page)
+            guard page.count == resolvedPageSize else { return result }
+            offset += page.count
+        }
     }
 
     /// GET /api/v1/conversations/{conversation_id}/messages
@@ -457,7 +514,7 @@ final class APIClient {
         return try await get("api/v1/message-packages", query: query)
     }
 
-    // MARK: - 6. 通讯录 / 花名册（4 个路由）
+    // MARK: - 6. 通讯录 / 花名册（5 个路由）
 
     /// GET /api/v1/directory
     func fetchDirectory(semesterId: String = "", classId: String = "") async throws -> DirectoryResponse {
@@ -480,6 +537,14 @@ final class APIClient {
     /// POST /api/v1/directory/binding-suggestions/{suggestion_id}/accept
     func acceptBindingSuggestion(suggestionId: String) async throws -> BindingAcceptResponse {
         try await post("api/v1/directory/binding-suggestions/\(encoded(suggestionId))/accept")
+    }
+
+    /// 人工确认一个 Student Track 学生与本地归档会话的映射。
+    func saveDirectoryMapping(studentId: String, conversationId: String) async throws -> SourceIdentityMapping {
+        try await post(
+            "api/v1/directory/mappings",
+            body: DirectoryMappingRequest(studentId: studentId, conversationId: conversationId)
+        )
     }
 
     // MARK: - 7. 分诊（12 个路由）
@@ -1151,5 +1216,74 @@ enum APIError: LocalizedError {
                 message: message
             )
         }
+    }
+}
+
+extension APIClient: EvidenceAPIClient {
+    func fetchEvidenceStatus() async throws -> EvidenceArchiveStatus {
+        try await get("api/v1/evidence/status")
+    }
+
+    func fetchEvidencePacket(conversationID: String, filters: EvidenceFilters) async throws -> EvidenceReviewPacket {
+        try await get("api/v1/evidence/conversations/\(encoded(conversationID))/packet", query: [
+            URLQueryItem(name: "query", value: filters.query),
+            URLQueryItem(name: "startDate", value: filters.startDate),
+            URLQueryItem(name: "endDate", value: filters.endDate),
+        ])
+    }
+
+    func fetchEvidenceConversations(
+        filters: EvidenceFilters, limit: Int = 250, offset: Int = 0
+    ) async throws -> EvidenceConversationPage {
+        try await get("api/v1/evidence/conversations", query: evidenceQuery(filters, limit: limit, offset: offset))
+    }
+
+    func fetchEvidenceMessages(
+        conversationID: String, filters: EvidenceFilters, limit: Int = 300, offset: Int = 0
+    ) async throws -> EvidenceMessagePage {
+        try await get("api/v1/evidence/conversations/\(encoded(conversationID))/messages", query: evidenceQuery(filters, limit: limit, offset: offset))
+    }
+
+    private func evidenceQuery(_ filters: EvidenceFilters, limit: Int, offset: Int) -> [URLQueryItem] {
+        var query = [URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "offset", value: String(offset))]
+        if !filters.query.isEmpty { query.append(URLQueryItem(name: "query", value: filters.query)) }
+        if !filters.startDate.isEmpty { query.append(URLQueryItem(name: "startDate", value: filters.startDate)) }
+        if !filters.endDate.isEmpty { query.append(URLQueryItem(name: "endDate", value: filters.endDate)) }
+        return query
+    }
+}
+
+extension APIClient: ReviewWorkflowAPIClient {
+    func fetchReviewCandidates() async throws -> ReviewCandidateList {
+        try await get("api/v1/review-workflow/candidates")
+    }
+
+    func fetchReviewCandidate(id: String) async throws -> ReviewWorkflowCandidate {
+        try await get("api/v1/review-workflow/candidates/\(encoded(id))")
+    }
+
+    func runReviewAction(id: String, action: ReviewWorkflowAction, request: ReviewWorkflowRequest) async throws -> ReviewWorkflowResult {
+        try await post("api/v1/review-workflow/candidates/\(encoded(id))/\(action.rawValue)", body: request)
+    }
+}
+
+extension APIClient: LocalFilesAPIClient {
+    func fetchLocalFiles(
+        query: String = "",
+        category: String = "",
+        limit: Int = 100,
+        offset: Int = 0
+    ) async throws -> LocalFilePage {
+        var items = [
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        if !query.isEmpty { items.append(URLQueryItem(name: "query", value: query)) }
+        if !category.isEmpty { items.append(URLQueryItem(name: "category", value: category)) }
+        return try await get("api/v1/evidence/files", query: items)
+    }
+
+    func fetchLocalFileDetail(fileID: String) async throws -> LocalFileDetail {
+        try await get("api/v1/evidence/files/\(encoded(fileID))")
     }
 }

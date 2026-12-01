@@ -180,15 +180,16 @@ class QuickScanOrchestrationTest(unittest.TestCase):
                 self.assertEqual(stop_after, result["observed_rows"])
                 self.assertEqual(stop_after // 50, len(inspect.call_args_list))
 
-    def test_missing_candidate_identity_never_becomes_stable(self):
+    def test_missing_candidate_identity_below_threshold_never_becomes_stable(self):
         def stable(_items):
             return {"items": [], "reason_codes": [], "changed_count": 0}
 
-        def missing_middle_candidate(payload):
+        def missing_many_candidates(payload):
             candidates = [_candidate(index) for index in range(len(payload["rows"]))]
-            return [candidate for candidate in candidates if candidate["row_index"] != 7]
+            dropped = {5, 6, 7, 8, 9, 10}  # 44/50 = 88% < 90%
+            return [candidate for candidate in candidates if candidate["row_index"] not in dropped]
 
-        patches = self._patch_common(stable, candidate_rows=missing_middle_candidate)
+        patches = self._patch_common(stable, candidate_rows=missing_many_candidates)
         with (
             patches[0],
             patches[1],
@@ -208,12 +209,44 @@ class QuickScanOrchestrationTest(unittest.TestCase):
 
         record.assert_not_called()
 
+    def test_minor_unparseable_row_within_threshold_is_tolerated(self):
+        def stable(_items):
+            return {"items": [], "reason_codes": [], "changed_count": 0}
+
+        def missing_one_special_row(payload):
+            candidates = [_candidate(index) for index in range(len(payload["rows"]))]
+            return [candidate for candidate in candidates if candidate["row_index"] != 7]
+
+        patches = self._patch_common(stable, candidate_rows=missing_one_special_row)
+        partial_native = _payload(50)
+        partial_native[1]["coverage_complete"] = False
+        partial_native[1]["rows"] = [r for r in partial_native[1]["rows"] if r["row_index"] != 7]
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3],
+            patches[4],
+            patches[5],
+            patches[6],
+            patches[7],
+            patches[8],
+            patches[9],
+            patches[10],
+        ):
+            with patch.object(cli, "inspect_conversation_scan", return_value=partial_native):
+                result = cli._run_quick_sidebar_scan({"application_names": ["WeCom"]})
+
+        self.assertEqual("stable_tail", result["stop_reason"])
+        self.assertEqual(49, result["observed_rows"])
+
     def test_incomplete_prefix_never_records_observations(self):
         patches = self._patch_common(
             lambda _items: {"items": [], "reason_codes": [], "changed_count": 0}
         )
         incomplete = _payload(50)
         incomplete[1]["coverage_complete"] = False
+        incomplete[1]["rows"] = [{"row_index": index} for index in range(40)]  # 80% < 90%
         with (
             patches[0],
             patches[1],

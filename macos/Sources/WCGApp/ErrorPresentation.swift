@@ -81,6 +81,31 @@ enum ErrorPresentation {
     }
 
     private static let known: [String: ErrorGuidance] = [
+        "approval_required": ErrorGuidance(
+            summary: "当前证据还未确认。",
+            cause: "本次发布需要教师确认相同的证据版本。",
+            recovery: "先查看消息来源与时间，预演证据确认，再明确执行确认。"
+        ),
+        "evidence_changed": ErrorGuidance(
+            summary: "来源证据已变化。",
+            cause: "本次计划或确认记录不再对应当前消息版本。",
+            recovery: "刷新复核区，重新阅读并确认当前证据，再预演发布。"
+        ),
+        "confirmation_required": ErrorGuidance(
+            summary: "尚未明确确认本次操作。",
+            cause: "操作需要与目标候选匹配的确认语义。",
+            recovery: "核对计划中的目标、来源和证据，再勾选确认并执行。"
+        ),
+        "package_conflict": ErrorGuidance(
+            summary: "已有不可变中转包发生冲突。",
+            cause: "原包内容或完成标记与当前证据不一致；原包已保留。",
+            recovery: "停止重复发布，核对已有包和证据；需要修订时走既有修订确认流程。"
+        ),
+        "preview_read_only": ErrorGuidance(
+            summary: "本次操作不在试用范围内。",
+            cause: "试用版只允许归档读取与指定合成候选的复核写入。",
+            recovery: "在逐项复核区选择合成演练候选；真实采集和其他写操作需另行授权。"
+        ),
         "accessibility_permission_required": ErrorGuidance(
             summary: "缺少 macOS 辅助功能权限。",
             cause: "当前 WCG App 未被系统允许控制企业微信窗口。",

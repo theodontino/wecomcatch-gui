@@ -44,6 +44,16 @@ STUDENT_TRACK_EXCHANGE_ROOT = _path_from_env(
     "WECOMCATCH_ST_EXCHANGE_ROOT",
     Path.home() / "Library" / "Application Support" / "WCC Student Track Exchange",
 )
+WECOM_LOCAL_DATA_ROOT = _path_from_env(
+    "WECOMCATCH_WECOM_DATA_ROOT",
+    Path.home()
+    / "Library"
+    / "Containers"
+    / "com.tencent.WeWorkMac"
+    / "Data"
+    / "Documents"
+    / "Profiles",
+)
 
 
 def ensure_layout() -> None:

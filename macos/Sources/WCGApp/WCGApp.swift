@@ -41,16 +41,29 @@ struct WCGApp: App {
         // Dock 角标：显示待处理分诊项数
         .commands {
             CommandGroup(replacing: .sidebar) {
-                Button("工作台") { appModel.currentPage = .overview }
+                Button("驾驶舱") { appModel.currentPage = .overview }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("处理流水线") { appModel.currentPage = .pipeline }
+                Button("聊天与文件") { appModel.currentPage = .conversations }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("会话证据") { appModel.currentPage = .conversations }
+                Button("同步与日志") { appModel.currentPage = .sync }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("中转包") { appModel.currentPage = .handoff }
+                Button("处理流水线") { appModel.currentPage = .pipeline }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("设置") { appModel.currentPage = .settings }
+                Button("中转包") { appModel.currentPage = .handoff }
                     .keyboardShortcut("5", modifiers: .command)
+                Button("设置") { appModel.currentPage = .settings }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu("控制") {
+                Button("立即同步") {
+                    Task { await appModel.startRecommendedSync() }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Button("一键急停") {
+                    Task { await appModel.idleSync.emergencyStop() }
+                }
+                .keyboardShortcut(".", modifiers: [.command, .shift])
             }
             CommandMenu("主题") {
                 Button("跟随系统") { theme = "system" }
@@ -59,20 +72,42 @@ struct WCGApp: App {
             }
         }
 
-        // 菜单栏常驻：显示后端状态与快捷操作
+        // 菜单栏常驻：显示后端状态、当前抓取对象与勿动提示
         MenuBarExtra {
             MenuBarView()
                 .environment(appModel)
                 .environment(\.locale, Locale(identifier: "zh_CN"))
         } label: {
-            Label {
-                Text("WCG")
-            } icon: {
-                Image(systemName: appModel.backendStatus == .running ? "tray.full.fill" : "tray")
+            HStack(spacing: 5) {
+                Image(systemName: menuBarSystemImage)
                     .symbolRenderingMode(.hierarchical)
+                if let text = menuBarStatusText {
+                    Text(text)
+                        .font(.caption.monospacedDigit())
+                }
             }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private var menuBarSystemImage: String {
+        if appModel.idleSync.phase == .syncing || appModel.globalActivity != nil {
+            return "arrow.triangle.2.circlepath.circle.fill"
+        }
+        return appModel.backendStatus == .running ? "tray.full.fill" : "tray"
+    }
+
+    private var menuBarStatusText: String? {
+        guard let activity = appModel.globalActivity else { return nil }
+        let pctSuffix = activity.progress.map { " \(Int(min(1, max(0, $0)) * 100))%" } ?? ""
+        if let target = activity.targetTitle, !target.isEmpty {
+            let shortTarget = target.count > 8 ? String(target.prefix(8)) + "…" : target
+            let head = "抓取 \(shortTarget)\(pctSuffix)"
+            return activity.controlsWeCom ? "\(head) · 勿动企微" : head
+        }
+        return activity.controlsWeCom
+            ? "\(activity.title)\(pctSuffix) · 勿动企微"
+            : "\(activity.title)\(pctSuffix)"
     }
 
     private var colorScheme: ColorScheme? {

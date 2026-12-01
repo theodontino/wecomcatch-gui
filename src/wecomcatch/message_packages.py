@@ -33,8 +33,12 @@ class MessagePackageError(ValueError):
 
 
 @contextmanager
-def _connect_archive():
-    connection = sqlite3.connect(DATABASE_PATH)
+def _connect_archive(*, read_only: bool = False):
+    connection = (
+        sqlite3.connect(DATABASE_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+        if read_only
+        else sqlite3.connect(DATABASE_PATH)
+    )
     connection.row_factory = sqlite3.Row
     try:
         yield connection
@@ -196,6 +200,7 @@ def load_archived_message_package(
     conversation_id: str,
     *,
     source_id: str = "",
+    read_only: bool = False,
 ) -> dict:
     """Rebuild one previously saved package for an explicit user retry."""
     normalized_ids = list(dict.fromkeys(str(item) for item in message_ids if item))
@@ -204,7 +209,7 @@ def load_archived_message_package(
             "source_messages_unavailable", "message package has no source messages"
         )
     placeholders = ",".join("?" for _item in normalized_ids)
-    with _connect_archive() as connection:
+    with _connect_archive(read_only=read_only) as connection:
         rows = connection.execute(
             f"""SELECT m.rowid AS source_watermark, m.id, m.conversation_id,
                        m.sent_at, m.time_context, m.sender,

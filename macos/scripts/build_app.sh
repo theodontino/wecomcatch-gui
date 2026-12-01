@@ -23,6 +23,22 @@ else
 fi
 PYINSTALLER="${WCG_PYINSTALLER:-$REPO_ROOT/build/venv/bin/pyinstaller}"
 NATIVE_HELPER_BUILD_DIR="$BUILD_ROOT/native-helpers"
+BUNDLE_IDENTIFIER="local.wecomcatch.wcg"
+PREVIEW_DATA_ROOT="${WCG_PREVIEW_DATA_ROOT:-}"
+PREVIEW_PORT="${WCG_PREVIEW_PORT:-3337}"
+PREVIEW_WORKFLOW="${WCG_PREVIEW_SYNTHETIC_WORKFLOW:-0}"
+if [[ "$PREVIEW_WORKFLOW" == "1" && -z "$PREVIEW_DATA_ROOT" ]]; then
+    echo "synthetic workflow requires the isolated preview data root" >&2
+    exit 2
+fi
+if [[ -n "$PREVIEW_DATA_ROOT" ]]; then
+    if [[ "$PREVIEW_DATA_ROOT" != /* || ! "$PREVIEW_PORT" =~ ^[0-9]+$ ]] ||
+        (( PREVIEW_PORT < 1024 || PREVIEW_PORT > 65535 || PREVIEW_PORT == 3210 )); then
+        echo "preview requires an absolute data root and an isolated loopback port" >&2
+        exit 2
+    fi
+    BUNDLE_IDENTIFIER="local.wecomcatch.wcg.preview.office"
+fi
 
 if [[ -z "$APP_VERSION" || -z "$MARKETING_VERSION" ]]; then
     echo "could not determine WCG version from pyproject.toml" >&2
@@ -94,9 +110,14 @@ swift build \
     -c release \
     -Xswiftc -warnings-as-errors
 
-EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -path '*/release/WCGApp' -perm -111 -print -quit)"
+EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -ipath '*/release/WCGApp' -perm -111 -print -quit)"
+AGENT_EXECUTABLE="$(find "$BUILD_ROOT/swift-build" -type f -ipath '*/release/WCGAgentCLI' -perm -111 -print -quit)"
 if [[ ! -x "$EXECUTABLE" ]]; then
     echo "Swift release executable was not produced" >&2
+    exit 1
+fi
+if [[ ! -x "$AGENT_EXECUTABLE" ]]; then
+    echo "Swift agent executable was not produced" >&2
     exit 1
 fi
 
@@ -113,8 +134,14 @@ mkdir -p \
     "$OUTPUT_APP/Contents/Library/Helpers"
 cp "$EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/WCGApp"
 chmod +x "$OUTPUT_APP/Contents/MacOS/WCGApp"
+cp "$AGENT_EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/wcg-agent"
+chmod +x "$OUTPUT_APP/Contents/MacOS/wcg-agent"
 cp -R "$BUILD_ROOT/backend-dist/WCGBackend" "$OUTPUT_APP/Contents/Resources/Backend"
 cp "$REPO_ROOT/config.example.json" "$OUTPUT_APP/Contents/Resources/config.example.json"
+mkdir -p "$OUTPUT_APP/Contents/Resources/docs"
+cp -R "$REPO_ROOT/docs/contracts" "$OUTPUT_APP/Contents/Resources/docs/contracts"
+mkdir -p "$OUTPUT_APP/Contents/Resources/AgentSkill"
+cp "$REPO_ROOT/skills/wcg-local-evidence/SKILL.md" "$OUTPUT_APP/Contents/Resources/AgentSkill/SKILL.md"
 cp -R "$REPO_ROOT/native" "$OUTPUT_APP/Contents/Resources/native"
 cp "$NATIVE_HELPER_BUILD_DIR"/* "$OUTPUT_APP/Contents/Library/Helpers/"
 
@@ -128,7 +155,7 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>WCGApp</string>
     <key>CFBundleIdentifier</key>
-    <string>local.wecomcatch.wcg</string>
+    <string>$BUNDLE_IDENTIFIER</string>
     <key>CFBundleName</key>
     <string>WCG</string>
     <key>CFBundlePackageType</key>
@@ -149,12 +176,23 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+if [[ -n "$PREVIEW_DATA_ROOT" ]]; then
+    /usr/libexec/PlistBuddy -c "Add :WCGPreviewMode bool true" "$OUTPUT_APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :WCGPreviewDataRoot string $PREVIEW_DATA_ROOT" "$OUTPUT_APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :WCGPreviewPort integer $PREVIEW_PORT" "$OUTPUT_APP/Contents/Info.plist"
+    if [[ "$PREVIEW_WORKFLOW" == "1" ]]; then
+        /usr/libexec/PlistBuddy -c "Add :WCGPreviewSyntheticWorkflow bool true" "$OUTPUT_APP/Contents/Info.plist"
+    fi
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName WCG Office Preview" "$OUTPUT_APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName WCG Office Preview" "$OUTPUT_APP/Contents/Info.plist"
+fi
+
 for helper in "$OUTPUT_APP"/Contents/Library/Helpers/*; do
     helper_name="$(basename "$helper")"
     codesign \
         --force \
         --sign "$IDENTITY" \
-        --identifier "local.wecomcatch.wcg.helper.$helper_name" \
+        --identifier "$BUNDLE_IDENTIFIER.helper.$helper_name" \
         "$helper"
 done
 
@@ -178,7 +216,7 @@ for helper_name in axdump axnavigate axscrollmessages axvisiblemessages axdraft;
     helper_identifier="$(
         codesign -dvv "$helper_path" 2>&1 | sed -n 's/^Identifier=//p'
     )"
-    expected_identifier="local.wecomcatch.wcg.helper.$helper_name"
+    expected_identifier="$BUNDLE_IDENTIFIER.helper.$helper_name"
     if [[ "$helper_identifier" != "$expected_identifier" ]]; then
         echo "unexpected helper identifier for $helper_name: $helper_identifier" >&2
         exit 1

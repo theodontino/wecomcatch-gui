@@ -20,6 +20,8 @@ WCG 0.8 不依赖 Student Track 1.4 或尚未建立的 Communication Policy API�
 本地复核仍应工作。handoff v1 保持不变，并继续支持证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 
+当前 **0.8.0** 提供“处理流水线 → 逐项证据复核与中转”与独立 `bin/wcg-agent` 入口：候选列表/详情只读，confirm/publish/recover 默认预演，明确执行后才保存本机审批、发布不可变本地包或修复未完成的本地包写入。重复确认保留首次时间，重复发布不增加包；恢复不重试 ST 消费。`accepted + pending_review` 仍须 ST 教师复核。此处不声明 release、GUI 验收完成或真实 ST 消费已验证；操作方法见 [Agent 证据流程](docs/AGENT_EVIDENCE_WORKFLOW.md)。
+
 WCL（WeComCatch Legacy）是独立保留的历史版本，只维护其既有 OpenClaw 相关能力；WCG 不再记录或扩展该能力。
 
 它不会破解企业微信数据库、下载附件、注入进程或自动发送消息。
@@ -45,7 +47,11 @@ WCG 每条草稿填入前先读取当前前 50 个会话并重新定位；明确
 Student Track 可以把教师已批准的个人反馈导出为
 `student-track.wecom-draft-package.v1` JSON。WCG 只在当前页面内校验该文件，
 用已确认的学生—会话映射形成逐条草稿队列，再复用 `draft-fill-v1`；导入、预览和
-填入均不代表消息已经发送。该动作契约独立于 WCG → Student Track 的 handoff v1。
+填入均不代表消息已经发送。缺少或存在多个映射时，可从草稿卡片打开专用会话映射器：
+它分页读取全部本地归档，支持按学生姓名、业务编号、会话标题和副标题搜索，并要求教师
+明确选择后才保存。保存映射本身不需要启用草稿填入，也不会操作企微；若
+`draft-fill-v1` 已启用，保存后才进入既有的实时定位与空输入框校验。该动作契约独立于
+WCG → Student Track 的 handoff v1。
 
 切换已有会话会改变已读状态。用户可在“设置与隐私”单独授权并启用
 `restore-unread-v1`：全表扫描记录未读提示后，WCG 只对本轮实际尝试归档、原本未读的
