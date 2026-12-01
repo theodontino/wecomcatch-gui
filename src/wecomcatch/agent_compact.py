@@ -229,6 +229,8 @@ def format_compact(command: str, data: dict) -> str:
             body = (msg.get("content") or "").replace("\n", " ")[:80]
             lines.append(f"[{when}] {item.get('matchStatus')}{file_part} | {body}")
         return "\n".join(lines)
+    if command == "file-stage":
+        return f"{data.get('fileId')} | {data.get('cloneMode')} | {data.get('stagedPath')}"
     if command == "doctor":
         lines = [f"overall={data.get('overallStatus')} observedAt={data.get('observedAt') or ''}"]
         for chk in data.get("checks") or []:

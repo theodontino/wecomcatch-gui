@@ -323,3 +323,47 @@ class LocalFileExportTest(unittest.TestCase):
                 ("/api/v1/conversations/conv-alpha/draft", {"text": "虚构草稿正文"}),
                 posted[-1],
             )
+
+    def test_image_cache_time_window_inference_and_zero_space_file_staging(self):
+        # 1. Caches/Images 图片与群内 [attachment:image] 按 ±5 分钟时间窗弱关联
+        img_dir = self.wecom_root / "synthetic-account" / "Caches" / "Images" / "2026-09"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img_file = img_dir / "img_midterm_001.jpg"
+        img_file.write_bytes(b"fake-jpg-bytes")
+        import os
+
+        ts = 1789002060.0  # 2026-09-10 09:01 附近或设与已有 [attachment:image] 同步
+        with patch.object(database, "DATABASE_PATH", self.archive_path):
+            pass
+        # 给 img_file 设置与 m1 (2026-09-10T09:00:00+08:00) 同一分钟，并在归档插入一条图片附件消息
+        import sqlite3
+
+        with sqlite3.connect(self.archive_path) as db:
+            db.execute(
+                "INSERT INTO messages (id,conversation_id,content,sent_at,time_context,direction,sequence_order,message_type,created_at) "
+                "VALUES ('m-img-att','conv-alpha','[attachment:image]','2026-09-10T09:00:30+08:00','2026-09-10 09:00','incoming',99,'image','2026-09-10')"
+            )
+            ts = 1789002060.0  # 随便，改用 fromisoformat 精确求 2026-09-10T09:01:00+08:00
+        from datetime import datetime
+
+        exact_ts = datetime.fromisoformat("2026-09-10T09:01:00+08:00").timestamp()
+        os.utime(img_file, (exact_ts, exact_ts))
+
+        listed = self.client.get("/api/v1/evidence/files", params={"category": "image"}).json()
+        self.assertEqual(listed["total"], 1)
+        item = listed["items"][0]
+        self.assertEqual(item["matchStatus"], "ambiguous")
+        self.assertEqual(item["chatMatches"][0]["matchConfidence"], "time_window_inferred")
+
+        # 2. POST stage + CLI file-stage --compact 把受保护文件零空间克隆至 exports/agent-staged
+        file_id = item["file"]["id"]
+        csrf = self.client.get("/api/v1/security/csrf").json()["token"]
+        staged = self.client.post(
+            f"/api/v1/evidence/files/{file_id}/stage",
+            headers={"Origin": "http://127.0.0.1:3210", "X-CSRF-Token": csrf},
+        )
+        self.assertEqual(staged.status_code, 200, staged.text)
+        data = staged.json()
+        self.assertTrue(data["zeroExtraWeComDownload"])
+        self.assertTrue(Path(data["stagedPath"]).exists())
+        self.assertIn("agent-staged", data["stagedPath"])

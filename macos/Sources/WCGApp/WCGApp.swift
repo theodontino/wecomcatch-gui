@@ -70,6 +70,14 @@ struct WCGApp: App {
                 Divider()
 
                 Toggle("顶部灵动岛提示", isOn: $islandOverlay.enabled)
+
+                Button("复制最新 Agent 技能") {
+                    if AgentSkillClipboard.copyLatestSkill() {
+                        appModel.notify("已复制最新 Agent 技能到剪贴板，去聊天框 ⌘V 粘贴即可")
+                    } else {
+                        appModel.notify("未能读取内置 Agent 技能说明书")
+                    }
+                }
             }
             CommandMenu("主题") {
                 Button("跟随系统") { theme = "system" }

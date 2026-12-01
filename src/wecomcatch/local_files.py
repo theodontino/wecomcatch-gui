@@ -20,6 +20,7 @@ from .evidence_browser import (
     _read_archive,
     _validate_dates,
 )
+from .local_file_stage import stage_local_file
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 _IGNORED_SUFFIXES = {".tmp", ".part", ".downloading", ".crdownload"}
@@ -91,12 +92,15 @@ def _scan_roots(root: Path) -> tuple[list[Path], Optional[str]]:
         return [], "permission_denied"
     except OSError:
         return [], "unavailable"
-    profile_file_dirs = [
-        entry / "Caches" / "Files"
-        for entry in entries
-        if entry.is_dir() and (entry / "Caches" / "Files").is_dir()
-    ]
-    return (profile_file_dirs if profile_file_dirs else [root]), None
+    profile_dirs = []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        for sub in ("Files", "Images"):
+            candidate = entry / "Caches" / sub
+            if candidate.is_dir():
+                profile_dirs.append(candidate)
+    return (profile_dirs if profile_dirs else [root]), None
 
 
 def scan_local_wecom_files(root: Path) -> dict:
@@ -210,6 +214,26 @@ def _match_record_against_messages(record: dict, messages: list[dict]) -> tuple[
             {key: value for key, value in msg.items() if not key.startswith("_")}
             | {"timeDeltaSeconds": delta}
         )
+    if not matches and record.get("category") == "image":
+        # 画像素/缓存图片往往不在正文里写文件名，按 ±5 分钟附件时间窗补充弱关联提示。
+        for msg in messages:
+            is_att = msg.get("messageType") != "text" or "[attachment:" in (
+                msg.get("content") or ""
+            )
+            if not is_att:
+                continue
+            sent_dt = _parse_iso(msg["sentAt"])
+            if not sent_dt:
+                continue
+            delta = int(abs((file_time - sent_dt).total_seconds()))
+            if delta <= 300:
+                matches.append(
+                    {key: value for key, value in msg.items() if not key.startswith("_")}
+                    | {"timeDeltaSeconds": delta, "matchConfidence": "time_window_inferred"}
+                )
+        if matches:
+            matches.sort(key=lambda item: item["timeDeltaSeconds"])
+            return "ambiguous", matches[:20]
     if not matches:
         return "unmatched_local_only", []
     matches.sort(
@@ -443,6 +467,19 @@ class LocalFileService:
             "archiveAvailable": archive_available,
         }
 
+    def stage_file(self, file_id: str) -> dict:
+        scan = scan_local_wecom_files(self.wecom_root())
+        if not scan["accessible"]:
+            raise _error(503, "evidence_local_files_unavailable", "本地企微文件目录不可访问")
+        target = next((item for item in scan["files"] if item["id"] == file_id), None)
+        if target is None:
+            raise _error(404, "evidence_file_not_found", "未找到该本地企微文件")
+        exports_dir = self.archive_path().parent / "exports"
+        try:
+            return stage_local_file(target, exports_dir)
+        except OSError as error:
+            raise _error(500, "evidence_file_stage_failed", "无法克隆该本地企微文件") from error
+
     def conversation_files(
         self,
         conversation_id: str,
@@ -546,4 +583,5 @@ def register_local_file_routes(
     service = LocalFileService(archive_path, wecom_root)
     app.get("/api/v1/evidence/files")(service.list_files)
     app.get("/api/v1/evidence/files/{file_id}")(service.file_detail)
+    app.post("/api/v1/evidence/files/{file_id}/stage")(service.stage_file)
     app.get("/api/v1/evidence/conversations/{conversation_id}/files")(service.conversation_files)

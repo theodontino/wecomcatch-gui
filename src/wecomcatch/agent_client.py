@@ -32,7 +32,7 @@ _ALLOWED = re.compile(
 
 _POST_ALLOWED = re.compile(
     r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
-    r"doctor/run|tasks/sync-start|tasks/[^/]+/stop|conversations/[^/]+/draft)$"
+    r"doctor/run|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|conversations/[^/]+/draft)$"
 )
 _WRITE_COMMANDS = {"confirm", "publish", "recover"}
 _ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill"}
@@ -296,6 +296,11 @@ class AgentClient:
         elif command == "doctor":
             self.verify_identity()
             return self._post("/api/v1/doctor/run", {}, timeout=45)
+        elif command == "file-stage" and conversation_id:
+            if conversation_id in {".", ".."}:
+                raise AgentError("agent_invalid_arguments", "A file ID is required.")
+            self.verify_identity()
+            return self._post(f"/api/v1/evidence/files/{quote(conversation_id, safe='')}/stage", {})
         elif command == "search":
             path = "/api/v1/evidence/conversations"
         elif command == "files":
@@ -333,6 +338,7 @@ def capabilities() -> dict:
             "packet",
             "files",
             "file",
+            "file-stage",
             "conversation-files",
             "sync-start",
             "sync-stop",
@@ -379,6 +385,7 @@ def capabilities() -> dict:
             "packet",
             "files",
             "file",
+            "file-stage",
             "conversation-files",
             "review-list",
             "review",
@@ -457,6 +464,11 @@ def _parser():
     file_cmd.add_argument("file_id")
     file_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
     file_cmd.add_argument("--redact", action="store_true", dest="sub_redact")
+    stage_cmd = commands.add_parser(
+        "file-stage", help="APFS zero-space clone a cached WeCom file into readable exports dir"
+    )
+    stage_cmd.add_argument("file_id")
+    stage_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
     sync_start_cmd = commands.add_parser(
         "sync-start", help="Plan or start a guarded WeCom sidebar sync (dry run by default)"
     )
@@ -590,6 +602,7 @@ def main(argv=None) -> int:
             "packet",
             "files",
             "file",
+            "file-stage",
             "conversation-files",
         }
         if use_compact and args.command not in read_only_compact:
@@ -637,6 +650,8 @@ def main(argv=None) -> int:
             data = client.request("files", **params)
         elif args.command == "file":
             data = client.request("file", args.file_id)
+        elif args.command == "file-stage":
+            data = client.request("file-stage", args.file_id)
         elif args.command == "messages":
             cids = args.conversation_id
             if len(cids) == 1 and args.tail <= 0 and not use_compact:

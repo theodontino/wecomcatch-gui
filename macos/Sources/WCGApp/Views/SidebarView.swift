@@ -108,13 +108,25 @@ struct MenuBarView: View {
                 Text(idleSync.phase.label)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Button(role: .destructive) {
-                    Task { await idleSync.emergencyStop() }
-                } label: {
-                    Label("一键急停", systemImage: "stop.circle.fill")
+                HStack(spacing: 6) {
+                    Button(role: .destructive) {
+                        Task { await idleSync.emergencyStop() }
+                    } label: {
+                        Label("一键急停", systemImage: "stop.circle.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        if AgentSkillClipboard.copyLatestSkill() {
+                            appModel.notify("已复制最新 Agent 技能到剪贴板，去聊天框 ⌘V 粘贴即可")
+                        }
+                    } label: {
+                        Label("复制技能", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
 
             // 概览摘要（后端在线时显示）

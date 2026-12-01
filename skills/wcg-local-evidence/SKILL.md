@@ -16,9 +16,10 @@ bin/wcg-agent --port 3210 search --query 'Synthetic chemistry' --start-date 2026
 bin/wcg-agent --port 3210 messages synthetic-conversation --start-date 2026-01-01 --tail 50 --compact
 bin/wcg-agent --port 3210 messages conv-a conv-b --start-date 2026-01-01 --compact
 bin/wcg-agent --port 3210 packet synthetic-conversation --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31
-bin/wcg-agent --port 3210 files --query 'Synthetic report' --category document --limit 100 --offset 0
-bin/wcg-agent --port 3210 file file:0123456789abcdef
-bin/wcg-agent --port 3210 conversation-files synthetic-conversation --start-date 2026-01-01 --end-date 2026-01-31
+bin/wcg-agent --port 3210 files --query 'Synthetic report' --category document --limit 100 --offset 0 --compact
+bin/wcg-agent --port 3210 file file:0123456789abcdef --compact
+bin/wcg-agent --port 3210 file-stage file:0123456789abcdef --compact
+bin/wcg-agent --port 3210 conversation-files synthetic-conversation --start-date 2026-01-01 --end-date 2026-01-31 --compact
 bin/wcg-agent --port 3210 sync-start --mode quick
 bin/wcg-agent --port 3210 draft-fill synthetic-conversation
 bin/wcg-agent review-list

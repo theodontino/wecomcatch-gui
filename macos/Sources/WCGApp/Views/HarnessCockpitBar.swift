@@ -37,6 +37,19 @@ struct HarnessCockpitBar: View {
 
                 HStack(spacing: 8) {
                     Button {
+                        if AgentSkillClipboard.copyLatestSkill() {
+                            appModel.notify("已复制最新 Agent 技能到剪贴板，去聊天框 ⌘V 粘贴即可")
+                        } else {
+                            appModel.notify("未能读取内置 Agent 技能说明书")
+                        }
+                    } label: {
+                        Label("复制技能", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("把最新版 WCG Agent 技能提示词复制到剪贴板，直接贴给 WorkBuddy 等助手")
+
+                    Button {
                         appModel.currentPage = .sync
                     } label: {
                         Label("同步日志", systemImage: "arrow.triangle.2.circlepath")
