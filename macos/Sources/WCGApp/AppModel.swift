@@ -499,6 +499,7 @@ final class AppModel {
         // 终态事件是刷新概览指标的明确触发点；不使用固定轮询，且只补一
         // 次后端快照，确保跨页任务结果能及时反映到概览和异常计数。
         if !task.isActive {
+            idleSync.notifyTaskFinished(taskId: task.id, isSyncTask: task.command == "sync-start")
             Task { @MainActor [weak self] in
                 do {
                     try await self?.refreshDashboard()
@@ -518,6 +519,7 @@ private struct ActiveTaskFreshnessSnapshot: Equatable {
     let id: String
     let status: String
     let phase: String?
+    let currentTargetTitle: String?
     let progress: Int?
     let completedCount: Int?
     let failedCount: Int?
@@ -533,6 +535,7 @@ private struct ActiveTaskFreshnessSnapshot: Equatable {
         id = task.id
         status = task.status
         phase = task.phase
+        currentTargetTitle = task.currentTargetTitle
         progress = task.progress
         completedCount = task.completedCount
         failedCount = task.failedCount

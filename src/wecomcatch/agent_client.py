@@ -18,6 +18,7 @@ from urllib.request import (
 )
 
 from . import __version__
+from .agent_compact import fetch_messages_command, format_compact
 
 SERVICE = "wecomcatch-gui"
 API_VERSION = "v1"
@@ -376,17 +377,28 @@ def _parser():
     parser.add_argument(
         "--port", type=int, default=3210, help="Loopback backend port (default: 3210)"
     )
+    parser.add_argument(
+        "--compact", action="store_true", help="Compact SHA256-free text output for read commands"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("capabilities", help="Offline capability description")
-    commands.add_parser("status", help="Actual unfiltered archive counts and freshness")
-    commands.add_parser("sync-status", help="Read-only sync recommendation and baseline freshness")
+    for read_name, read_help in (
+        ("status", "Actual unfiltered archive counts and freshness"),
+        ("sync-status", "Read-only sync recommendation and baseline freshness"),
+    ):
+        sub = commands.add_parser(read_name, help=read_help)
+        sub.add_argument("--compact", action="store_true", dest="sub_compact")
     for name in ("search", "messages", "packet", "conversation-files"):
         command = commands.add_parser(name)
-        if name != "search":
+        if name == "messages":
+            command.add_argument("conversation_id", nargs="+")
+            command.add_argument("--tail", type=int, default=0)
+        elif name != "search":
             command.add_argument("conversation_id")
         command.add_argument("--query", default="")
         command.add_argument("--start-date", default="")
         command.add_argument("--end-date", default="")
+        command.add_argument("--compact", action="store_true", dest="sub_compact")
         if name in {"search", "messages"}:
             command.add_argument("--limit", type=int, default=250 if name == "search" else 300)
             command.add_argument("--offset", type=int, default=0)
@@ -401,10 +413,12 @@ def _parser():
     files_cmd.add_argument("--end-date", default="")
     files_cmd.add_argument("--limit", type=int, default=100)
     files_cmd.add_argument("--offset", type=int, default=0)
+    files_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
     file_cmd = commands.add_parser(
         "file", help="Inspect one local WeCom file and its matched chat positions with context"
     )
     file_cmd.add_argument("file_id")
+    file_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
     sync_start_cmd = commands.add_parser(
         "sync-start", help="Plan or start a guarded WeCom sidebar sync (dry run by default)"
     )
@@ -522,6 +536,21 @@ def _action_apply_body(command: str, target: str) -> dict:
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
+        use_compact = bool(getattr(args, "compact", False) or getattr(args, "sub_compact", False))
+        read_only_compact = {
+            "status",
+            "sync-status",
+            "search",
+            "messages",
+            "packet",
+            "files",
+            "file",
+            "conversation-files",
+        }
+        if use_compact and args.command not in read_only_compact:
+            raise AgentError(
+                "agent_invalid_arguments", "--compact is only supported on read commands."
+            )
         client = AgentClient(args.port)
         if args.command == "capabilities":
             data = capabilities()
@@ -561,6 +590,36 @@ def main(argv=None) -> int:
             data = client.request("files", **params)
         elif args.command == "file":
             data = client.request("file", args.file_id)
+        elif args.command == "messages":
+            cids = args.conversation_id
+            if len(cids) == 1 and args.tail <= 0 and not use_compact:
+                data = client.request(
+                    "messages",
+                    cids[0],
+                    query=args.query,
+                    startDate=args.start_date,
+                    endDate=args.end_date,
+                    limit=args.limit,
+                    offset=args.offset,
+                )
+            else:
+                if args.tail < 0:
+                    raise AgentError("agent_invalid_arguments", "--tail must be non-negative.")
+                for cid in cids:
+                    if not cid or cid in {".", ".."}:
+                        raise AgentError(
+                            "agent_invalid_arguments", "A conversation ID is required."
+                        )
+                data = fetch_messages_command(
+                    client,
+                    cids,
+                    query=args.query,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    limit=args.limit,
+                    offset=args.offset,
+                    tail=args.tail,
+                )
         else:
             params = {}
             if args.command not in {"status", "sync-status"}:
@@ -569,9 +628,12 @@ def main(argv=None) -> int:
                     "startDate": args.start_date,
                     "endDate": args.end_date,
                 }
-                if args.command in {"search", "messages"}:
+                if args.command == "search":
                     params.update(limit=args.limit, offset=args.offset)
             data = client.request(args.command, getattr(args, "conversation_id", ""), **params)
+        if use_compact:
+            print(format_compact(args.command, data))
+            return 0
         result, code = {"ok": True, "data": data}, 0
     except AgentError as error:
         result, code = {"ok": False, "error": error.as_dict()}, 2

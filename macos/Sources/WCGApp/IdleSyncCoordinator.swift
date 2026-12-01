@@ -163,11 +163,20 @@ final class IdleSyncCoordinator {
         monitorTask = nil
     }
 
-    func notifyTaskFinished(taskId: String) {
-        guard activeAutoTaskID == taskId else { return }
-        activeAutoTaskID = nil
-        if enabled && phase == .syncing {
-            phase = .coolingDown
+    func notifyTaskFinished(taskId: String, isSyncTask: Bool = false, now: Date = Date()) {
+        if activeAutoTaskID == taskId {
+            activeAutoTaskID = nil
+            lastTriggeredAt = now
+            if enabled {
+                phase = .coolingDown
+            }
+            return
+        }
+        if isSyncTask {
+            lastTriggeredAt = now
+            if enabled && phase == .userActive {
+                phase = .coolingDown
+            }
         }
     }
 
@@ -205,6 +214,7 @@ final class IdleSyncCoordinator {
         if let autoTaskID = activeAutoTaskID {
             if locked || idle < yieldIdleCutoff {
                 activeAutoTaskID = nil
+                lastTriggeredAt = now
                 lastYieldedAt = now
                 phase = locked ? .screenLocked : .yieldedToUser
                 do {
@@ -227,6 +237,7 @@ final class IdleSyncCoordinator {
             return
         }
         if driver.hasActiveBlockingTask() {
+            lastTriggeredAt = now
             phase = .userActive
             return
         }
@@ -266,12 +277,16 @@ final class AppIdleSyncDriver: IdleSyncTaskDriver {
 
     func startQuickSync() async throws -> TaskInfo {
         guard let appModel else { throw URLError(.cancelled) }
-        return try await appModel.apiClient.startTask(command: "sync-start", scanMode: "quick")
+        let task = try await appModel.apiClient.startTask(command: "sync-start", scanMode: "quick")
+        appModel.trackBackgroundTask(task)
+        return task
     }
 
     func stopTask(taskId: String) async throws -> TaskInfo {
         guard let appModel else { throw URLError(.cancelled) }
-        return try await appModel.apiClient.stopTask(taskId: taskId)
+        let task = try await appModel.apiClient.stopTask(taskId: taskId)
+        appModel.trackBackgroundTask(task)
+        return task
     }
 
     func hasActiveBlockingTask() -> Bool {

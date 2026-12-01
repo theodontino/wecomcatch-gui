@@ -11,8 +11,9 @@ Run `capabilities` offline first. Other commands require an already running WCG 
 bin/wcg-agent capabilities
 bin/wcg-agent --port 3210 status
 bin/wcg-agent --port 3210 sync-status
-bin/wcg-agent --port 3210 search --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31
-bin/wcg-agent --port 3210 messages synthetic-conversation --query 'Synthetic chemistry' --limit 300 --offset 0
+bin/wcg-agent --port 3210 search --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31 --compact
+bin/wcg-agent --port 3210 messages synthetic-conversation --start-date 2026-01-01 --tail 50 --compact
+bin/wcg-agent --port 3210 messages conv-a conv-b --start-date 2026-01-01 --compact
 bin/wcg-agent --port 3210 packet synthetic-conversation --query 'Synthetic chemistry' --start-date 2026-01-01 --end-date 2026-01-31
 bin/wcg-agent --port 3210 files --query 'Synthetic report' --category document --limit 100 --offset 0
 bin/wcg-agent --port 3210 file file:0123456789abcdef
@@ -30,7 +31,7 @@ Commands return JSON `{ok:true,data:...}` with exit 0, or `{ok:false,error:{code
 
 `status` reports actual message and conversation counts for unfiltered conversations, plus nullable archive observation, archival, creation, and sent-time freshness. Those dates describe stored evidence, not guaranteed live WeCom coverage. `search` applies literal case-insensitive title/subtitle/content matching across the whole unfiltered archive before pagination. Dates are inclusive encoded calendar days in `YYYY-MM-DD`. Date filters exclude undated messages from matches. Empty query selects all messages in the date range. Title/subtitle matches select all messages in the date range.
 
-`search` and `messages` return `items`, `total`, `offset`, and `nextOffset`; follow `nextOffset` until null. `messages` returns complete archive context pages even with filters; `matchingMessageIds` marks the matching messages. Do not confuse a page with the complete archive.
+`search` and `messages` return `items`, `total`, `offset`, and `nextOffset`; follow `nextOffset` until null. `messages` returns complete archive context pages even with filters; `matchingMessageIds` marks the matching messages. Do not confuse a page with the complete archive. `messages` also accepts multiple conversation IDs, `--start-date` / `--end-date`, and `--tail N`, and all read-only commands accept `--compact` for SHA256-free chronological text output directly without helper scripts. Draft text passed to `draft-fill --apply` must only go through stdin, never command-line arguments or temporary script files on disk.
 
 `packet` creates deterministic review material: up to 200 matches, merged two-message context before and after each match, and at most 1000 context messages. Preserve its filters, message IDs, unknown-direction count, manual-review assessment, and `truncated` flag when quoting or saving its `markdown`. When truncated, report that limitation and use paginated messages if additional evidence is needed. Unknown direction requires human review; never infer a reply obligation or tasks merely from the packet. The packet is evidence for subsequent work, not an AI answer or approved action.
 

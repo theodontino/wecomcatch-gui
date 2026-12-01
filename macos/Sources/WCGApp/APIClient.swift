@@ -276,24 +276,20 @@ final class APIClient {
                               (200..<300).contains(http.statusCode) else {
                             throw APIError.invalidResponse
                         }
-                        // 逐帧收集行，遇到空行时调用 parseSSEFrame 解析
-                        var frameLines: [String] = []
-                        for try await line in bytes.lines {
+                        // 按原始字节切行（AsyncBytes.lines 会跳过空行，导致 SSE 帧在流期间无法及时触发）
+                        var decoder = SSEByteStreamDecoder(lastEventId: lastEventId)
+                        for try await byte in bytes {
                             if Task.isCancelled { break }
-                            if line.isEmpty {
-                                if let event = Self.parseSSEFrame(frameLines, lastEventId: &lastEventId) {
-                                    continuation.yield(event)
-                                }
-                                frameLines = []
-                            } else {
-                                frameLines.append(line)
-                            }
-                        }
-                        // 流结束时处理最后一个未以空行结尾的帧
-                        if !frameLines.isEmpty {
-                            if let event = Self.parseSSEFrame(frameLines, lastEventId: &lastEventId) {
+                            if let event = decoder.feed(byte) {
+                                lastEventId = decoder.lastEventId
                                 continuation.yield(event)
                             }
+                        }
+                        if !Task.isCancelled, let trailing = decoder.finish() {
+                            lastEventId = decoder.lastEventId
+                            continuation.yield(trailing)
+                        } else {
+                            lastEventId = decoder.lastEventId
                         }
                         // 流正常结束（服务端关闭）— 重置退避后重连
                         backoff = 1.0
@@ -374,6 +370,53 @@ final class APIClient {
             }
         }
         return events
+    }
+
+    /// 逐字节增量解析 SSE 流，保留空行（\n\n / \r\n\r\n）作为即时帧分隔符。
+    struct SSEByteStreamDecoder {
+        var lastEventId: Int
+        private var lineBuffer = Data()
+        private var frameLines: [String] = []
+
+        init(lastEventId: Int = 0) {
+            self.lastEventId = lastEventId
+        }
+
+        mutating func feed(_ byte: UInt8) -> ServerEvent? {
+            guard byte == 0x0A else {
+                lineBuffer.append(byte)
+                return nil
+            }
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+            lineBuffer.removeAll(keepingCapacity: true)
+            if line.isEmpty {
+                let event = APIClient.parseSSEFrame(frameLines, lastEventId: &lastEventId)
+                frameLines.removeAll(keepingCapacity: true)
+                return event
+            }
+            frameLines.append(line)
+            return nil
+        }
+
+        mutating func finish() -> ServerEvent? {
+            if !lineBuffer.isEmpty {
+                if lineBuffer.last == 0x0D {
+                    lineBuffer.removeLast()
+                }
+                let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+                lineBuffer.removeAll(keepingCapacity: false)
+                if !line.isEmpty {
+                    frameLines.append(line)
+                }
+            }
+            guard !frameLines.isEmpty else { return nil }
+            let event = APIClient.parseSSEFrame(frameLines, lastEventId: &lastEventId)
+            frameLines.removeAll(keepingCapacity: false)
+            return event
+        }
     }
 
     // MARK: - 4. 会话、消息与受控草稿

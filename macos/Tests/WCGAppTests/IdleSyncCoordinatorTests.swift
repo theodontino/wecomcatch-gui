@@ -142,4 +142,43 @@ final class IdleSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.phase, .disabled)
         XCTAssertEqual(driver.startCount, 0)
     }
+
+    func testManualSyncAppliesFullCooldownAfterCompletion() async {
+        let probe = FakeActivityProbe()
+        let driver = FakeIdleSyncDriver()
+        let coordinator = IdleSyncCoordinator(
+            probe: probe,
+            driver: driver,
+            defaults: defaults,
+            isPreviewMode: false,
+            cooldownSeconds: 600
+        )
+        coordinator.idleThresholdSeconds = 90
+        coordinator.enabled = true
+        coordinator.stopMonitoring()
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        // 手动同步正在执行时记录活跃期，即使此时键鼠空闲也不抢跑
+        driver.busy = true
+        probe.idle = 120
+        await coordinator.evaluateOnce(now: t0)
+        XCTAssertEqual(coordinator.phase, .userActive)
+        XCTAssertEqual(driver.startCount, 0)
+
+        // 手动同步在 60 秒后完成（期间未动键鼠），紧接着应当进入冷却而非立刻开启自动扫描
+        driver.busy = false
+        let tFinish = t0.addingTimeInterval(60)
+        coordinator.notifyTaskFinished(taskId: "manual-task", isSyncTask: true, now: tFinish)
+        XCTAssertEqual(coordinator.phase, .coolingDown)
+
+        probe.idle = 180
+        await coordinator.evaluateOnce(now: tFinish.addingTimeInterval(30))
+        XCTAssertEqual(coordinator.phase, .coolingDown)
+        XCTAssertEqual(driver.startCount, 0)
+
+        // 超过 600 秒冷却期后才会允许自动触发
+        await coordinator.evaluateOnce(now: tFinish.addingTimeInterval(605))
+        XCTAssertEqual(coordinator.phase, .syncing)
+        XCTAssertEqual(driver.startCount, 1)
+    }
 }

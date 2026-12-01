@@ -455,6 +455,36 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(lastId, 5, "lastEventId 应为最大 id（5），而非最后一个帧的 id（1）")
     }
 
+    func testSSEByteStreamDecoderFlushesImmediatelyOnEmptyLineWhileOpen() throws {
+        var decoder = APIClient.SSEByteStreamDecoder()
+        let firstFrame = "id: 11\nevent: task\ndata: {\"id\":\"t-11\"}\n\n".utf8
+        var yielded: [ServerEvent] = []
+        for byte in firstFrame {
+            if let event = decoder.feed(byte) {
+                yielded.append(event)
+            }
+        }
+        XCTAssertEqual(yielded.count, 1, "开放流收到空行时应立即吐出完整帧，不等流关闭")
+        XCTAssertEqual(yielded[0].id, 11)
+        XCTAssertEqual(decoder.lastEventId, 11)
+
+        // CRLF 帧结束后再跟半截未完成帧，不应提前触发；finish 后才收敛剩余缓冲
+        let secondAndPartial = "id: 12\r\nevent: task\r\ndata: {\"id\":\"t-12\"}\r\n\r\nid: 13\ndata: {\"id\":\"t-13\"}".utf8
+        for byte in secondAndPartial {
+            if let event = decoder.feed(byte) {
+                yielded.append(event)
+            }
+        }
+        XCTAssertEqual(yielded.count, 2)
+        XCTAssertEqual(yielded[1].id, 12)
+        if let trailing = decoder.finish() {
+            yielded.append(trailing)
+        }
+        XCTAssertEqual(yielded.count, 3)
+        XCTAssertEqual(yielded[2].id, 13)
+        XCTAssertEqual(decoder.lastEventId, 13)
+    }
+
     // MARK: - 错误处理
 
     func testErrorStringResponse() async {
