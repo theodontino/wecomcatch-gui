@@ -21,6 +21,7 @@ final class WCGApplicationDelegate: NSObject, NSApplicationDelegate {
 struct WCGApp: App {
     @NSApplicationDelegateAdaptor(WCGApplicationDelegate.self) private var appDelegate
     @State private var appModel = AppModel()
+    @ObservedObject private var islandOverlay = WCGIslandOverlay.shared
     @AppStorage("wcc-theme") private var theme: String = "system"
 
     var body: some Scene {
@@ -31,6 +32,7 @@ struct WCGApp: App {
                 .frame(minWidth: WindowLayout.minimumWidth, minHeight: WindowLayout.minimumHeight)
                 .preferredColorScheme(colorScheme)
                 .task {
+                    islandOverlay.install(appModel: appModel)
                     await appModel.probeBackend()
                 }
         }
@@ -64,6 +66,10 @@ struct WCGApp: App {
                     Task { await appModel.idleSync.emergencyStop() }
                 }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
+
+                Divider()
+
+                Toggle("顶部灵动岛提示", isOn: $islandOverlay.enabled)
             }
             CommandMenu("主题") {
                 Button("跟随系统") { theme = "system" }

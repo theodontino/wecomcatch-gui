@@ -1,0 +1,117 @@
+"""Synthetic tests for wcg-agent --redact outbound masking and draft restoration."""
+
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from wecomcatch import __version__
+from wecomcatch.agent_client import AgentClient, main
+from wecomcatch.database import SCHEMA
+from wecomcatch.evidence_browser import register_evidence_routes
+
+
+class AgentRedactTest(unittest.TestCase):
+    def _identity(self):
+        return {
+            "service": "wecomcatch-gui",
+            "apiVersion": "v1",
+            "appVersion": __version__,
+            "pid": 1,
+        }
+
+    def test_outbound_redaction_and_draft_restoration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "synthetic.sqlite3"
+            map_path = Path(directory) / "redaction-map.json"
+            with sqlite3.connect(db_path) as db:
+                db.executescript(SCHEMA)
+                db.execute(
+                    "INSERT INTO conversation_registry VALUES ('conv-s1','synthetic','2026-01-03T10:00:00+08:00',0)"
+                )
+                db.execute(
+                    "INSERT INTO conversation_observations (scan_id,registry_id,observed_title,observed_at) "
+                    "VALUES ('synthetic','conv-s1','林知夏妈妈-SZS99887766','2026-01-03T10:00:00+08:00')"
+                )
+                db.execute(
+                    "INSERT INTO messages (id,conversation_id,content,sent_at,time_context,direction,sequence_order,message_type,created_at) "
+                    "VALUES ('sha256:"
+                    + "1"
+                    * 64
+                    + "','conv-s1','老师你好，林知夏电话13800138000，学号SZS99887766，邮箱demo@example.invalid。',"
+                    "'2026-01-03T10:00:00+08:00','2026-01-03 10:00','incoming',0,'text','2026-01-03')"
+                )
+
+            app = FastAPI()
+            app.get("/api/v1/runtime/identity")(self._identity)
+            register_evidence_routes(app, lambda: db_path)
+            with TestClient(app) as api:
+
+                def api_get(request, timeout):
+                    parsed = urlsplit(request.full_url)
+                    response = api.get(parsed.path + ("?" + parsed.query if parsed.query else ""))
+                    return io.BytesIO(response.content)
+
+                client = AgentClient(3211)
+                with (
+                    patch.dict(os.environ, {"WECOMCATCH_REDACTION_MAP_PATH": str(map_path)}),
+                    patch.object(client.opener, "open", side_effect=api_get),
+                    patch("wecomcatch.agent_client.AgentClient", return_value=client),
+                ):
+                    search_out = io.StringIO()
+                    with redirect_stdout(search_out):
+                        self.assertEqual(
+                            main(["search", "--query", "林知夏", "--compact", "--redact"]), 0
+                        )
+                    search_text = search_out.getvalue()
+                    self.assertIn("家长#C001", search_text)
+                    self.assertNotIn("林知夏", search_text)
+                    self.assertNotIn("SZS99887766", search_text)
+
+                    msg_out = io.StringIO()
+                    with redirect_stdout(msg_out):
+                        self.assertEqual(main(["messages", "conv-s1", "--compact", "--redact"]), 0)
+                    msg_text = msg_out.getvalue()
+                    self.assertIn("学生#C001", msg_text)
+                    self.assertIn("[手机号]", msg_text)
+                    self.assertIn("[学号]", msg_text)
+                    self.assertIn("[邮箱]", msg_text)
+                    self.assertNotIn("13800138000", msg_text)
+                    self.assertNotIn("林知夏", msg_text)
+                    self.assertEqual(os.stat(map_path).st_mode & 0o777, 0o600)
+
+                    # draft-fill --apply --redact restores local salutation & student name in memory
+                    stdin_payload = json.dumps(
+                        {
+                            "text": "家长#C001您好，学生#C001这周作业不错。",
+                            "confirmation": "FILL_DRAFT:conv-s1",
+                        },
+                        ensure_ascii=False,
+                    )
+                    with (
+                        patch.object(
+                            client, "action", return_value={"ok": True, "messageSent": False}
+                        ) as act,
+                        patch("sys.stdin", io.StringIO(stdin_payload)),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertEqual(main(["draft-fill", "conv-s1", "--apply", "--redact"]), 0)
+                    act.assert_called_once_with(
+                        "draft-fill",
+                        "conv-s1",
+                        apply=True,
+                        body={"text": "林知夏妈妈您好，林知夏这周作业不错。"},
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

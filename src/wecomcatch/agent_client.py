@@ -19,6 +19,7 @@ from urllib.request import (
 
 from . import __version__
 from .agent_compact import fetch_messages_command, format_compact
+from .agent_redact import redact_payload, redaction_enabled_by_env, restore_draft_text
 
 SERVICE = "wecomcatch-gui"
 API_VERSION = "v1"
@@ -380,6 +381,11 @@ def _parser():
     parser.add_argument(
         "--compact", action="store_true", help="Compact SHA256-free text output for read commands"
     )
+    parser.add_argument(
+        "--redact",
+        action="store_true",
+        help="Mask personal names/IDs on output and restore on draft-fill",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("capabilities", help="Offline capability description")
     for read_name, read_help in (
@@ -388,6 +394,7 @@ def _parser():
     ):
         sub = commands.add_parser(read_name, help=read_help)
         sub.add_argument("--compact", action="store_true", dest="sub_compact")
+        sub.add_argument("--redact", action="store_true", dest="sub_redact")
     for name in ("search", "messages", "packet", "conversation-files"):
         command = commands.add_parser(name)
         if name == "messages":
@@ -399,6 +406,7 @@ def _parser():
         command.add_argument("--start-date", default="")
         command.add_argument("--end-date", default="")
         command.add_argument("--compact", action="store_true", dest="sub_compact")
+        command.add_argument("--redact", action="store_true", dest="sub_redact")
         if name in {"search", "messages"}:
             command.add_argument("--limit", type=int, default=250 if name == "search" else 300)
             command.add_argument("--offset", type=int, default=0)
@@ -414,11 +422,13 @@ def _parser():
     files_cmd.add_argument("--limit", type=int, default=100)
     files_cmd.add_argument("--offset", type=int, default=0)
     files_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
+    files_cmd.add_argument("--redact", action="store_true", dest="sub_redact")
     file_cmd = commands.add_parser(
         "file", help="Inspect one local WeCom file and its matched chat positions with context"
     )
     file_cmd.add_argument("file_id")
     file_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
+    file_cmd.add_argument("--redact", action="store_true", dest="sub_redact")
     sync_start_cmd = commands.add_parser(
         "sync-start", help="Plan or start a guarded WeCom sidebar sync (dry run by default)"
     )
@@ -440,6 +450,7 @@ def _parser():
         help="Plan or fill a guarded no-send draft via JSON stdin (dry run by default)",
     )
     draft_cmd.add_argument("conversation_id")
+    draft_cmd.add_argument("--redact", action="store_true", dest="sub_redact")
     draft_mode = draft_cmd.add_mutually_exclusive_group()
     draft_mode.add_argument("--dry-run", action="store_true")
     draft_mode.add_argument("--apply", action="store_true")
@@ -537,6 +548,11 @@ def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
         use_compact = bool(getattr(args, "compact", False) or getattr(args, "sub_compact", False))
+        use_redact = bool(
+            getattr(args, "redact", False)
+            or getattr(args, "sub_redact", False)
+            or redaction_enabled_by_env()
+        )
         read_only_compact = {
             "status",
             "sync-status",
@@ -567,6 +583,8 @@ def main(argv=None) -> int:
                 body = (
                     _action_apply_body("draft-fill", args.conversation_id) if args.apply else None
                 )
+                if use_redact and body is not None:
+                    body = {"text": restore_draft_text(body["text"], args.conversation_id)}
                 data = client.action(
                     "draft-fill", args.conversation_id, apply=args.apply, body=body
                 )
@@ -631,6 +649,10 @@ def main(argv=None) -> int:
                 if args.command == "search":
                     params.update(limit=args.limit, offset=args.offset)
             data = client.request(args.command, getattr(args, "conversation_id", ""), **params)
+        if use_redact and args.command in read_only_compact:
+            cid_val = getattr(args, "conversation_id", "")
+            first_cid = cid_val[0] if isinstance(cid_val, list) and cid_val else str(cid_val)
+            data = redact_payload(args.command, data, conversation_id=first_cid)
         if use_compact:
             print(format_compact(args.command, data))
             return 0
