@@ -174,6 +174,86 @@ class AgentRedactTest(unittest.TestCase):
                 self.assertEqual(rotated["entryCount"], 2)
                 self.assertTrue(rotated["rotatedAt"])
 
+    def test_redaction_http_endpoints_end_to_end(self):
+        from wecomcatch import gui_api, gui_database
+
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_db = Path(tmp) / "archive.sqlite3"
+            gui_db = Path(tmp) / "gui.sqlite3"
+            map_path = Path(tmp) / "agent-redaction-map.json"
+            with sqlite3.connect(archive_db) as conn:
+                conn.execute(
+                    "CREATE TABLE conversations ("
+                    "id TEXT PRIMARY KEY, title TEXT, subtitle TEXT, preview TEXT, "
+                    "last_seen_time TEXT, unread_count INTEGER DEFAULT 0, updated_at TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO conversations VALUES "
+                    "('conv-a','林知夏妈妈','','','10:00',0,'2026-01-03T10:00:00+08:00')"
+                )
+            with (
+                patch.dict(os.environ, {"WECOMCATCH_REDACTION_MAP_PATH": str(map_path)}),
+                patch.object(gui_api, "DATABASE_PATH", archive_db),
+                patch.object(gui_database, "GUI_DATABASE_PATH", gui_db),
+            ):
+                gui_database.initialize_gui_database()
+                app = gui_api.create_app(allow_test_client=True)
+                with TestClient(app) as client:
+                    csrf_data = client.get("/api/v1/security/csrf").json()
+                    csrf = csrf_data.get("csrfToken") or csrf_data.get("token")
+                    headers = {"Origin": "http://127.0.0.1:3210", "X-CSRF-Token": csrf}
+
+                    status_resp = client.get("/api/v1/privacy/redaction")
+                    self.assertEqual(status_resp.status_code, 200)
+                    self.assertTrue(status_resp.json()["enabled"])
+                    self.assertEqual(status_resp.json()["entryCount"], 1)
+
+                    off_resp = client.post(
+                        "/api/v1/privacy/redaction/toggle",
+                        json={"enabled": False},
+                        headers=headers,
+                    )
+                    self.assertEqual(off_resp.status_code, 200)
+                    self.assertFalse(off_resp.json()["enabled"])
+
+                    id_off = client.get("/api/v1/runtime/identity")
+                    self.assertEqual(id_off.headers.get("X-WCG-Agent-Redaction"), "0")
+
+                    on_resp = client.post(
+                        "/api/v1/privacy/redaction/toggle",
+                        json={"enabled": True},
+                        headers=headers,
+                    )
+                    self.assertEqual(on_resp.status_code, 200)
+                    self.assertTrue(on_resp.json()["enabled"])
+
+                    rot_resp = client.post("/api/v1/privacy/redaction/rotate", headers=headers)
+                    self.assertEqual(rot_resp.status_code, 200)
+                    self.assertEqual(rot_resp.json()["entryCount"], 1)
+
+                    unmask_resp = client.post(
+                        "/api/v1/privacy/redaction/unmask",
+                        json={"text": "家长#C001你好"},
+                        headers=headers,
+                    )
+                    self.assertEqual(unmask_resp.status_code, 200)
+                    self.assertEqual(unmask_resp.json()["text"], "林知夏妈妈你好")
+
+                    pres_resp = client.post(
+                        "/api/v1/privacy/redaction/present-report",
+                        json={"title": "测试报告", "markdown": "家长#C001已确认"},
+                        headers=headers,
+                    )
+                    self.assertEqual(pres_resp.status_code, 200)
+                    self.assertNotIn("林知夏", pres_resp.text)
+                    report_id = pres_resp.json()["id"]
+
+                    latest_resp = client.get(
+                        f"/api/v1/privacy/redaction/reports/latest?afterId={report_id - 1}"
+                    )
+                    self.assertEqual(latest_resp.status_code, 200)
+                    self.assertIn("林知夏妈妈", latest_resp.json()["report"]["markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,13 +42,13 @@ def is_agent_redaction_enforced(stored: dict | None = None) -> bool:
 
 
 def set_agent_redaction_enforced(enabled: bool) -> dict:
-    from .gui_database import load_settings, save_settings
+    from .gui_database import load_settings, save_setting
 
     settings = load_settings()
     privacy = dict(settings.get("privacy") or {"retentionDays": 90, "noticeRead": False})
     privacy["agentRedactionEnabled"] = bool(enabled)
+    save_setting("privacy", privacy)
     settings["privacy"] = privacy
-    save_settings(settings)
     return redaction_status(stored=settings)
 
 

@@ -526,6 +526,19 @@ def _safe_scan_recommendation() -> dict:
         }
 
 
+class RedactionTogglePayload(BaseModel):
+    enabled: bool
+
+
+class RedactionUnmaskPayload(BaseModel):
+    text: str
+
+
+class RedactionPresentReportPayload(BaseModel):
+    title: str = "本地真名报告"
+    markdown: str
+
+
 class SettingsRequest(BaseModel):
     cloudModelEnabled: bool = False
     provider: str = "openai-compatible"
@@ -874,13 +887,11 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         return redaction_status()
 
     @app.post("/api/v1/privacy/redaction/toggle")
-    def privacy_redaction_toggle(payload: dict):
+    def privacy_redaction_toggle(payload: RedactionTogglePayload):
         from .agent_redact_vault import set_agent_redaction_enforced, sync_ledger_from_archive
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
-            raise HTTPException(status_code=400, detail="enabled boolean is required")
         sync_ledger_from_archive(DATABASE_PATH)
-        return set_agent_redaction_enforced(payload["enabled"])
+        return set_agent_redaction_enforced(payload.enabled)
 
     @app.post("/api/v1/privacy/redaction/rotate")
     def privacy_redaction_rotate():
@@ -890,23 +901,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         return redaction_status()
 
     @app.post("/api/v1/privacy/redaction/unmask")
-    def privacy_redaction_unmask(payload: dict):
+    def privacy_redaction_unmask(payload: RedactionUnmaskPayload):
         from .agent_redact_vault import sync_ledger_from_archive, unmask_text
 
-        text = payload.get("text") if isinstance(payload, dict) else None
-        if not isinstance(text, str):
-            raise HTTPException(status_code=400, detail="text string is required")
         ledger = sync_ledger_from_archive(DATABASE_PATH)
-        return unmask_text(text, ledger)
+        return unmask_text(payload.text, ledger)
 
     @app.post("/api/v1/privacy/redaction/present-report")
-    def privacy_redaction_present_report(payload: dict):
+    def privacy_redaction_present_report(payload: RedactionPresentReportPayload):
         from .agent_redact_vault import enqueue_presented_report
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("markdown"), str):
-            raise HTTPException(status_code=400, detail="markdown string is required")
-        title = str(payload.get("title") or "本地真名报告")[:120]
-        return enqueue_presented_report(title, payload["markdown"], DATABASE_PATH)
+        title = str(payload.title or "本地真名报告")[:120]
+        return enqueue_presented_report(title, payload.markdown, DATABASE_PATH)
 
     @app.get("/api/v1/privacy/redaction/reports/latest")
     def privacy_redaction_latest_report(afterId: int = 0):
