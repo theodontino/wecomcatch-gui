@@ -32,10 +32,29 @@ _ALLOWED = re.compile(
 
 _POST_ALLOWED = re.compile(
     r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
-    r"doctor/run|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|conversations/[^/]+/draft)$"
+    r"doctor/run|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|"
+    r"draft-packages/(?:preview|live-match)|conversations/[^/]+/draft)$"
 )
 _WRITE_COMMANDS = {"confirm", "publish", "recover"}
-_ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill"}
+_ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill", "draft-package"}
+
+_DRAFT_ITEM_ERRORS = {
+    "conversation_filtered",
+    "conversation_not_found",
+    "conversation_identity_missing",
+    "conversation_identity_ambiguous",
+    "conversation_not_available",
+    "conversation_changed",
+    "current_conversation_not_target",
+    "existing_draft_present",
+    "composer_not_found",
+    "conversation_mismatch",
+    "draft_helper_timeout",
+    "student_mapping_missing",
+    "student_mapping_ambiguous",
+    "student_mapping_changed",
+    "student_mapping_conflict",
+}
 
 
 class AgentError(Exception):
@@ -107,6 +126,12 @@ class AgentClient:
                 "conversation_ambiguous": "Multiple WeCom chats share this title; select manually in WeCom.",
                 "duplicate_conversation_title": "Multiple WeCom chats share this title; select manually in WeCom.",
                 "conversation_not_found": "Target conversation was not found in WeCom.",
+                "conversation_identity_missing": "Target conversation identity is unavailable; review its mapping.",
+                "conversation_identity_ambiguous": "Target conversation identity is ambiguous; review its mapping.",
+                "conversation_not_available": "Target conversation is not currently available in WeCom.",
+                "conversation_changed": "Target conversation changed after preview; preview again.",
+                "current_conversation_not_target": "Current WeCom conversation does not match the reviewed target.",
+                "conversation_mismatch": "Focused WeCom conversation does not match the reviewed target.",
                 "target_not_found": "Target conversation was not found in WeCom.",
                 "target_mismatch": "Focused WeCom chat did not match target; retry or select manually.",
                 "composer_not_found": "WeCom message input box was not found or window is minimized.",
@@ -121,6 +146,13 @@ class AgentClient:
                 "draft_empty": "Draft text cannot be empty.",
                 "draft_invalid": "Draft text contains unsupported control characters.",
                 "draft_too_long": "Draft text exceeds maximum allowed length.",
+                "draft_package_incompatible": "Student Track draft package version is not supported.",
+                "draft_package_invalid": "Student Track draft package is invalid.",
+                "draft_package_hash_mismatch": "Student Track draft package integrity check failed.",
+                "student_mapping_missing": "Student has no confirmed WeCom conversation mapping.",
+                "student_mapping_ambiguous": "Student has multiple confirmed WeCom conversation mappings.",
+                "student_mapping_changed": "Student conversation mapping changed; preview again.",
+                "student_mapping_conflict": "Student conversation mapping conflicts with another reviewed item.",
             }
             workflow_codes = {
                 "segment_not_found",
@@ -142,13 +174,18 @@ class AgentClient:
                 messages[code] = (
                     "Local review workflow rejected the operation; review its current state."
                 )
-            retryable = error.code >= 500 or code in {
-                "wecom_busy",
-                "wecom_control_busy",
-                "draft_helper_timeout",
-                "wecom_window_resize_failed",
-                "target_mismatch",
-            }
+            retryable = (
+                error.code >= 500
+                or detail.get("retryable") is True
+                or code
+                in {
+                    "wecom_busy",
+                    "wecom_control_busy",
+                    "draft_helper_timeout",
+                    "wecom_window_resize_failed",
+                    "target_mismatch",
+                }
+            )
             if code in messages:
                 raise AgentError(code, messages[code], retryable) from error
             raise AgentError(
@@ -288,6 +325,150 @@ class AgentClient:
             )
         raise AgentError("agent_invalid_arguments", "Unknown action command.")
 
+    def draft_package(
+        self,
+        package: dict,
+        *,
+        apply: bool = False,
+        item_ids: list[str] | None = None,
+    ):
+        self.verify_identity()
+        preview = self._post("/api/v1/draft-packages/preview", package)
+        if not isinstance(preview, dict) or preview.get("packageId") != package.get("packageId"):
+            raise AgentError("agent_invalid_response", "Backend returned an invalid draft preview.")
+        preview_items = preview.get("items")
+        package_items = package.get("items")
+        if not isinstance(preview_items, list) or not isinstance(package_items, list):
+            raise AgentError("agent_invalid_response", "Backend returned an invalid draft preview.")
+        package_by_id = {
+            item.get("itemId"): item
+            for item in package_items
+            if isinstance(item, dict) and isinstance(item.get("itemId"), str)
+        }
+        selected = set(package_by_id if item_ids is None else item_ids)
+        if not selected or selected - set(package_by_id):
+            raise AgentError("agent_invalid_arguments", "Selected draft item IDs are invalid.")
+        if not apply:
+            return {
+                "action": "draft-package",
+                "dryRun": True,
+                "packageId": preview["packageId"],
+                "preview": preview,
+                "selectedItemIds": sorted(selected),
+                "noSend": True,
+                "requiresDraftFillAuth": True,
+            }
+
+        preview_by_id = {
+            item.get("itemId"): item
+            for item in preview_items
+            if isinstance(item, dict) and isinstance(item.get("itemId"), str)
+        }
+        ready = [
+            item
+            for item_id, item in preview_by_id.items()
+            if item_id in selected
+            and item.get("status") == "ready"
+            and isinstance(item.get("conversationId"), str)
+        ]
+        conversation_ids = [item["conversationId"] for item in ready]
+        live_by_id = {}
+        if conversation_ids:
+            live = self._post(
+                "/api/v1/draft-packages/live-match",
+                {"conversationIds": conversation_ids, "scope": "auto"},
+                timeout=45,
+            )
+            matches = live.get("matches") if isinstance(live, dict) else None
+            if not isinstance(matches, list):
+                raise AgentError("agent_invalid_response", "Backend returned invalid live matches.")
+            live_by_id = {
+                item.get("conversationId"): item
+                for item in matches
+                if isinstance(item, dict) and isinstance(item.get("conversationId"), str)
+            }
+
+        results = []
+        for item_id in sorted(selected):
+            preview_item = preview_by_id.get(item_id)
+            source_item = package_by_id[item_id]
+            if not preview_item:
+                raise AgentError("agent_invalid_response", "Draft preview omitted a selected item.")
+            if preview_item.get("status") != "ready":
+                results.append(
+                    {
+                        "itemId": item_id,
+                        "status": "needs_attention",
+                        "code": str(preview_item.get("status") or "mapping_unavailable"),
+                        "conversationId": None,
+                        "messageSent": False,
+                    }
+                )
+                continue
+            conversation_id = preview_item.get("conversationId")
+            live_item = live_by_id.get(conversation_id)
+            if not isinstance(live_item, dict) or live_item.get("status") != "ready":
+                results.append(
+                    {
+                        "itemId": item_id,
+                        "status": "needs_attention",
+                        "code": str(
+                            (live_item or {}).get("status") or "conversation_not_available"
+                        ),
+                        "conversationId": conversation_id,
+                        "messageSent": False,
+                    }
+                )
+                continue
+            try:
+                filled = self._post(
+                    f"/api/v1/conversations/{quote(conversation_id, safe='')}/draft",
+                    {
+                        "studentId": preview_item.get("studentId"),
+                        "text": source_item.get("text"),
+                        "liveRowIndex": live_item.get("rowIndex"),
+                        "liveExpectedSubtitle": live_item.get("subtitle") or "",
+                    },
+                    timeout=45,
+                )
+                if not isinstance(filled, dict) or filled.get("messageSent") is not False:
+                    raise AgentError(
+                        "agent_invalid_response", "Draft result did not preserve no-send."
+                    )
+                results.append(
+                    {
+                        "itemId": item_id,
+                        "status": "filled",
+                        "conversationId": conversation_id,
+                        "messageSent": False,
+                    }
+                )
+            except AgentError as error:
+                if error.code not in _DRAFT_ITEM_ERRORS:
+                    raise
+                results.append(
+                    {
+                        "itemId": item_id,
+                        "status": "needs_attention",
+                        "code": error.code,
+                        "retryable": error.retryable,
+                        "conversationId": conversation_id,
+                        "messageSent": False,
+                    }
+                )
+        return {
+            "action": "draft-package",
+            "dryRun": False,
+            "packageId": preview["packageId"],
+            "results": results,
+            "counts": {
+                "filled": sum(item["status"] == "filled" for item in results),
+                "needsAttention": sum(item["status"] == "needs_attention" for item in results),
+            },
+            "messageSent": False,
+            "noSend": True,
+        }
+
     def request(self, command: str, conversation_id: str = "", **params):
         if command == "status":
             path = "/api/v1/evidence/status"
@@ -343,6 +524,7 @@ def capabilities() -> dict:
             "sync-start",
             "sync-stop",
             "draft-fill",
+            "draft-package",
             "review-list",
             "review",
             "confirm",
@@ -357,6 +539,7 @@ def capabilities() -> dict:
             "sync-start",
             "sync-stop",
             "draft-fill",
+            "draft-package",
         ],
         "explicitApplyCommands": [
             "confirm",
@@ -365,6 +548,7 @@ def capabilities() -> dict:
             "sync-start",
             "sync-stop",
             "draft-fill",
+            "draft-package",
         ],
         "reversibility": {
             "confirm": "local approval; evidence changes invalidate approval",
@@ -373,6 +557,7 @@ def capabilities() -> dict:
             "sync-start": "reads WeCom sidebar/messages; no outbound communication",
             "sync-stop": "requests graceful stop at next safe checkpoint",
             "draft-fill": "fills empty WeCom input box only; never sends or overwrites",
+            "draft-package": "validates approved ST drafts and fills only uniquely mapped empty composers; never sends",
         },
         "readOnly": False,
         "readOnlyCommands": [
@@ -494,6 +679,13 @@ def _parser():
     draft_mode = draft_cmd.add_mutually_exclusive_group()
     draft_mode.add_argument("--dry-run", action="store_true")
     draft_mode.add_argument("--apply", action="store_true")
+    package_cmd = commands.add_parser(
+        "draft-package",
+        help="Preview or fill an approved ST no-send draft package via JSON stdin",
+    )
+    package_mode = package_cmd.add_mutually_exclusive_group()
+    package_mode.add_argument("--dry-run", action="store_true")
+    package_mode.add_argument("--apply", action="store_true")
     commands.add_parser("review-list", help="List local review candidates")
     review = commands.add_parser("review", help="Read candidate evidence, approval and receipt")
     review.add_argument("candidate_id")
@@ -584,6 +776,52 @@ def _action_apply_body(command: str, target: str) -> dict:
     return {}
 
 
+def _draft_package_stdin(apply: bool) -> tuple[dict, list[str] | None]:
+    if sys.stdin.isatty():
+        raise AgentError("agent_confirmation_required", "Draft package JSON is required on stdin.")
+    try:
+        body = json.load(sys.stdin)
+    except (ValueError, OSError, EOFError):
+        raise AgentError(
+            "agent_confirmation_required", "Draft package JSON is required on stdin."
+        ) from None
+    if not apply:
+        if (
+            not isinstance(body, dict)
+            or body.get("contractVersion") != "student-track.wecom-draft-package.v1"
+        ):
+            raise AgentError("agent_invalid_arguments", "Provide one ST draft package JSON object.")
+        return body, None
+    if (
+        not isinstance(body, dict)
+        or not {"package", "confirmation"} <= set(body)
+        or set(body) - {"package", "itemIds", "confirmation"}
+    ):
+        raise AgentError(
+            "agent_confirmation_required",
+            "Provide package, optional itemIds and exact confirmation.",
+        )
+    package = body.get("package")
+    if not isinstance(package, dict) or not isinstance(package.get("packageId"), str):
+        raise AgentError("agent_confirmation_required", "Provide a valid package object.")
+    if body.get("confirmation") != f"FILL_DRAFT_PACKAGE:{package['packageId']}":
+        raise AgentError(
+            "agent_confirmation_required",
+            "Exact FILL_DRAFT_PACKAGE:<package_id> confirmation is required.",
+        )
+    item_ids = body.get("itemIds")
+    if item_ids is not None and (
+        not isinstance(item_ids, list)
+        or not item_ids
+        or any(not isinstance(item, str) or not item for item in item_ids)
+        or len(set(item_ids)) != len(item_ids)
+    ):
+        raise AgentError(
+            "agent_confirmation_required", "itemIds must be a non-empty unique string list."
+        )
+    return package, item_ids
+
+
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -614,7 +852,10 @@ def main(argv=None) -> int:
             data = capabilities()
             data["port"] = args.port
         elif args.command in _ACTION_COMMANDS:
-            if args.command == "sync-start":
+            if args.command == "draft-package":
+                package, item_ids = _draft_package_stdin(args.apply)
+                data = client.draft_package(package, apply=args.apply, item_ids=item_ids)
+            elif args.command == "sync-start":
                 target = args.mode
                 body = _action_apply_body("sync-start", target) if args.apply else None
                 data = client.action("sync-start", mode=args.mode, apply=args.apply, body=body)

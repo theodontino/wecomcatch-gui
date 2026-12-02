@@ -1,5 +1,6 @@
 """Tests for read-only WeCom local file indexing and chat correlation."""
 
+import hashlib
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from wecomcatch import agent_client, database, gui_api, gui_database
+from wecomcatch import agent_client, database, draft_packages, gui_api, gui_database
 from wecomcatch.gui_api import create_app
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -322,6 +323,172 @@ class LocalFileExportTest(unittest.TestCase):
             self.assertEqual(
                 ("/api/v1/conversations/conv-alpha/draft", {"text": "虚构草稿正文"}),
                 posted[-1],
+            )
+
+    def test_agent_cli_previews_and_fills_only_ready_st_draft_package_items(self):
+        caps = agent_client.capabilities()
+        self.assertIn("draft-package", caps["commands"])
+        self.assertIn("draft-package", caps["dryRunCommands"])
+        self.assertIn("draft-package", caps["explicitApplyCommands"])
+
+        texts = {
+            "item-ready": "合成反馈甲",
+            "item-a-timeout": "合成反馈超时",
+            "item-missing": "合成反馈乙",
+        }
+        student_ids = {
+            "item-ready": "student-ready",
+            "item-a-timeout": "student-timeout",
+            "item-missing": "student-missing",
+        }
+        items = [
+            {
+                "itemId": item_id,
+                "studentRef": {
+                    "id": student_ids[item_id],
+                    "businessId": f"SYNTHETIC-{index:03d}",
+                    "displayName": f"虚构学生{index}",
+                },
+                "text": texts[item_id],
+                "textSha256": hashlib.sha256(texts[item_id].encode()).hexdigest(),
+                "approvedAt": "2099-01-02T03:00:00.000Z",
+            }
+            for index, item_id in enumerate(texts, start=1)
+        ]
+        manifest = [
+            {
+                "itemId": item["itemId"],
+                "studentId": item["studentRef"]["id"],
+                "textSha256": item["textSha256"],
+            }
+            for item in items
+        ]
+        manifest_sha256 = hashlib.sha256(
+            json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode()
+        ).hexdigest()
+        seed = {
+            "contractVersion": "student-track.wecom-draft-package.v1",
+            "planId": "synthetic-plan-1",
+            "planRevision": 1,
+            "manifestSha256": manifest_sha256,
+        }
+        package_id = (
+            "st-draft-"
+            + hashlib.sha256(
+                json.dumps(seed, ensure_ascii=False, separators=(",", ":")).encode()
+            ).hexdigest()
+        )
+        package = {
+            "contractVersion": "student-track.wecom-draft-package.v1",
+            "packageId": package_id,
+            "createdAt": "2099-01-02T03:04:05.000Z",
+            "manifestSha256": manifest_sha256,
+            "plan": {"id": "synthetic-plan-1", "revision": 1, "type": "event_micro"},
+            "items": items,
+        }
+        self.assertEqual(package_id, draft_packages.validate_draft_package(package)["packageId"])
+        posted = []
+
+        def fake_get(self_client, path, params=None):
+            self.assertEqual("/api/v1/runtime/identity", path)
+            return {
+                "service": "wecomcatch-gui",
+                "apiVersion": "v1",
+                "appVersion": agent_client.__version__,
+            }
+
+        def fake_post(self_client, path, body, **kwargs):
+            posted.append((path, body))
+            if path == "/api/v1/draft-packages/preview":
+                return {
+                    "packageId": package_id,
+                    "items": [
+                        {
+                            "itemId": "item-a-timeout",
+                            "studentId": "student-timeout",
+                            "status": "ready",
+                            "conversationId": "conv-timeout",
+                        },
+                        {
+                            "itemId": "item-ready",
+                            "studentId": "student-ready",
+                            "status": "ready",
+                            "conversationId": "conv-ready",
+                        },
+                        {
+                            "itemId": "item-missing",
+                            "studentId": "student-missing",
+                            "status": "mapping_missing",
+                            "conversationId": None,
+                        },
+                    ],
+                }
+            if path == "/api/v1/draft-packages/live-match":
+                return {
+                    "matches": [
+                        {
+                            "conversationId": "conv-timeout",
+                            "status": "ready",
+                            "rowIndex": 6,
+                            "subtitle": "合成家长超时",
+                        },
+                        {
+                            "conversationId": "conv-ready",
+                            "status": "ready",
+                            "rowIndex": 7,
+                            "subtitle": "合成家长",
+                        },
+                    ]
+                }
+            if path == "/api/v1/conversations/conv-timeout/draft":
+                raise agent_client.AgentError(
+                    "draft_helper_timeout", "Synthetic timeout.", retryable=True
+                )
+            if path == "/api/v1/conversations/conv-ready/draft":
+                return {"messageSent": False, "draftLength": 5}
+            self.fail(f"unexpected path {path}")
+
+        with (
+            patch.object(agent_client.AgentClient, "_get", fake_get),
+            patch.object(agent_client.AgentClient, "_post", fake_post),
+        ):
+            preview_out = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(package))), redirect_stdout(preview_out):
+                self.assertEqual(0, agent_client.main(["draft-package"]))
+            preview = json.loads(preview_out.getvalue())
+            self.assertTrue(preview["data"]["dryRun"])
+            self.assertTrue(preview["data"]["noSend"])
+
+            apply_body = {
+                "package": package,
+                "confirmation": f"FILL_DRAFT_PACKAGE:{package_id}",
+            }
+            apply_out = io.StringIO()
+            with (
+                patch("sys.stdin", io.StringIO(json.dumps(apply_body))),
+                redirect_stdout(apply_out),
+            ):
+                self.assertEqual(0, agent_client.main(["draft-package", "--apply"]))
+            applied = json.loads(apply_out.getvalue())["data"]
+            self.assertEqual({"filled": 1, "needsAttention": 2}, applied["counts"])
+            self.assertFalse(applied["messageSent"])
+            self.assertEqual(
+                ["needs_attention", "needs_attention", "filled"],
+                [item["status"] for item in applied["results"]],
+            )
+            self.assertEqual("draft_helper_timeout", applied["results"][0]["code"])
+            self.assertTrue(applied["results"][0]["retryable"])
+            fill_body = next(
+                body for path, body in posted if path == "/api/v1/conversations/conv-ready/draft"
+            )
+            self.assertEqual("合成反馈甲", fill_body["text"])
+
+            rejected = io.StringIO()
+            invalid = {**apply_body, "confirmation": "FILL_DRAFT_PACKAGE:wrong"}
+            with patch("sys.stdin", io.StringIO(json.dumps(invalid))), redirect_stdout(rejected):
+                self.assertEqual(2, agent_client.main(["draft-package", "--apply"]))
+            self.assertEqual(
+                "agent_confirmation_required", json.loads(rejected.getvalue())["error"]["code"]
             )
 
     def test_image_cache_time_window_inference_and_zero_space_file_staging(self):

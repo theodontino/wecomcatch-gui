@@ -22,7 +22,7 @@ Evidence、Policy Candidate 与生命周期字段属于当时助手方案，不�
 | directory-refresh、roster-gate、triage | 映射、筛选、候选消息、人工复核页 | 既有 API 与 GUI | 不扩大 ST 与模型调用边界 |
 | exceptions、handoff | 处理流水线的逐项证据复核与中转；既有中转与恢复页 | wcg-agent review-list/review/confirm/publish/recover | 新动作默认预演；不改变中转协议或 ST authority |
 | OpenClaw 单会话 summarize | WCG 实验摘要、提问、报告，默认隐藏 | 普通 CLI 无 summarize；新 agent 不调用模型 | 不复制旧外部 OpenClaw 全文发送链 |
-| draft-preview / draft-fill | 草稿中转、企微草稿区 | 新证据 agent 未暴露 | 本轮未填入或发送消息 |
+| draft-preview / draft-fill | 草稿中转、企微草稿区 | wcg-agent draft-package | 默认只预览；明确授权后只填空白输入框，不发送消息 |
 | 旧 skill 无完整归档检索 | EvidenceService.conversations/messages/packet、已归档会话页 | 新 wcg-agent search/messages/packet | UI 与 CLI 调用同一只读应用服务 |
 
 WCL 的仓库 skill 与已安装 OpenClaw skill 不是同一版本；后者仍指向 legacy checkout。
@@ -40,6 +40,7 @@ bin/wcg-agent --port 3337 status
 bin/wcg-agent --port 3337 search --query '补课' --start-date 2026-09-01 --end-date 2026-09-06
 bin/wcg-agent --port 3337 messages synthetic-conversation --query '补课' --limit 300 --offset 0
 bin/wcg-agent --port 3337 packet synthetic-conversation --query '补课' --start-date 2026-09-01 --end-date 2026-09-06
+bin/wcg-agent --port 3337 draft-package
 ```
 
 UI 对应路径：**证据库 → 已归档会话 → 输入关键词与日期 → 搜索 → 选择会话 → 阅读完整上下文 → 导出复核材料**。
@@ -48,6 +49,8 @@ UI 对应路径：**证据库 → 已归档会话 → 输入关键词与日期 �
 结果为 `{ok:true,data:...}`，错误为 `{ok:false,error:{code,message,retryable}}`，退出码分别为 0 和 2。
 capabilities 与帮助离线可用；其他命令先核验运行中服务的名称、API 与 app 版本。
 CLI 不自动启动服务、不接受任意 URL，不读取或保存新凭证。证据、候选列表与详情通过 GET 只读；confirm、publish、recover 仅可调用固定 POST 路由，并沿用后端 CSRF cookie、token 与精确 loopback Origin。
+
+`draft-package` 从标准输入接收 ST 已批准的 `student-track.wecom-draft-package.v1`。默认只校验包、查看已确认的学生—会话映射并返回可处理、缺失和冲突条目。老师核对本次包和条目后，`--apply` 需要提交原包、可选的 itemIds，以及精确的 `FILL_DRAFT_PACKAGE:<packageId>`。WCG 会再次校验映射和当前企微会话，只填入唯一匹配且输入框为空的条目；每条返回 filled 或 needs_attention。该命令不点击发送、不模拟回车，也不把“填入草稿”记为已发送或送达。
 
 搜索先覆盖全部未过滤归档再分页；messages 保留完整上下文，筛选仅标记命中。
 nextOffset 非空时必须继续翻页。日期按消息编码的日历日期包含首尾当天；无时间消息保留在上下文，

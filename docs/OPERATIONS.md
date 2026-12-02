@@ -356,7 +356,7 @@ short identifier for explicit disambiguation.
 
 已归档会话页显示正文最新时间，并默认收起草稿与方向修复区。检索并选择会话后，“导出复核材料”将命中与相邻上下文保存为本机 Markdown，注明来源、未知方向与截断情况，不生成待办结论。
 
-`bin/wcg-agent` 和打包 app 的 `Contents/MacOS/wcg-agent` 提供能力发现、状态、检索、上下文和材料接口，以及 review-list/review 只读候选入口。流水线的“逐项证据复核与中转”与 agent 使用同一后端；confirm/publish/recover 默认预演，明确执行后才保存本机审批或不可变中转包。CLI apply 从 stdin 接收当前 sourceId、expectedFingerprint 与精确动作 token。关于页列出入口与随 app 提供的 skill。命令、审批与重复操作规则见 [Agent 证据流程](AGENT_EVIDENCE_WORKFLOW.md)。
+`bin/wcg-agent` 和打包 app 的 `Contents/MacOS/wcg-agent` 提供能力发现、状态、检索、上下文和材料接口，以及 review-list/review 只读候选入口。流水线的“逐项证据复核与中转”与 agent 使用同一后端；confirm/publish/recover 默认预演，明确执行后才保存本机审批或不可变中转包。`draft-package` 默认预览 ST 已批准草稿包；明确授权后再次核对学生映射和当前企微会话，只填入唯一匹配的空白输入框，逐条报告未处理项，并保持 no-send。CLI apply 从 stdin 接收当前业务对象与精确动作 token。关于页列出入口与随 app 提供的 skill。命令、审批与重复操作规则见 [Agent 证据流程](AGENT_EVIDENCE_WORKFLOW.md)。
 
 confirm 重复不改变首次确认时间，publish 重复不增加包；证据变化须重新确认。recover 仅补齐本地未完成 package/marker，不重试 ST 消费。accepted + pending_review 只表示 ST 收件后等待教师复核，真实 ST 消费和正式入库未由本轮验证。当前为 0.8.0-beta.1 本地试用构建，不是 release，也未声明 GUI 验收完成。
 
