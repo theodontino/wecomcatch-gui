@@ -127,6 +127,31 @@ struct MenuBarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
+
+                HStack(spacing: 8) {
+                    Toggle(
+                        "强制脱敏",
+                        isOn: Binding(
+                            get: { RedactionPanelController.shared.enabled },
+                            set: { value in
+                                Task { await RedactionPanelController.shared.setEnabled(value) }
+                            }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+
+                    Spacer()
+
+                    Button {
+                        Task { await RedactionPanelController.shared.revealClipboard() }
+                    } label: {
+                        Label("真名转译", systemImage: "lock.open.display")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
 
             // 概览摘要（后端在线时显示）

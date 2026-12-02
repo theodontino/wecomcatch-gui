@@ -10,7 +10,8 @@ final class AgentSkillClipboardTests: XCTestCase {
         XCTAssertTrue(rendered.contains("/Applications/WCGApp.app/Contents/MacOS/wcg-agent status"))
         XCTAssertFalse(rendered.contains("bin/wcg-agent"))
         XCTAssertTrue(rendered.contains("--compact"))
-        XCTAssertTrue(rendered.contains("--redact"))
+        XCTAssertTrue(rendered.contains("强制开启出口脱敏"))
+        XCTAssertTrue(rendered.contains("present-report"))
         XCTAssertTrue(rendered.contains("file-stage"))
     }
 }

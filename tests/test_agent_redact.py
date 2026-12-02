@@ -112,6 +112,68 @@ class AgentRedactTest(unittest.TestCase):
                         body={"text": "林知夏妈妈您好，林知夏这周作业不错。"},
                     )
 
+    def test_enforced_redaction_global_dict_strict_unmask_and_present_report(self):
+        from wecomcatch.agent_redact_vault import (
+            enqueue_presented_report,
+            latest_presented_report,
+            redact_text_global,
+            resolve_conversation_alias,
+            rotate_ledger,
+            sync_ledger_from_archive,
+            unmask_text,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "archive.sqlite3"
+            map_path = Path(tmp) / "agent-redaction-map.json"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "CREATE TABLE conversations ("
+                    "id TEXT PRIMARY KEY, title TEXT, subtitle TEXT, preview TEXT, "
+                    "last_seen_time TEXT, unread_count INTEGER DEFAULT 0, updated_at TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO conversations VALUES "
+                    "('conv-a','林知夏妈妈','','','10:00',0,'2026-01-03T10:00:00+08:00'),"
+                    "('conv-b','周明轩爸爸','','','10:01',0,'2026-01-03T10:01:00+08:00')"
+                )
+
+            with patch.dict(os.environ, {"WECOMCATCH_REDACTION_MAP_PATH": str(map_path)}):
+                ledger = sync_ledger_from_archive(db_path)
+                self.assertEqual(len(ledger["conversations"]), 2)
+                code_a = ledger["conversations"]["conv-a"]["code"]
+                code_b = ledger["conversations"]["conv-b"]["code"]
+                self.assertEqual(resolve_conversation_alias(code_a, ledger), "conv-a")
+
+                # Global dictionary masks cross-conversation student mentions.
+                masked = redact_text_global("林知夏妈妈说周明轩今天表现很好", ledger)
+                self.assertIn(f"家长#{code_a}", masked)
+                self.assertIn(f"学生#{code_b}", masked)
+                self.assertNotIn("林知夏", masked)
+                self.assertNotIn("周明轩", masked)
+
+                # Unmask reports unresolved hallucinated tokens.
+                bad = unmask_text(f"家长#{code_a}和学生#C999", ledger)
+                self.assertEqual(bad["unresolvedTokens"], ["学生#C999"])
+                self.assertIn("林知夏妈妈", bad["text"])
+
+                # Present report unmasks locally without echoing real names in returned summary.
+                ack = enqueue_presented_report(
+                    "续班名单", f"- 家长#{code_a}：学生#{code_a}已续报", db_path
+                )
+                self.assertTrue(ack["presented"])
+                self.assertEqual(ack["unresolvedTokens"], [])
+                self.assertNotIn("林知夏", json.dumps(ack, ensure_ascii=False))
+                fetched = latest_presented_report(after_id=ack["id"] - 1)
+                self.assertIsNotNone(fetched)
+                assert fetched is not None
+                self.assertIn("林知夏妈妈", fetched["markdown"])
+
+                # Manual rotation produces valid timestamp & preserves all conversations.
+                rotated = rotate_ledger(db_path)
+                self.assertEqual(rotated["entryCount"], 2)
+                self.assertTrue(rotated["rotatedAt"])
+
 
 if __name__ == "__main__":
     unittest.main()

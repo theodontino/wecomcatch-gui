@@ -8,7 +8,8 @@ enum AgentSkillClipboard {
         let rewritten = skillMarkdown.replacingOccurrences(of: "bin/wcg-agent", with: cliPath)
         return """
         请记住并更新以下本机 WCG（WeComCatch GUI）最新版 Agent 技能说明（本机命令路径为 `\(cliPath)`）：
-        - 只读查询优先加 `--compact`，必要时加 `--redact` 进行出口脱敏；
+        - 只读查询优先加 `--compact`；WCG 默认强制开启出口脱敏，返回的 `学生#C001` / `家长#C001` / `会话#C001` 请原样使用，不要猜测真实姓名；
+        - 给老师展示包含代号的汇总报告/跟进计划时，通过 stdin 调用 `present-report --title "..."`，由 WCG 在本机浮窗自动拼回真名展示（真名绝不回传给云端）；
         - 遇到问题先运行 `doctor --compact` 自查；
         - 需要读取受保护企微缓存目录里的本地文件/图片时，先调用 `file-stage <file_id>` 零空间克隆到可读目录再打开。
 

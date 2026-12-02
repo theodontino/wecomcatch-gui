@@ -122,16 +122,20 @@ def _redact_title(entry: dict | None, fallback: str) -> str:
     return redact_text(fallback)
 
 
-def _redact_message(msg: dict, entry: dict | None) -> dict:
+def _redact_message(msg: dict, entry: dict | None, ledger: dict | None = None) -> dict:
+    from .agent_redact_vault import redact_text_global
+
     copied = dict(msg)
     if isinstance(copied.get("content"), str):
-        copied["content"] = redact_text(copied["content"], entry)
+        copied["content"] = redact_text_global(copied["content"], ledger, entry)
     if isinstance(copied.get("sender"), str) and copied["sender"]:
         copied["sender"] = f"成员#{entry['code']}" if entry else "[成员]"
     return copied
 
 
 def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
+    from .agent_redact_vault import redact_text_global
+
     ledger = _load_ledger()
     convs = ledger.setdefault("conversations", {})
     pairs: list[tuple[str, str]] = []
@@ -154,6 +158,26 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
     elif command == "conversation-files":
         conv = data.get("conversation") or {}
         pairs.append((conv.get("id", conversation_id), conv.get("title") or ""))
+    elif command == "draft-package":
+        preview = data.get("preview") if isinstance(data.get("preview"), dict) else {}
+        for item in preview.get("items") or []:
+            if isinstance(item, dict) and item.get("conversationId"):
+                pairs.append(
+                    (
+                        str(item.get("conversationId") or ""),
+                        str(item.get("conversationTitle") or item.get("studentName") or ""),
+                    )
+                )
+    elif command in {"review-list", "review"}:
+        items = data.get("items") if command == "review-list" else [data]
+        for item in items or []:
+            if isinstance(item, dict) and item.get("conversationId"):
+                pairs.append(
+                    (
+                        str(item.get("conversationId") or ""),
+                        str(item.get("conversationTitle") or ""),
+                    )
+                )
     if _register_entries(ledger, pairs):
         _save_ledger(ledger)
 
@@ -161,11 +185,14 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
     if command == "search":
         new_items = []
         for item in data.get("items") or []:
-            c = dict(item.get("conversation") or {})
+            if not isinstance(item, dict) or not isinstance(item.get("conversation"), dict):
+                new_items.append(item)
+                continue
+            c = dict(item["conversation"])
             entry = convs.get(c.get("id", ""))
             c["title"] = _redact_title(entry, c.get("title") or "")
             if isinstance(c.get("subtitle"), str):
-                c["subtitle"] = redact_text(c["subtitle"], entry)
+                c["subtitle"] = redact_text_global(c["subtitle"], ledger, entry)
             new_items.append({**item, "conversation": c})
         out["items"] = new_items
     elif command == "messages":
@@ -177,7 +204,7 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
                         convs.get(c.get("conversationId", "")), c.get("title") or ""
                     ),
                     "items": [
-                        _redact_message(m, convs.get(c.get("conversationId", "")))
+                        _redact_message(m, convs.get(c.get("conversationId", "")), ledger)
                         for m in c.get("items") or []
                     ],
                 }
@@ -185,17 +212,17 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
             ]
         else:
             entry = convs.get(conversation_id)
-            out["items"] = [_redact_message(m, entry) for m in data.get("items") or []]
+            out["items"] = [_redact_message(m, entry, ledger) for m in data.get("items") or []]
     elif command == "packet":
         entry = convs.get(data.get("conversationId", conversation_id))
         out["title"] = _redact_title(entry, data.get("title") or "")
         out["selectedContext"] = [
-            _redact_message(m, entry) for m in data.get("selectedContext") or []
+            _redact_message(m, entry, ledger) for m in data.get("selectedContext") or []
         ]
         if isinstance(out.get("markdown"), str):
-            out["markdown"] = redact_text(out["markdown"], entry)
+            out["markdown"] = redact_text_global(out["markdown"], ledger, entry)
     elif command in {"files", "file"}:
-        # Leave file paths and titles intact unless an embedded student code appears in chatMatches.
+
         def _mask_matches(matches: list[dict]) -> list[dict]:
             masked = []
             for m in matches:
@@ -204,7 +231,7 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
                 if mc.get("conversationTitle"):
                     mc["conversationTitle"] = _redact_title(entry, mc["conversationTitle"])
                 if isinstance(mc.get("content"), str):
-                    mc["content"] = redact_text(mc["content"], entry)
+                    mc["content"] = redact_text_global(mc["content"], ledger, entry)
                 masked.append(mc)
             return masked
 
@@ -224,11 +251,50 @@ def redact_payload(command: str, data: dict, conversation_id: str = "") -> dict:
         for it in data.get("items") or []:
             msg = dict(it.get("message") or {})
             if isinstance(msg.get("content"), str):
-                msg["content"] = redact_text(msg["content"], entry)
+                msg["content"] = redact_text_global(msg["content"], ledger, entry)
             if isinstance(msg.get("sender"), str) and msg["sender"]:
                 msg["sender"] = f"成员#{entry['code']}" if entry else "[成员]"
             masked_items.append({**it, "message": msg})
         out["items"] = masked_items
+    elif command == "draft-package" and isinstance(data.get("preview"), dict):
+        preview = dict(data["preview"])
+        masked_preview = []
+        for it in preview.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            item_copy = dict(it)
+            entry = convs.get(str(item_copy.get("conversationId") or ""))
+            if isinstance(item_copy.get("conversationTitle"), str):
+                item_copy["conversationTitle"] = _redact_title(
+                    entry, item_copy["conversationTitle"]
+                )
+            if isinstance(item_copy.get("studentName"), str):
+                item_copy["studentName"] = redact_text_global(
+                    item_copy["studentName"], ledger, entry
+                )
+            if isinstance(item_copy.get("text"), str):
+                item_copy["text"] = redact_text_global(item_copy["text"], ledger, entry)
+            masked_preview.append(item_copy)
+        preview["items"] = masked_preview
+        out["preview"] = preview
+    elif command in {"review-list", "review"}:
+
+        def _mask_review(item: dict) -> dict:
+            rc = dict(item)
+            entry = convs.get(str(rc.get("conversationId") or ""))
+            if isinstance(rc.get("conversationTitle"), str):
+                rc["conversationTitle"] = _redact_title(entry, rc["conversationTitle"])
+            for field in ("summary", "excerpt", "reason", "studentName"):
+                if isinstance(rc.get(field), str):
+                    rc[field] = redact_text_global(rc[field], ledger, entry)
+            return rc
+
+        if command == "review-list":
+            out["items"] = [
+                _mask_review(it) for it in data.get("items") or [] if isinstance(it, dict)
+            ]
+        else:
+            out = _mask_review(out)
     return out
 
 

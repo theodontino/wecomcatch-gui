@@ -19,13 +19,14 @@ from urllib.request import (
 
 from . import __version__
 from .agent_compact import fetch_messages_command, format_compact
-from .agent_redact import redact_payload, redaction_enabled_by_env, restore_draft_text
+from .agent_redact import redact_payload, redaction_enabled_by_env
+from .agent_redact_vault import resolve_conversation_alias, unmask_text
 
 SERVICE = "wecomcatch-gui"
 API_VERSION = "v1"
 IDENTITY_PATH = "/api/v1/runtime/identity"
 _ALLOWED = re.compile(
-    r"^/api/v1/(?:runtime/identity|sync/recommendation|evidence/status|evidence/files(?:/[^/]+)?|"
+    r"^/api/v1/(?:runtime/identity|privacy/redaction|sync/recommendation|evidence/status|evidence/files(?:/[^/]+)?|"
     r"evidence/conversations(?:/[^/]+/(?:messages|packet|files))?|"
     r"security/csrf|review-workflow/candidates(?:/[^/]+)?)$"
 )
@@ -33,10 +34,11 @@ _ALLOWED = re.compile(
 _POST_ALLOWED = re.compile(
     r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
     r"doctor/run|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|"
-    r"draft-packages/(?:preview|live-match)|conversations/[^/]+/draft)$"
+    r"draft-packages/(?:preview|live-match)|conversations/[^/]+/draft|"
+    r"privacy/redaction/present-report)$"
 )
 _WRITE_COMMANDS = {"confirm", "publish", "recover"}
-_ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill", "draft-package"}
+_ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill", "draft-package", "present-report"}
 
 _DRAFT_ITEM_ERRORS = {
     "conversation_filtered",
@@ -80,6 +82,7 @@ class AgentClient:
         self.opener = build_opener(
             ProxyHandler({}), _NoRedirect(), HTTPCookieProcessor(self.cookies)
         )
+        self.redaction_enforced = False
 
     def _get(self, path: str, params: dict | None = None):
         if not _ALLOWED.fullmatch(path):
@@ -92,6 +95,11 @@ class AgentClient:
     def _send(self, request: Request, timeout: int = 10):
         try:
             with self.opener.open(request, timeout=timeout) as response:
+                headers = getattr(response, "headers", None)
+                if headers is not None and hasattr(headers, "get"):
+                    flag = headers.get("X-WCG-Agent-Redaction")
+                    if flag is not None:
+                        self.redaction_enforced = str(flag).strip() == "1"
                 return json.load(response)
         except HTTPError as error:
             if 300 <= error.code < 400:
@@ -272,6 +280,13 @@ class AgentClient:
                 "agent_wrong_runtime", "Backend runtime identity does not match this WCG client."
             )
         return identity
+
+    def present_report(self, title: str, markdown: str) -> dict:
+        self.verify_identity()
+        return self._post(
+            "/api/v1/privacy/redaction/present-report",
+            {"title": title, "markdown": markdown},
+        )
 
     def action(
         self,
@@ -525,6 +540,7 @@ def capabilities() -> dict:
             "sync-stop",
             "draft-fill",
             "draft-package",
+            "present-report",
             "review-list",
             "review",
             "confirm",
@@ -686,6 +702,11 @@ def _parser():
     package_mode = package_cmd.add_mutually_exclusive_group()
     package_mode.add_argument("--dry-run", action="store_true")
     package_mode.add_argument("--apply", action="store_true")
+    present_cmd = commands.add_parser(
+        "present-report",
+        help="Render a pseudonymized Markdown report locally in WCG without echoing real names",
+    )
+    present_cmd.add_argument("--title", default="本地真名报告")
     commands.add_parser("review-list", help="List local review candidates")
     review = commands.add_parser("review", help="Read candidate evidence, approval and receipt")
     review.add_argument("candidate_id")
@@ -822,6 +843,31 @@ def _draft_package_stdin(apply: bool) -> tuple[dict, list[str] | None]:
     return package, item_ids
 
 
+def _strict_unmask_draft_text(text: str) -> str:
+    result = unmask_text(text)
+    if result["unresolvedTokens"]:
+        raise AgentError(
+            "redaction_unresolved_token",
+            "Unresolved pseudonym tokens remain in draft text.",
+        )
+    return result["text"]
+
+
+def _present_report_stdin(default_title: str) -> tuple[str, str]:
+    if sys.stdin.isatty():
+        raise AgentError("agent_invalid_arguments", "Report Markdown is required on stdin.")
+    raw = sys.stdin.read()
+    if not raw.strip():
+        raise AgentError("agent_invalid_arguments", "Report Markdown cannot be empty.")
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("markdown"), str):
+            return str(parsed.get("title") or default_title), parsed["markdown"]
+    except ValueError:
+        pass
+    return default_title, raw
+
+
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -852,8 +898,25 @@ def main(argv=None) -> int:
             data = capabilities()
             data["port"] = args.port
         elif args.command in _ACTION_COMMANDS:
-            if args.command == "draft-package":
+            if args.command == "present-report":
+                title, markdown = _present_report_stdin(args.title)
+                data = client.present_report(title, markdown)
+            elif args.command == "draft-package":
                 package, item_ids = _draft_package_stdin(args.apply)
+                if args.apply:
+                    client.verify_identity()
+                    if use_redact or client.redaction_enforced:
+                        items = package.get("items")
+                        if isinstance(items, list):
+                            package = {
+                                **package,
+                                "items": [
+                                    {**it, "text": _strict_unmask_draft_text(it["text"])}
+                                    if isinstance(it, dict) and isinstance(it.get("text"), str)
+                                    else it
+                                    for it in items
+                                ],
+                            }
                 data = client.draft_package(package, apply=args.apply, item_ids=item_ids)
             elif args.command == "sync-start":
                 target = args.mode
@@ -863,14 +926,14 @@ def main(argv=None) -> int:
                 body = _action_apply_body("sync-stop", args.task_id) if args.apply else None
                 data = client.action("sync-stop", args.task_id, apply=args.apply, body=body)
             else:
+                resolved_cid = resolve_conversation_alias(args.conversation_id)
                 body = (
                     _action_apply_body("draft-fill", args.conversation_id) if args.apply else None
                 )
-                if use_redact and body is not None:
-                    body = {"text": restore_draft_text(body["text"], args.conversation_id)}
-                data = client.action(
-                    "draft-fill", args.conversation_id, apply=args.apply, body=body
-                )
+                client.verify_identity()
+                if (use_redact or client.redaction_enforced) and body is not None:
+                    body = {"text": _strict_unmask_draft_text(body["text"])}
+                data = client.action("draft-fill", resolved_cid, apply=args.apply, body=body)
         elif args.command in {"review-list", "review", *_WRITE_COMMANDS}:
             candidate_id = getattr(args, "candidate_id", "")
             body = None
@@ -882,7 +945,7 @@ def main(argv=None) -> int:
                 "query": args.query,
                 "extension": args.extension,
                 "category": args.category,
-                "conversationId": args.conversation_id,
+                "conversationId": resolve_conversation_alias(args.conversation_id),
                 "startDate": args.start_date,
                 "endDate": args.end_date,
                 "limit": args.limit,
@@ -894,7 +957,7 @@ def main(argv=None) -> int:
         elif args.command == "file-stage":
             data = client.request("file-stage", args.file_id)
         elif args.command == "messages":
-            cids = args.conversation_id
+            cids = [resolve_conversation_alias(c) for c in args.conversation_id]
             if len(cids) == 1 and args.tail <= 0 and not use_compact:
                 data = client.request(
                     "messages",
@@ -933,10 +996,13 @@ def main(argv=None) -> int:
                 }
                 if args.command == "search":
                     params.update(limit=args.limit, offset=args.offset)
-            data = client.request(args.command, getattr(args, "conversation_id", ""), **params)
-        if use_redact and args.command in read_only_compact:
+            raw_cid = getattr(args, "conversation_id", "")
+            data = client.request(args.command, resolve_conversation_alias(raw_cid), **params)
+        redact_commands = read_only_compact | {"review-list", "review", "draft-package"}
+        if (use_redact or client.redaction_enforced) and args.command in redact_commands:
             cid_val = getattr(args, "conversation_id", "")
-            first_cid = cid_val[0] if isinstance(cid_val, list) and cid_val else str(cid_val)
+            first_raw = cid_val[0] if isinstance(cid_val, list) and cid_val else str(cid_val)
+            first_cid = resolve_conversation_alias(first_raw)
             data = redact_payload(args.command, data, conversation_id=first_cid)
         if use_compact:
             print(format_compact(args.command, data))

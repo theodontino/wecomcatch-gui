@@ -915,6 +915,29 @@ final class APIClient {
         try await post("api/v1/doctor/run")
     }
 
+    func fetchRedactionStatus() async throws -> RedactionStatusResponse {
+        try await get("api/v1/privacy/redaction")
+    }
+
+    func toggleRedaction(enabled: Bool) async throws -> RedactionStatusResponse {
+        try await post("api/v1/privacy/redaction/toggle", body: RedactionToggleRequest(enabled: enabled))
+    }
+
+    func rotateRedactionLedger() async throws -> RedactionStatusResponse {
+        try await post("api/v1/privacy/redaction/rotate")
+    }
+
+    func unmaskRedactionText(_ text: String) async throws -> RedactionUnmaskResponse {
+        try await post("api/v1/privacy/redaction/unmask", body: RedactionUnmaskRequest(text: text))
+    }
+
+    func fetchLatestPresentedReport(afterId: Int) async throws -> PresentedReportEnvelope {
+        try await get(
+            "api/v1/privacy/redaction/reports/latest",
+            query: [URLQueryItem(name: "afterId", value: String(afterId))]
+        )
+    }
+
     /// POST /api/v1/settings/operations — 独立版本化的企微受控操作授权。
     func saveDraftOperations(
         enabled: Bool,

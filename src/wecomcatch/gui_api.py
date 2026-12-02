@@ -16,7 +16,7 @@ from threading import Lock
 from time import perf_counter
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -848,7 +848,10 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
         return response
 
     @app.get("/api/v1/runtime/identity")
-    def runtime_identity():
+    def runtime_identity(response: Response):
+        from .agent_redact_vault import is_agent_redaction_enforced
+
+        response.headers["X-WCG-Agent-Redaction"] = "1" if is_agent_redaction_enforced() else "0"
         identity = {
             "service": "wecomcatch-gui",
             "apiVersion": "v1",
@@ -862,6 +865,54 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     @app.post("/api/v1/doctor/run")
     def doctor():
         return run_doctor()
+
+    @app.get("/api/v1/privacy/redaction")
+    def privacy_redaction_status():
+        from .agent_redact_vault import redaction_status, sync_ledger_from_archive
+
+        sync_ledger_from_archive(DATABASE_PATH)
+        return redaction_status()
+
+    @app.post("/api/v1/privacy/redaction/toggle")
+    def privacy_redaction_toggle(payload: dict):
+        from .agent_redact_vault import set_agent_redaction_enforced, sync_ledger_from_archive
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+            raise HTTPException(status_code=400, detail="enabled boolean is required")
+        sync_ledger_from_archive(DATABASE_PATH)
+        return set_agent_redaction_enforced(payload["enabled"])
+
+    @app.post("/api/v1/privacy/redaction/rotate")
+    def privacy_redaction_rotate():
+        from .agent_redact_vault import redaction_status, rotate_ledger
+
+        rotate_ledger(DATABASE_PATH)
+        return redaction_status()
+
+    @app.post("/api/v1/privacy/redaction/unmask")
+    def privacy_redaction_unmask(payload: dict):
+        from .agent_redact_vault import sync_ledger_from_archive, unmask_text
+
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(text, str):
+            raise HTTPException(status_code=400, detail="text string is required")
+        ledger = sync_ledger_from_archive(DATABASE_PATH)
+        return unmask_text(text, ledger)
+
+    @app.post("/api/v1/privacy/redaction/present-report")
+    def privacy_redaction_present_report(payload: dict):
+        from .agent_redact_vault import enqueue_presented_report
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("markdown"), str):
+            raise HTTPException(status_code=400, detail="markdown string is required")
+        title = str(payload.get("title") or "本地真名报告")[:120]
+        return enqueue_presented_report(title, payload["markdown"], DATABASE_PATH)
+
+    @app.get("/api/v1/privacy/redaction/reports/latest")
+    def privacy_redaction_latest_report(afterId: int = 0):
+        from .agent_redact_vault import latest_presented_report
+
+        return {"report": latest_presented_report(after_id=max(0, int(afterId)))}
 
     @app.get("/api/v1/overview")
     def overview():

@@ -4,6 +4,7 @@ import SwiftUI
 
 struct HarnessCockpitBar: View {
     @Environment(AppModel.self) private var appModel
+    @ObservedObject private var redaction = RedactionPanelController.shared
 
     var body: some View {
         @Bindable var idleSync = appModel.idleSync
@@ -30,12 +31,42 @@ struct HarnessCockpitBar: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .font(.callout)
+                    Toggle(
+                        "强制脱敏",
+                        isOn: Binding(
+                            get: { redaction.enabled },
+                            set: { value in Task { await redaction.setEnabled(value) } }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.callout)
+                    .help("开启后外部 Agent 只能看到学生/家长代号，无法通过参数关闭")
                 }
 
                 Divider()
                     .frame(height: 22)
 
                 HStack(spacing: 8) {
+                    Button {
+                        if redaction.clipboardTokenCount > 0 {
+                            Task { await redaction.revealClipboard() }
+                        } else {
+                            redaction.openManualPanel()
+                        }
+                    } label: {
+                        Label(
+                            redaction.clipboardTokenCount > 0
+                                ? "还原(\(redaction.clipboardTokenCount))"
+                                : "真名转译",
+                            systemImage: "lock.open.display"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(redaction.clipboardTokenCount > 0 ? .green : nil)
+                    .controlSize(.small)
+                    .help("打开本地真名转译浮窗或一键还原刚复制的代号（快捷键 ⌘⇧U）")
+
                     Button {
                         if AgentSkillClipboard.copyLatestSkill() {
                             appModel.notify("已复制最新 Agent 技能到剪贴板，去聊天框 ⌘V 粘贴即可")

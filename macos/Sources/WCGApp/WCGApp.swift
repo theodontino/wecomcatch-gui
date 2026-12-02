@@ -22,6 +22,7 @@ struct WCGApp: App {
     @NSApplicationDelegateAdaptor(WCGApplicationDelegate.self) private var appDelegate
     @State private var appModel = AppModel()
     @ObservedObject private var islandOverlay = WCGIslandOverlay.shared
+    @ObservedObject private var redactionPanel = RedactionPanelController.shared
     @AppStorage("wcc-theme") private var theme: String = "system"
 
     var body: some Scene {
@@ -33,6 +34,7 @@ struct WCGApp: App {
                 .preferredColorScheme(colorScheme)
                 .task {
                     islandOverlay.install(appModel: appModel)
+                    redactionPanel.install(appModel: appModel)
                     await appModel.probeBackend()
                 }
         }
@@ -70,6 +72,24 @@ struct WCGApp: App {
                 Divider()
 
                 Toggle("顶部灵动岛提示", isOn: $islandOverlay.enabled)
+
+                Toggle(
+                    "强制 Agent 出口脱敏",
+                    isOn: Binding(
+                        get: { redactionPanel.enabled },
+                        set: { value in Task { await redactionPanel.setEnabled(value) } }
+                    )
+                )
+
+                Button("真名转译浮窗") {
+                    redactionPanel.openManualPanel()
+                }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
+
+                Button("一键还原剪贴板代号") {
+                    Task { await redactionPanel.revealClipboard() }
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
 
                 Button("复制最新 Agent 技能") {
                     if AgentSkillClipboard.copyLatestSkill() {
