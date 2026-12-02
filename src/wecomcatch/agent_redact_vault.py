@@ -52,19 +52,50 @@ def set_agent_redaction_enforced(enabled: bool) -> dict:
     return redaction_status(stored=settings)
 
 
+def _read_archive_conversations(db_path: Path | None) -> list[tuple[str, str]]:
+    if db_path is None or not db_path.exists():
+        return []
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "conversation_registry" in tables and "conversation_observations" in tables:
+                rows = conn.execute(
+                    """
+                    SELECT r.registry_id,
+                           COALESCE(
+                               (SELECT o.observed_title
+                                  FROM conversation_observations o
+                                 WHERE o.registry_id = r.registry_id
+                                 ORDER BY o.id DESC LIMIT 1),
+                               r.identity_hint
+                           )
+                      FROM conversation_registry r
+                     ORDER BY r.registry_id
+                    """
+                ).fetchall()
+                return [(str(cid), str(title or "")) for cid, title in rows if cid]
+            if "conversations" in tables:
+                rows = conn.execute("SELECT id, title FROM conversations ORDER BY id").fetchall()
+                return [(str(cid), str(title or "")) for cid, title in rows if cid]
+    except sqlite3.Error:
+        return []
+    return []
+
+
 def sync_ledger_from_archive(db_path: Path | None = None) -> dict:
     """Populate stable codes for all archived conversations without rotating existing ones."""
     ledger = _load_ledger()
-    if db_path is None or not db_path.exists():
+    rows = _read_archive_conversations(db_path)
+    if not rows:
         return ledger
     convs = ledger.setdefault("conversations", {})
     next_idx = int(ledger.get("nextIndex") or 1)
     changed = False
-    try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-            rows = conn.execute("SELECT id, title FROM conversations ORDER BY id").fetchall()
-    except sqlite3.Error:
-        return ledger
     for cid, title in rows:
         if not cid:
             continue
@@ -100,14 +131,8 @@ def rotate_ledger(db_path: Path | None = None) -> dict:
         for cid, item in (old.get("conversations") or {}).items()
         if cid
     }
-    if db_path is not None and db_path.exists():
-        try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-                for cid, title in conn.execute("SELECT id, title FROM conversations").fetchall():
-                    if cid:
-                        entries[str(cid)] = str(title or "")
-        except sqlite3.Error:
-            pass
+    for cid, title in _read_archive_conversations(db_path):
+        entries[cid] = title
     cids = list(entries.keys())
     random.SystemRandom().shuffle(cids)
     new_convs: dict[str, dict] = {}
