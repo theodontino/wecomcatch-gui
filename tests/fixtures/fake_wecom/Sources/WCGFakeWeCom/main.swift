@@ -249,6 +249,7 @@ private final class FakeWeComController: NSWindowController, NSTableViewDataSour
         composer.isRichText = false
         composer.isAutomaticQuoteSubstitutionEnabled = false
         composer.setAccessibilityLabel("草稿输入框")
+        composer.frame = NSRect(x: 0, y: 0, width: 600, height: 100)
         let composerScroll = NSScrollView()
         composerScroll.documentView = composer
         composerScroll.hasVerticalScroller = true

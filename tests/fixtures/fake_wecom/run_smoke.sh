@@ -32,7 +32,7 @@ swift build \
     --scratch-path "$TMP_ROOT/swift-build" \
     -Xswiftc -warnings-as-errors
 
-FAKE_EXECUTABLE="$(find "$TMP_ROOT/swift-build" -type f -path '*/debug/WCGFakeWeCom' -perm -111 -print -quit)"
+FAKE_EXECUTABLE="$(find "$TMP_ROOT/swift-build" -type f -path '*/[Dd]ebug/WCGFakeWeCom' -perm -111 -print -quit)"
 if [[ -z "$FAKE_EXECUTABLE" ]]; then
     echo "Swift fake WeCom executable was not produced" >&2
     exit 1
