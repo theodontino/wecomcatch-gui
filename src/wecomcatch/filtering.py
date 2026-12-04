@@ -1,12 +1,27 @@
 import re
 
+# 企微侧边栏中的系统二级折叠文件夹：点击会切进子列表、顶掉主会话列表，必须始终跳过不点开。
+SYSTEM_FOLDER_TITLES = frozenset(
+    {
+        "应用提醒",
+        "App Notifications",
+        "App Reminders",
+        "折叠置顶聊天",
+        "折叠的群聊",
+        "折叠的聊天",
+    }
+)
+
 
 def conversation_filter(candidate: dict, config: dict) -> dict:
+    title = (candidate.get("title") or "").strip()
+    if title in SYSTEM_FOLDER_TITLES:
+        return {"excluded": True, "reason": "system_folder_navigation"}
+
     settings = config.get("conversation_filter", {})
     if not settings.get("enabled", False):
         return {"excluded": False, "reason": None}
 
-    title = candidate.get("title") or ""
     subtitle = candidate.get("subtitle") or ""
     conversation_id = candidate.get("id") or candidate.get("conversation_id") or ""
     mode = settings.get("mode") or (

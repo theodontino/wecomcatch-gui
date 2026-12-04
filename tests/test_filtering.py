@@ -31,6 +31,13 @@ class ConversationFilterTest(unittest.TestCase):
 
         self.assertFalse(candidates[0]["archive_filter"]["excluded"])
 
+    def test_always_excludes_system_folder_navigation_even_when_filter_disabled(self):
+        disabled_config = {"conversation_filter": {"enabled": False}}
+        for title in ("应用提醒", "折叠的群聊", "折叠置顶聊天"):
+            result = conversation_filter({"title": title, "subtitle": "行业资讯"}, disabled_config)
+            self.assertTrue(result["excluded"])
+            self.assertEqual("system_folder_navigation", result["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
