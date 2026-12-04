@@ -13,7 +13,7 @@ class VersionConsistencyTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         project_text = (root / "pyproject.toml").read_text(encoding="utf-8")
         project_version = re.search(r'(?m)^version = "([^"]+)"$', project_text).group(1)
-        self.assertEqual("0.8.2", __version__)
+        self.assertEqual("0.8.3", __version__)
         self.assertEqual(__version__, project_version)
         build_script = (root / "macos" / "scripts" / "build_app.sh").read_text(encoding="utf-8")
         self.assertIn("WCGBuildTime", build_script)
