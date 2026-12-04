@@ -1458,6 +1458,44 @@ class GuiTaskManager:
         if task is not None and emit:
             self._emit_locked("task-removed", {"id": task_id})
 
+    def emit_draft_progress(
+        self,
+        task_id: str,
+        status: str,
+        completed: int,
+        total: int,
+        failed: int = 0,
+        phase: str = "",
+    ) -> None:
+        """Broadcast an ephemeral no-send draft-fill progress event to SSE listeners.
+
+        Never persists to SQLite and never includes draft text or real names.
+        """
+        safe_total = max(1, int(total))
+        safe_completed = max(0, min(int(completed), safe_total))
+        safe_failed = max(0, int(failed))
+        progress = (
+            100
+            if status in {"completed", "partial"}
+            else min(99, int((safe_completed / safe_total) * 100))
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "id": task_id,
+            "command": "draft-fill",
+            "status": status,
+            "progress": progress,
+            "phase": phase,
+            "completedCount": safe_completed,
+            "remainingCount": max(0, safe_total - safe_completed),
+            "failedCount": safe_failed,
+            "canStop": False,
+            "createdAt": now,
+            "updatedAt": now,
+        }
+        with self._condition:
+            self._emit_locked("task", payload)
+
     def _emit_locked(self, event_type: str, data: dict) -> None:
         if event_type == "task":
             data = public_task(data)

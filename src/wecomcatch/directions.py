@@ -5,7 +5,13 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from .accessibility import inspect
-from .database import direction_counts, direction_coverage, initialize, merge_messages
+from .database import (
+    direction_counts,
+    direction_coverage,
+    direction_coverage_for_ids,
+    initialize,
+    merge_messages,
+)
 from .extraction import extract_current_conversation
 from .navigation import get_message_scroll, read_visible_messages, scroll_message_history
 from .paths import RUNS_DIR
@@ -16,21 +22,30 @@ def classify_current_directions(
     config: dict,
     expected_conversation: dict = None,
     stop_requested=None,
+    verified_conversation: Optional[dict] = None,
+    target_message_ids: Optional[list] = None,
 ) -> dict:
     initialize()
-    path, payload = inspect(
-        config["application_names"],
-        config.get("accessibility_max_depth", 30),
-        config.get("accessibility_max_children", 2000),
-        visible_messages_only=True,
-        current_conversation_only=True,
-    )
-    selected = _validated_conversation(
-        extract_current_conversation(payload, str(path))["conversation"],
-        expected_conversation,
-    )
+    if verified_conversation is not None:
+        selected = _validated_conversation(verified_conversation, expected_conversation)
+    else:
+        path, payload = inspect(
+            config["application_names"],
+            config.get("accessibility_max_depth", 30),
+            config.get("accessibility_max_children", 2000),
+            visible_messages_only=True,
+            current_conversation_only=True,
+        )
+        selected = _validated_conversation(
+            extract_current_conversation(payload, str(path))["conversation"],
+            expected_conversation,
+        )
 
-    coverage_before = direction_coverage(selected["id"])
+    incremental_scope = target_message_ids is not None
+    if incremental_scope:
+        coverage_before = direction_coverage_for_ids(selected["id"], target_message_ids)
+    else:
+        coverage_before = direction_coverage(selected["id"])
 
     report = {
         "run_id": f"directions-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
@@ -40,6 +55,7 @@ def classify_current_directions(
         "page_count": 0,
         "pages": [],
         "coverage_before": coverage_before,
+        "incremental_scope": incremental_scope,
         "status": "running",
         "safety_mode": "no_outbound_communication",
     }
@@ -51,7 +67,11 @@ def classify_current_directions(
         report["coverage_after"] = coverage_before
         report["direction_counts"] = direction_counts(selected["id"])
         report["status"] = "complete"
-        report["skipped_reason"] = "no_unknown_text_directions"
+        report["skipped_reason"] = (
+            "no_new_incremental_messages"
+            if incremental_scope and not target_message_ids
+            else "no_unknown_text_directions"
+        )
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
         _persist(report)
         return report
@@ -139,7 +159,11 @@ def classify_current_directions(
                 }
             )
             report["page_count"] = len(report["pages"])
-            current_coverage = direction_coverage(selected["id"])
+            current_coverage = (
+                direction_coverage_for_ids(selected["id"], target_message_ids)
+                if incremental_scope
+                else direction_coverage(selected["id"])
+            )
             report["coverage_after"] = current_coverage
             if page_index % 10 == 0 or page_index + 1 == page_count:
                 report["covered_source_rows"] = len(covered_rows)
@@ -148,7 +172,11 @@ def classify_current_directions(
                 report["stopped_early"] = True
                 break
         report["direction_counts"] = direction_counts(selected["id"])
-        report["coverage_after"] = direction_coverage(selected["id"])
+        report["coverage_after"] = (
+            direction_coverage_for_ids(selected["id"], target_message_ids)
+            if incremental_scope
+            else direction_coverage(selected["id"])
+        )
         report["covered_source_rows"] = len(covered_rows)
         if (
             report.get("stopped_reason") == "teacher_requested"

@@ -257,12 +257,13 @@ extension TaskInfo {
     }
 
     var controlsWeComWindow: Bool {
-        isActive && ["sync-start", "direction-repair"].contains(command)
+        isActive && ["sync-start", "direction-repair", "draft-fill"].contains(command)
     }
 
     var displayTitle: String {
         switch command {
         case "sync-start": return "企微同步"
+        case "draft-fill": return "草稿填入"
         case "export": return "归档导出"
         case "roster-gate": return "确定性初筛"
         case "triage-publish": return "LLM 筛选与中转发布"

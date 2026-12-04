@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 from fastapi import FastAPI
 
+from .attachment_index import conversation_attachment_index, refresh_attachment_index
 from .evidence_browser import (
     MESSAGE_FIELDS,
     MESSAGE_ORDER,
@@ -346,9 +347,14 @@ class LocalFileService:
         self,
         archive_path: Callable[[], Path],
         wecom_root: Callable[[], Path],
+        gui_database_path: Callable[[], Path],
     ):
         self.archive_path = archive_path
         self.wecom_root = wecom_root
+        self.gui_database_path = gui_database_path
+
+    def _refresh_index(self, scan: dict) -> dict:
+        return refresh_attachment_index(self.gui_database_path(), self.archive_path(), scan)
 
     def list_files(
         self,
@@ -364,6 +370,7 @@ class LocalFileService:
         _validate_dates(startDate, endDate)
         limit, offset = max(1, min(limit, 250)), max(0, offset)
         scan = scan_local_wecom_files(self.wecom_root())
+        attachment_index = self._refresh_index(scan)
         ext_filter = extension.strip().lower()
         if ext_filter and not ext_filter.startswith("."):
             ext_filter = "." + ext_filter
@@ -403,6 +410,7 @@ class LocalFileService:
                 "accessible": scan["accessible"],
                 "accessReason": scan["reason"],
                 "archiveAvailable": False,
+                "attachmentIndex": attachment_index,
             }
 
         with _read_archive(self.archive_path()) as connection:
@@ -425,6 +433,7 @@ class LocalFileService:
                 "accessible": scan["accessible"],
                 "accessReason": scan["reason"],
                 "archiveAvailable": True,
+                "attachmentIndex": attachment_index,
             }
 
         enriched = []
@@ -447,10 +456,12 @@ class LocalFileService:
             "accessible": scan["accessible"],
             "accessReason": scan["reason"],
             "archiveAvailable": True,
+            "attachmentIndex": attachment_index,
         }
 
     def file_detail(self, file_id: str) -> dict:
         scan = scan_local_wecom_files(self.wecom_root())
+        attachment_index = self._refresh_index(scan)
         record = next((item for item in scan["files"] if item["id"] == file_id), None)
         if record is None:
             raise _error(404, "evidence_file_not_found", "未找到对应的本机企微文件")
@@ -465,10 +476,12 @@ class LocalFileService:
             "matchStatus": status,
             "chatMatches": matches,
             "archiveAvailable": archive_available,
+            "attachmentIndex": attachment_index,
         }
 
     def stage_file(self, file_id: str) -> dict:
         scan = scan_local_wecom_files(self.wecom_root())
+        self._refresh_index(scan)
         if not scan["accessible"]:
             raise _error(503, "evidence_local_files_unavailable", "本地企微文件目录不可访问")
         target = next((item for item in scan["files"] if item["id"] == file_id), None)
@@ -489,6 +502,8 @@ class LocalFileService:
     ) -> dict:
         _validate_dates(startDate, endDate)
         scan = scan_local_wecom_files(self.wecom_root())
+        attachment_index = self._refresh_index(scan)
+        indexed_messages = conversation_attachment_index(self.gui_database_path(), conversation_id)
         files_by_title: dict[str, list[dict]] = {}
         for record in scan["files"]:
             files_by_title.setdefault(record["title"].casefold(), []).append(record)
@@ -526,10 +541,13 @@ class LocalFileService:
                             seen_ids.add(record["id"])
                             matched_records.append(record)
             mentioned = list(dict.fromkeys(_FILENAME_MENTION_RE.findall(content)))
-            if not matched_records and not mentioned:
+            indexed_attachment = indexed_messages.get(row["id"])
+            if not matched_records and not mentioned and not indexed_attachment:
                 continue
             status = (
-                "not_downloaded_locally"
+                "unresolved_local_file"
+                if indexed_attachment and not matched_records
+                else "not_downloaded_locally"
                 if not matched_records
                 else "matched"
                 if len(matched_records) == 1
@@ -550,6 +568,7 @@ class LocalFileService:
                     "matchStatus": status,
                     "mentionedFilenames": mentioned,
                     "localFiles": [_strip_internal(record) for record in matched_records],
+                    "attachmentIndex": indexed_attachment,
                 }
             )
         return {
@@ -562,6 +581,7 @@ class LocalFileService:
             "accessReason": scan["reason"],
             "total": len(items),
             "items": items,
+            "attachmentIndex": attachment_index,
         }
 
 
@@ -579,8 +599,9 @@ def register_local_file_routes(
     app: FastAPI,
     archive_path: Callable[[], Path],
     wecom_root: Callable[[], Path],
+    gui_database_path: Callable[[], Path],
 ) -> None:
-    service = LocalFileService(archive_path, wecom_root)
+    service = LocalFileService(archive_path, wecom_root, gui_database_path)
     app.get("/api/v1/evidence/files")(service.list_files)
     app.get("/api/v1/evidence/files/{file_id}")(service.file_detail)
     app.post("/api/v1/evidence/files/{file_id}/stage")(service.stage_file)

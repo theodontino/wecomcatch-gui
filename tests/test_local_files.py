@@ -534,3 +534,47 @@ class LocalFileExportTest(unittest.TestCase):
         self.assertTrue(data["zeroExtraWeComDownload"])
         self.assertTrue(Path(data["stagedPath"]).exists())
         self.assertIn("agent-staged", data["stagedPath"])
+
+    def test_attachment_index_persists_metadata_and_photo_request_anchor_without_bytes(self):
+        import sqlite3
+
+        with sqlite3.connect(self.archive_path) as db:
+            db.execute(
+                "INSERT INTO messages (id,conversation_id,content,sent_at,time_context,direction,sequence_order,message_type,created_at) "
+                "VALUES ('m-photo-request','conv-beta','请发一张孩子近照','2026-09-11T08:31:00+08:00','2026-09-11 08:31','outgoing',20,'text','2026-09-11')"
+            )
+            db.execute(
+                "INSERT INTO messages (id,conversation_id,content,sent_at,time_context,direction,sequence_order,message_type,created_at) "
+                "VALUES ('m-photo-reply','conv-beta','[attachment:image]','2026-09-11T08:32:00+08:00','2026-09-11 08:32','incoming',21,'image','2026-09-11')"
+            )
+
+        response = self.client.get("/api/v1/evidence/files", params={"limit": 1})
+        self.assertEqual(200, response.status_code)
+        summary = response.json()["attachmentIndex"]
+        self.assertEqual(3, summary["availableFileCount"])
+        self.assertEqual(1, summary["photoRequestCandidateCount"])
+        self.assertEqual(0, summary["resolvedCandidateCount"])
+        self.assertFalse(summary["storesImageBytes"])
+
+        conversation = self.client.get("/api/v1/evidence/conversations/conv-beta/files")
+        self.assertEqual(200, conversation.status_code)
+        self.assertTrue(conversation.json()["attachmentIndex"]["unchanged"])
+        photo = next(
+            item
+            for item in conversation.json()["items"]
+            if item["message"]["id"] == "m-photo-reply"
+        )
+        self.assertEqual("unresolved_local_file", photo["matchStatus"])
+        self.assertEqual("photo_request_followup", photo["attachmentIndex"]["candidateState"])
+        self.assertEqual("m-photo-request", photo["attachmentIndex"]["requestMessageId"])
+        self.assertEqual(1, photo["attachmentIndex"]["requestDistance"])
+        self.assertEqual("unresolved", photo["attachmentIndex"]["localMatchKind"])
+
+        with sqlite3.connect(self.gui_path) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(local_attachment_files)")}
+            self.assertNotIn("content", columns)
+            self.assertNotIn("blob", columns)
+            indexed = db.execute(
+                "SELECT candidate_state, local_file_id FROM message_attachment_index WHERE message_id='m-photo-reply'"
+            ).fetchone()
+        self.assertEqual(("photo_request_followup", None), indexed)

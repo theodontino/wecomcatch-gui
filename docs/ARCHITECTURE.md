@@ -205,6 +205,17 @@ table. Direction repair scans visible message pages and runs only while text
 messages with unknown direction remain. Non-text attachment placeholders do
 not trigger direction repair.
 
+## Local attachment index
+
+The existing local-file evidence read builds a persistent metadata index in the
+independent GUI database. It records cache-relative file metadata separately
+from archived attachment-message anchors and stores no image bytes. Image
+attachments shortly following an explicit request for a child's photo are
+marked as review candidates. Placeholder-only messages remain unresolved until
+an exact local file identity is available; broad timestamp proximity is never
+promoted to a confirmed message-file binding. Teacher confirmation remains
+mandatory before the existing Student Track photo handoff can stage a file.
+
 ## Completeness states
 
 - `complete`: the client exposed an unambiguous start-of-history boundary.

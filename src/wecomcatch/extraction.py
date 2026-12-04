@@ -10,6 +10,7 @@ from .accessibility import (
 )
 from .layout import _find_message_table
 from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
+from .visible import classify_bubble_direction, extract_avatar_boxes_from_nodes
 
 
 def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
@@ -40,15 +41,6 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
     table_size = message_table.get("size") or {}
     table_x = table_position.get("x")
     table_width = table_size.get("width")
-    center_x = (
-        table_x + table_width / 2
-        if isinstance(table_x, (int, float))
-        and not isinstance(table_x, bool)
-        and isinstance(table_width, (int, float))
-        and not isinstance(table_width, bool)
-        and table_width > 0
-        else None
-    )
     time_context = None
     sent_at = None
     messages = []
@@ -69,11 +61,20 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
                 sent_at = resolved.isoformat()
             break
         content_fields = [field for field in fields if field["role"] == "AXTextArea"]
-        image_count = sum(1 for node, _ in _walk(row, []) if node.get("role") == "AXImage")
+        row_images = [node for node, _ in _walk(row, []) if node.get("role") == "AXImage"]
+        image_count = len(row_images)
+        avatar_boxes = extract_avatar_boxes_from_nodes(row_images)
         if content_fields:
             for field in content_fields:
                 content = field["text"]
-                direction = _direction(field, center_x)
+                direction, confidence = classify_bubble_direction(
+                    field.get("x"),
+                    field.get("width"),
+                    table_x,
+                    table_width,
+                    avatar_boxes=avatar_boxes,
+                    base_confidence=0.85,
+                )
                 key = (content, time_context, direction)
                 occurrence[key] = occurrence.get(key, 0) + 1
                 messages.append(
@@ -87,6 +88,7 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
                         occurrence[key],
                         source_snapshot,
                         sent_at,
+                        confidence=confidence,
                     )
                 )
         elif image_count:
@@ -131,6 +133,7 @@ def _message(
     occurrence,
     source_snapshot,
     sent_at=None,
+    confidence=None,
 ):
     identity = json.dumps(
         [conversation_id, content, message_type, direction, time_context, occurrence],
@@ -138,6 +141,9 @@ def _message(
         separators=(",", ":"),
     )
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    resolved_confidence = (
+        float(confidence) if confidence is not None else (0.85 if direction != "unknown" else 0.65)
+    )
     return {
         "id": f"sha256:{digest}",
         "conversation_id": conversation_id,
@@ -149,6 +155,6 @@ def _message(
         "content": content,
         "source_snapshot": source_snapshot,
         "source_row": row_index,
-        "confidence": 0.85 if direction != "unknown" else 0.65,
+        "confidence": resolved_confidence,
         "extracted_at": datetime.now(timezone.utc).isoformat(),
     }

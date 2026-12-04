@@ -1010,12 +1010,14 @@ def merge_messages(
             "matched": 0,
             "skipped": 0,
             "updated_message_ids": [],
+            "inserted_message_ids": [],
         }
     conversation_id = messages[0]["conversation_id"]
     if any(message["conversation_id"] != conversation_id for message in messages):
         raise ValueError("all messages in a snapshot must belong to one conversation")
     inserted = updated = matched = skipped = 0
     updated_message_ids = []
+    inserted_message_ids = []
     with connect() as connection:
         _ensure_registry_row(connection, conversation_id)
         existing = connection.execute(
@@ -1095,10 +1097,15 @@ def merge_messages(
                 known_directions = {"incoming", "outgoing"}
                 same_message_identity = (
                     row["content"] == message.get("content")
-                    and row["source_row"] is not None
-                    and message.get("source_row") is not None
-                    and row["source_row"] == message.get("source_row")
                     and _times_are_exact(row, message)
+                    and (
+                        canonical_order
+                        or (
+                            row["source_row"] is not None
+                            and message.get("source_row") is not None
+                            and row["source_row"] == message.get("source_row")
+                        )
+                    )
                 )
                 if new_direction not in known_directions:
                     direction_better = False
@@ -1171,13 +1178,16 @@ def merge_messages(
                     message["extracted_at"],
                 ),
             )
-            inserted += cursor.rowcount
+            if cursor.rowcount:
+                inserted += cursor.rowcount
+                inserted_message_ids.append(message_id)
     return {
         "inserted": inserted,
         "updated": updated,
         "matched": matched,
         "skipped": skipped,
         "updated_message_ids": updated_message_ids,
+        "inserted_message_ids": inserted_message_ids,
     }
 
 
@@ -1241,6 +1251,30 @@ def direction_coverage(conversation_id: str) -> dict:
             FROM messages WHERE conversation_id=?
             """,
             (conversation_id,),
+        ).fetchone()
+    return {key: int(row[key] or 0) for key in row.keys()}
+
+
+def direction_coverage_for_ids(conversation_id: str, message_ids: list) -> dict:
+    """Compute text direction coverage restricted to a specific subset of message IDs."""
+    ids = [str(mid) for mid in (message_ids or []) if mid]
+    if not ids:
+        return {"text_total": 0, "text_known": 0, "text_unknown": 0, "non_text_total": 0}
+    initialize()
+    placeholders = ",".join("?" for _ in ids)
+    with connect() as connection:
+        row = connection.execute(
+            f"""
+            SELECT
+                SUM(CASE WHEN message_type = 'text' THEN 1 ELSE 0 END) AS text_total,
+                SUM(CASE WHEN message_type = 'text' AND direction IN ('incoming', 'outgoing')
+                    THEN 1 ELSE 0 END) AS text_known,
+                SUM(CASE WHEN message_type = 'text' AND COALESCE(direction, 'unknown') = 'unknown'
+                    THEN 1 ELSE 0 END) AS text_unknown,
+                SUM(CASE WHEN message_type != 'text' THEN 1 ELSE 0 END) AS non_text_total
+            FROM messages WHERE conversation_id = ? AND id IN ({placeholders})
+            """,
+            (conversation_id, *ids),
         ).fetchone()
     return {key: int(row[key] or 0) for key in row.keys()}
 

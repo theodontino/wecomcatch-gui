@@ -123,3 +123,18 @@ their rows. New downstream integrations must consume handoff message packages.
 Summary selection is capped at 50 conversations. Initial and rebuild plans
 can use a user-selected start date; subsequent plans always continue after the
 stored watermark. Summary chunks do not cross an `Asia/Shanghai` calendar day.
+
+## Local attachment index
+
+WCG keeps attachment metadata in the independent GUI database; image and file
+bytes never enter SQLite. `local_attachment_files` records the stable local file
+ID, cache-relative path, type, size, modified time and current availability.
+Rows remain as unavailable history when WeCom evicts a cache file.
+
+`message_attachment_index` records archive message identity, conversation,
+sequence position, direction and whether an image follows an explicit request
+for a child's photo. It deliberately does not duplicate message bodies,
+conversation titles or student names. Exact filename matches may bind a message
+to a local file; placeholder-only image messages remain `unresolved` instead of
+being guessed from a broad timestamp window. Teacher confirmation is still
+required before a local image enters the Student Track photo handoff.

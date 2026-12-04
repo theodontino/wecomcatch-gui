@@ -28,6 +28,7 @@ IDENTITY_PATH = "/api/v1/runtime/identity"
 _ALLOWED = re.compile(
     r"^/api/v1/(?:runtime/identity|privacy/redaction|sync/recommendation|evidence/status|evidence/files(?:/[^/]+)?|"
     r"evidence/conversations(?:/[^/]+/(?:messages|packet|files))?|"
+    r"student-photo-handoffs(?:/[^/]+/content)?|"
     r"security/csrf|review-workflow/candidates(?:/[^/]+)?)$"
 )
 
@@ -35,10 +36,17 @@ _POST_ALLOWED = re.compile(
     r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
     r"doctor/run|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|"
     r"draft-packages/(?:preview|live-match)|conversations/[^/]+/draft|"
-    r"privacy/redaction/present-report)$"
+    r"privacy/redaction/present-report|student-photo-handoffs)$"
 )
 _WRITE_COMMANDS = {"confirm", "publish", "recover"}
-_ACTION_COMMANDS = {"sync-start", "sync-stop", "draft-fill", "draft-package", "present-report"}
+_ACTION_COMMANDS = {
+    "sync-start",
+    "sync-stop",
+    "draft-fill",
+    "draft-package",
+    "present-report",
+    "photo-handoff",
+}
 
 _DRAFT_ITEM_ERRORS = {
     "conversation_filtered",
@@ -338,6 +346,36 @@ class AgentClient:
                 {"text": body["text"]},
                 timeout=45,
             )
+        if command == "photo-handoff":
+            if not target or target in {".", ".."} or not isinstance(body, dict):
+                raise AgentError(
+                    "agent_invalid_arguments", "A file ID and student ID are required."
+                )
+            student_id = body.get("studentId")
+            if not isinstance(student_id, str) or not student_id.strip():
+                raise AgentError("agent_invalid_arguments", "A student ID is required.")
+            file_detail = self._get(f"/api/v1/evidence/files/{quote(target, safe='')}")
+            record = file_detail.get("file") if isinstance(file_detail, dict) else None
+            if not isinstance(record, dict) or record.get("category") != "image":
+                raise AgentError("agent_invalid_arguments", "Selected local file must be an image.")
+            if not apply:
+                return {
+                    "action": "photo-handoff",
+                    "dryRun": True,
+                    "fileId": target,
+                    "studentId": student_id,
+                    "title": record.get("title"),
+                    "requiresTeacherConfirmation": True,
+                    "messageSent": False,
+                }
+            return self._post(
+                "/api/v1/student-photo-handoffs",
+                {
+                    "fileId": target,
+                    "studentId": student_id,
+                    "teacherConfirmedSelection": True,
+                },
+            )
         raise AgentError("agent_invalid_arguments", "Unknown action command.")
 
     def draft_package(
@@ -403,6 +441,18 @@ class AgentClient:
                 if isinstance(item, dict) and isinstance(item.get("conversationId"), str)
             }
 
+        ready_total = sum(
+            1
+            for item_id in sorted(selected)
+            if (preview_by_id.get(item_id) or {}).get("status") == "ready"
+            and isinstance(
+                live_by_id.get((preview_by_id.get(item_id) or {}).get("conversationId")), dict
+            )
+            and live_by_id[(preview_by_id.get(item_id) or {}).get("conversationId")].get("status")
+            == "ready"
+        )
+        draft_batch_id = f"draft-pkg-{str(package.get('packageId') or 'batch')[:24]}"
+        draft_batch_index = 0
         results = []
         for item_id in sorted(selected):
             preview_item = preview_by_id.get(item_id)
@@ -435,6 +485,7 @@ class AgentClient:
                     }
                 )
                 continue
+            draft_batch_index += 1
             try:
                 filled = self._post(
                     f"/api/v1/conversations/{quote(conversation_id, safe='')}/draft",
@@ -443,6 +494,9 @@ class AgentClient:
                         "text": source_item.get("text"),
                         "liveRowIndex": live_item.get("rowIndex"),
                         "liveExpectedSubtitle": live_item.get("subtitle") or "",
+                        "batchId": draft_batch_id,
+                        "batchIndex": draft_batch_index,
+                        "batchTotal": max(ready_total, draft_batch_index),
                     },
                     timeout=45,
                 )
@@ -497,6 +551,8 @@ class AgentClient:
                 raise AgentError("agent_invalid_arguments", "A file ID is required.")
             self.verify_identity()
             return self._post(f"/api/v1/evidence/files/{quote(conversation_id, safe='')}/stage", {})
+        elif command == "photo-handoffs":
+            path = "/api/v1/student-photo-handoffs"
         elif command == "search":
             path = "/api/v1/evidence/conversations"
         elif command == "files":
@@ -535,6 +591,8 @@ def capabilities() -> dict:
             "files",
             "file",
             "file-stage",
+            "photo-handoffs",
+            "photo-handoff",
             "conversation-files",
             "sync-start",
             "sync-stop",
@@ -556,6 +614,7 @@ def capabilities() -> dict:
             "sync-stop",
             "draft-fill",
             "draft-package",
+            "photo-handoff",
         ],
         "explicitApplyCommands": [
             "confirm",
@@ -574,6 +633,7 @@ def capabilities() -> dict:
             "sync-stop": "requests graceful stop at next safe checkpoint",
             "draft-fill": "fills empty WeCom input box only; never sends or overwrites",
             "draft-package": "validates approved ST drafts and fills only uniquely mapped empty composers; never sends",
+            "photo-handoff": "stages one teacher-confirmed cached image for Student Track pull; never changes WeCom",
         },
         "readOnly": False,
         "readOnlyCommands": [
@@ -587,6 +647,7 @@ def capabilities() -> dict:
             "files",
             "file",
             "file-stage",
+            "photo-handoffs",
             "conversation-files",
             "review-list",
             "review",
@@ -670,6 +731,18 @@ def _parser():
     )
     stage_cmd.add_argument("file_id")
     stage_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
+    photo_handoffs_cmd = commands.add_parser(
+        "photo-handoffs", help="List teacher-confirmed student photo candidates for Student Track"
+    )
+    photo_handoffs_cmd.add_argument("--compact", action="store_true", dest="sub_compact")
+    photo_handoff_cmd = commands.add_parser(
+        "photo-handoff", help="Prepare one cached WeCom image for a confirmed Student Track student"
+    )
+    photo_handoff_cmd.add_argument("file_id")
+    photo_handoff_cmd.add_argument("student_id")
+    photo_handoff_mode = photo_handoff_cmd.add_mutually_exclusive_group()
+    photo_handoff_mode.add_argument("--dry-run", action="store_true")
+    photo_handoff_mode.add_argument("--apply", action="store_true")
     sync_start_cmd = commands.add_parser(
         "sync-start", help="Plan or start a guarded WeCom sidebar sync (dry run by default)"
     )
@@ -887,6 +960,7 @@ def main(argv=None) -> int:
             "files",
             "file",
             "file-stage",
+            "photo-handoffs",
             "conversation-files",
         }
         if use_compact and args.command not in read_only_compact:
@@ -925,6 +999,13 @@ def main(argv=None) -> int:
             elif args.command == "sync-stop":
                 body = _action_apply_body("sync-stop", args.task_id) if args.apply else None
                 data = client.action("sync-stop", args.task_id, apply=args.apply, body=body)
+            elif args.command == "photo-handoff":
+                data = client.action(
+                    "photo-handoff",
+                    args.file_id,
+                    apply=args.apply,
+                    body={"studentId": args.student_id},
+                )
             else:
                 resolved_cid = resolve_conversation_alias(args.conversation_id)
                 body = (
@@ -956,6 +1037,8 @@ def main(argv=None) -> int:
             data = client.request("file", args.file_id)
         elif args.command == "file-stage":
             data = client.request("file-stage", args.file_id)
+        elif args.command == "photo-handoffs":
+            data = client.request("photo-handoffs")
         elif args.command == "messages":
             cids = [resolve_conversation_alias(c) for c in args.conversation_id]
             if len(cids) == 1 and args.tail <= 0 and not use_compact:

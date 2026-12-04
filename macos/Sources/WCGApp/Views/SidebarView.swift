@@ -109,6 +109,29 @@ struct MenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
+                    let syncBusy = appModel.backendStatus != .running
+                        || appModel.backgroundTasks.contains(where: {
+                            $0.isActive && $0.command == "sync-start"
+                        })
+                    Button {
+                        Task { await appModel.startSync(scanMode: "quick") }
+                    } label: {
+                        Label("快速同步", systemImage: "bolt.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(syncBusy)
+
+                    Button {
+                        Task { await appModel.startSync(scanMode: "full") }
+                    } label: {
+                        Label("完整同步", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(syncBusy)
+                }
+                HStack(spacing: 6) {
                     Button(role: .destructive) {
                         Task { await idleSync.emergencyStop() }
                     } label: {

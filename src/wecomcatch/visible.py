@@ -5,14 +5,94 @@ from datetime import datetime, timezone
 from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
 
 
+def classify_bubble_direction(
+    bubble_x,
+    bubble_width,
+    table_x,
+    table_width,
+    avatar_boxes: list = None,
+    base_confidence: float = 0.9,
+) -> tuple[str, float]:
+    """Determine message direction, preferring row avatar position over table center.
+
+    Offscreen / out-of-bounds bubble coordinates (e.g. x=0 placeholders from offscreen AX
+    nodes) are rejected as 'unknown' so a subsequent visible pass can classify them cleanly.
+    """
+    if not (
+        _number(table_x)
+        and _positive_number(table_width)
+        and _number(bubble_x)
+        and _positive_number(bubble_width)
+    ):
+        return "unknown", 0.65
+
+    tx = float(table_x)
+    tw = float(table_width)
+    bx = float(bubble_x)
+    bw = float(bubble_width)
+    # Reject offscreen / placeholder coordinates outside the message table bounds.
+    if bx < tx - 8.0 or bx + bw > tx + tw + 8.0:
+        return "unknown", 0.65
+
+    left_avatars = []
+    right_avatars = []
+    for box in avatar_boxes or []:
+        ax = box.get("x")
+        aw = box.get("width")
+        ah = box.get("height")
+        if not (_number(ax) and _positive_number(aw) and _positive_number(ah)):
+            continue
+        ax_f, aw_f, ah_f = float(ax), float(aw), float(ah)
+        if not (16.0 <= aw_f <= 64.0 and 16.0 <= ah_f <= 64.0):
+            continue
+        ratio = aw_f / ah_f
+        if not (0.7 <= ratio <= 1.4):
+            continue
+        if ax_f < tx - 8.0 or ax_f + aw_f > tx + tw + 8.0:
+            continue
+        avatar_cx = ax_f + aw_f / 2.0
+        # Avatar sits strictly outside the text bubble on either the left or right edge.
+        if avatar_cx < bx:
+            left_avatars.append(avatar_cx - tx)
+        elif avatar_cx > bx + bw:
+            right_avatars.append((tx + tw) - avatar_cx)
+
+    if left_avatars and not right_avatars:
+        return "incoming", 0.95
+    if right_avatars and not left_avatars:
+        return "outgoing", 0.95
+    if left_avatars and right_avatars:
+        return ("incoming", 0.95) if min(left_avatars) <= min(right_avatars) else ("outgoing", 0.95)
+
+    # Fallback when no avatar node is present: compare bubble center against table center.
+    center_x = tx + tw / 2.0
+    local_center = bx + bw / 2.0
+    return (
+        ("incoming", base_confidence) if local_center < center_x else ("outgoing", base_confidence)
+    )
+
+
+def extract_avatar_boxes_from_nodes(nodes: list) -> list:
+    boxes = []
+    for node in nodes or []:
+        if node.get("role") != "AXImage":
+            continue
+        pos = node.get("position") or {}
+        size = node.get("size") or {}
+        boxes.append(
+            {
+                "x": pos.get("x"),
+                "y": pos.get("y"),
+                "width": size.get("width"),
+                "height": size.get("height"),
+            }
+        )
+    return boxes
+
+
 def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
     table_width = payload.get("table_width")
     table_x = payload.get("table_x")
-    center_x = (
-        float(table_x) + float(table_width) / 2
-        if _positive_number(table_width) and _number(table_x)
-        else None
-    )
     messages = []
     now = datetime.now(WECOM_TIMEZONE)
     for row in payload.get("rows", []):
@@ -30,22 +110,19 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
                     time_context = resolved.strftime("%Y-%m-%d %H:%M")
                     sent_at = resolved.isoformat()
                 break
+        avatar_boxes = extract_avatar_boxes_from_nodes(nodes)
         content_nodes = [node for node in nodes if node.get("role") == "AXTextArea" and _text(node)]
         for node in content_nodes:
             content = _text(node)
             position = node.get("position") or {}
             size = node.get("size") or {}
-            x = position.get("x")
-            width = size.get("width")
-            local_center = (
-                float(x) + float(width) / 2 if _number(x) and _positive_number(width) else None
-            )
-            direction = (
-                "incoming"
-                if center_x is not None and local_center is not None and local_center < center_x
-                else "outgoing"
-                if center_x is not None and local_center is not None
-                else "unknown"
+            direction, confidence = classify_bubble_direction(
+                position.get("x"),
+                size.get("width"),
+                table_x,
+                table_width,
+                avatar_boxes=avatar_boxes,
+                base_confidence=0.9,
             )
             identity = json.dumps([conversation_id, source_row, content], ensure_ascii=False)
             messages.append(
@@ -60,7 +137,7 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
                     "content": content,
                     "source_snapshot": "AXVisibleRows",
                     "source_row": source_row,
-                    "confidence": 0.9 if direction != "unknown" else 0.65,
+                    "confidence": confidence,
                     "extracted_at": datetime.now(timezone.utc).isoformat(),
                 }
             )

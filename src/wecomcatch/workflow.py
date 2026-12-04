@@ -57,16 +57,30 @@ def archive_conversation_row(
             candidate_snapshot,
         )
         report["selection"] = selection
-        report["selection_wait_seconds"] = _wait_for_selected_conversation(
+        wait_seconds, initial_snapshot = _wait_for_selected_conversation_with_snapshot(
             config, expected_conversation
         )
-        history = load_current_to_top(config, expected_conversation)
+        report["selection_wait_seconds"] = wait_seconds
+        history = load_current_to_top(
+            config,
+            expected_conversation,
+            initial_snapshot=initial_snapshot,
+        )
         report["history_report"] = history["report_path"]
         report["conversation_id"] = history.get("conversation_id")
         report["history_status"] = history["status"]
         _persist(report)
         try:
-            directions = classify_current_directions(config, expected_conversation)
+            direction_kwargs = {}
+            if history.get("verified_conversation") is not None:
+                direction_kwargs["verified_conversation"] = history["verified_conversation"]
+            if history.get("incremental_short_circuit") and "inserted_message_ids" in history:
+                direction_kwargs["target_message_ids"] = history["inserted_message_ids"]
+            directions = classify_current_directions(
+                config,
+                expected_conversation,
+                **direction_kwargs,
+            )
             if directions["conversation_id"] != report["conversation_id"]:
                 raise RuntimeError("conversation changed between history and direction scans")
             report["direction_status"] = directions["status"]
@@ -199,36 +213,51 @@ def _wait_for_selected_conversation(
     max_wait: float = 1.0,
     poll_interval: float = 0.12,
 ) -> float:
+    wait_seconds, _ = _wait_for_selected_conversation_with_snapshot(
+        config, expected, max_wait=max_wait, poll_interval=poll_interval
+    )
+    return wait_seconds
+
+
+def _wait_for_selected_conversation_with_snapshot(
+    config: dict,
+    expected: dict = None,
+    max_wait: float = 1.0,
+    poll_interval: float = 0.12,
+) -> tuple:
     """Poll until the right-hand message pane reflects the selected conversation."""
     expected_title = " ".join(str((expected or {}).get("title") or "").split()).casefold()
     if not expected_title:
         wait = min(0.15, max_wait)
         time.sleep(wait)
-        return round(wait, 3)
+        return round(wait, 3), None
 
     deadline = time.monotonic() + max_wait
     started = time.monotonic()
     time.sleep(min(poll_interval, max_wait))
     while True:
         try:
-            _, payload = inspect(
+            path, payload = inspect(
                 config["application_names"],
                 int(config.get("accessibility_max_depth", 14)),
                 int(config.get("accessibility_max_children", 5000)),
-                visible_messages_only=True,
+                visible_messages_only=False,
                 current_conversation_only=True,
             )
-            extracted = extract_current_conversation(payload, "selection-probe")
+            extracted = extract_current_conversation(payload, str(path))
             actual_title = " ".join(
                 str((extracted.get("conversation") or {}).get("title") or "").split()
             ).casefold()
             if actual_title == expected_title:
-                return round(time.monotonic() - started, 3)
+                return round(time.monotonic() - started, 3), {
+                    "path": path,
+                    "extracted": extracted,
+                }
         except Exception:
-            return round(time.monotonic() - started, 3)
+            return round(time.monotonic() - started, 3), None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return round(time.monotonic() - started, 3)
+            return round(time.monotonic() - started, 3), None
         time.sleep(min(poll_interval, remaining))
 
 

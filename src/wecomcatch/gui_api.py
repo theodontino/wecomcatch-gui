@@ -132,6 +132,7 @@ from .paths import (
 from .review_workflow import preview_workflow_request_allowed, register_review_workflow_routes
 from .scan_policy import scan_recommendation
 from .semantic_search import answer_search_query, check_embedding_model, clear_index, index_status
+from .student_photo_handoff import register_student_photo_handoff_routes
 from .summary_service import (
     VALID_SUMMARY_SCOPES,
     export_summary_report,
@@ -568,6 +569,9 @@ class DraftFillRequest(BaseModel):
     studentId: str = Field(default="", max_length=128)
     confirmStudentMapping: bool = False
     mappingDecision: str = Field(default="none", pattern="^(none|once|remember)$")
+    batchId: Optional[str] = Field(default=None, max_length=64)
+    batchIndex: Optional[int] = Field(default=None, ge=1, le=500)
+    batchTotal: Optional[int] = Field(default=None, ge=1, le=500)
 
 
 class DirectoryMappingRequest(BaseModel):
@@ -741,7 +745,18 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     register_evidence_routes(app, lambda: DATABASE_PATH)
-    register_local_file_routes(app, lambda: DATABASE_PATH, lambda: WECOM_LOCAL_DATA_ROOT)
+    register_local_file_routes(
+        app,
+        lambda: DATABASE_PATH,
+        lambda: WECOM_LOCAL_DATA_ROOT,
+        lambda: GUI_DATABASE_PATH,
+    )
+    register_student_photo_handoff_routes(
+        app,
+        lambda: GUI_DATABASE_PATH,
+        lambda: DATABASE_PATH,
+        lambda: WECOM_LOCAL_DATA_ROOT,
+    )
     register_review_workflow_routes(app, _exclusive_pipeline_operation)
     csrf_token = secrets.token_urlsafe(32)
     configured_port = api_port()
@@ -1150,6 +1165,16 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
 
     @app.post("/api/v1/conversations/{conversation_id}/draft")
     def fill_draft(conversation_id: str, request: DraftFillRequest):
+        draft_total = int(request.batchTotal or 1)
+        draft_index = min(int(request.batchIndex or 1), draft_total)
+        draft_task_id = request.batchId or f"draft-fill-{secrets.token_hex(5)}"
+        TASKS.emit_draft_progress(
+            task_id=draft_task_id,
+            status="running",
+            completed=max(0, draft_index - 1),
+            total=draft_total,
+            phase=f"正在填入第 {draft_index}/{draft_total} 条草稿（未发送）",
+        )
         try:
             source_id = source_profile()["id"]
             pending_mapping = None
@@ -1205,8 +1230,32 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
                 except (sqlite3.Error, ValueError):
                     result["mappingSaved"] = False
                     result["mappingWarning"] = "草稿已填入，但会话映射保存失败"
+            if draft_index >= draft_total:
+                TASKS.emit_draft_progress(
+                    task_id=draft_task_id,
+                    status="completed",
+                    completed=draft_total,
+                    total=draft_total,
+                    phase=f"草稿已填入 {draft_total}/{draft_total} 条（未发送）",
+                )
+            else:
+                TASKS.emit_draft_progress(
+                    task_id=draft_task_id,
+                    status="running",
+                    completed=draft_index,
+                    total=draft_total,
+                    phase=f"已填入 {draft_index}/{draft_total} 条草稿（未发送）",
+                )
             return result
         except (DraftOperationError, DraftPackageError) as error:
+            TASKS.emit_draft_progress(
+                task_id=draft_task_id,
+                status="failed" if draft_index >= draft_total else "running",
+                completed=draft_index if draft_index < draft_total else max(0, draft_index - 1),
+                total=draft_total,
+                failed=1,
+                phase=f"第 {draft_index}/{draft_total} 条草稿需人工处理",
+            )
             status = (
                 400 if error.code in {"draft_empty", "draft_invalid", "draft_too_long"} else 409
             )

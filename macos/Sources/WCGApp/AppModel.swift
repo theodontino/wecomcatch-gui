@@ -387,6 +387,28 @@ final class AppModel {
         }
     }
 
+    /// 显式按指定模式（quick / full）启动同步，不强制切换或弹出主窗口（供菜单栏直达使用）。
+    @discardableResult
+    func startSync(scanMode: String) async -> Bool {
+        guard backendStatus == .running else {
+            notify("本机后端尚未就绪，请稍候重试")
+            return false
+        }
+        guard !backgroundTasks.contains(where: { $0.isActive && $0.command == "sync-start" }) else {
+            notify("已有同步任务正在运行")
+            return false
+        }
+        do {
+            let task = try await apiClient.startTask(command: "sync-start", scanMode: scanMode)
+            backgroundTasks = [task] + backgroundTasks.filter { $0.id != task.id }
+            notify(scanMode == "quick" ? "已启动快速同步" : "已启动完整同步")
+            return true
+        } catch {
+            notify(error.localizedDescription)
+            return false
+        }
+    }
+
     /// 更新概览本体后，独立补充流水线、中转和异常指标。
     /// 任一附加指标失败都不覆盖已经成功加载的概览数据。
     func refreshDashboard() async throws {
@@ -491,6 +513,7 @@ final class AppModel {
         }
         guard event.event == "task" else { return }
         guard let task = try? JSONDecoder().decode(TaskInfo.self, from: event.data) else { return }
+        let wasActive = backgroundTasks.first(where: { $0.id == task.id })?.isActive ?? false
         // 替换同 id 任务，最多保留 20 条
         var updated = [task] + backgroundTasks.filter { $0.id != task.id }
         if updated.count > 20 { updated = Array(updated.prefix(20)) }
@@ -499,6 +522,22 @@ final class AppModel {
         // 终态事件是刷新概览指标的明确触发点；不使用固定轮询，且只补一
         // 次后端快照，确保跨页任务结果能及时反映到概览和异常计数。
         if !task.isActive {
+            if wasActive || task.command == "draft-fill" {
+                let isSuccess = task.status == "completed"
+                let detail: String
+                if task.command == "draft-fill" {
+                    detail = isSuccess ? "已填入(未发送)" : "部分需处理"
+                } else if task.status == "stopped" {
+                    detail = "已停止"
+                } else {
+                    detail = isSuccess ? "已完成" : "需检查"
+                }
+                WCGIslandOverlay.shared.showCompletion(
+                    title: task.displayTitle,
+                    detail: detail,
+                    isSuccess: isSuccess
+                )
+            }
             idleSync.notifyTaskFinished(taskId: task.id, isSyncTask: task.command == "sync-start")
             Task { @MainActor [weak self] in
                 do {

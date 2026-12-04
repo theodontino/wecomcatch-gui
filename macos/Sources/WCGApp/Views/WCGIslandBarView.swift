@@ -50,6 +50,60 @@ struct WCGIslandBarView: View {
                 if overlay.expanded {
                     expandedCard(for: task)
                 }
+            } else if appModel.draftWorkspace.batchBusy {
+                HStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text("填入草稿")
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 12)
+
+                    if let notch = overlay.notchWidth {
+                        Color.clear.frame(width: notch)
+                    }
+
+                    Text(appModel.draftWorkspace.progressText ?? "勿动企微")
+                        .lineLimit(1)
+                        .monospacedDigit()
+                        .frame(maxWidth: overlay.notchWidth == nil ? nil : .infinity, alignment: .trailing)
+                        .padding(.trailing, 12)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .frame(height: overlay.barHeight)
+            } else if let banner = overlay.completionBanner {
+                Button {
+                    overlay.dismissCompletion()
+                } label: {
+                    HStack(spacing: 0) {
+                        HStack(spacing: 6) {
+                            Image(systemName: banner.isSuccess ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                .foregroundStyle(banner.isSuccess ? .green : .orange)
+                            Text(banner.title)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 12)
+
+                        if let notch = overlay.notchWidth {
+                            Color.clear.frame(width: notch)
+                        }
+
+                        Text(banner.detail)
+                            .lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(maxWidth: overlay.notchWidth == nil ? nil : .infinity, alignment: .trailing)
+                            .padding(.trailing, 12)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(height: overlay.barHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

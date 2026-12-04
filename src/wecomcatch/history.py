@@ -81,7 +81,11 @@ def archive_current_history(config: dict) -> dict:
     return report
 
 
-def load_current_to_top(config: dict, expected_conversation: dict = None) -> dict:
+def load_current_to_top(
+    config: dict,
+    expected_conversation: dict = None,
+    initial_snapshot: dict = None,
+) -> dict:
     initialize()
     settings = config["history_scan"]
     original_scroll = get_message_scroll(config["application_names"])
@@ -109,18 +113,27 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
             except Exception:
                 baseline = {"eligible": False, "rows": []}
         if baseline["eligible"]:
-            path, payload = inspect(
-                config["application_names"],
-                config["accessibility_max_depth"],
-                config["accessibility_max_children"],
-                current_conversation_only=True,
-            )
-            extracted = extract_current_conversation(payload, str(path))
+            if initial_snapshot and initial_snapshot.get("extracted") is not None:
+                path = initial_snapshot.get("path", "selection-probe")
+                extracted = initial_snapshot["extracted"]
+            else:
+                path, payload = inspect(
+                    config["application_names"],
+                    config["accessibility_max_depth"],
+                    config["accessibility_max_children"],
+                    current_conversation_only=True,
+                )
+                extracted = extract_current_conversation(payload, str(path))
             extracted = _bind_expected_conversation(extracted, expected_conversation)
             if _has_gapless_tail_overlap(baseline["rows"], extracted["messages"]):
                 capture = _capture(report, extracted, path, original_scroll, incremental_tail=True)
                 report["incremental_short_circuit"] = True
+                report["incremental_stop_round"] = 0
                 report["conversation_id"] = extracted["conversation"]["id"]
+                report["verified_conversation"] = extracted["conversation"]
+                report["inserted_message_ids"] = list(
+                    (capture.get("merge") or {}).get("inserted_message_ids") or []
+                )
                 report["final_message_count"] = capture["message_count"]
                 report["stable_rounds"] = 0
                 report["status"] = "complete"
@@ -146,6 +159,36 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
                 }
             )
             _persist_report(report)
+            if loaded and baseline["eligible"]:
+                probe_path, probe_payload = inspect(
+                    config["application_names"],
+                    config["accessibility_max_depth"],
+                    config["accessibility_max_children"],
+                    current_conversation_only=True,
+                )
+                probe_extracted = extract_current_conversation(probe_payload, str(probe_path))
+                probe_extracted = _bind_expected_conversation(
+                    probe_extracted, expected_conversation
+                )
+                if _has_gapless_tail_overlap(baseline["rows"], probe_extracted["messages"]):
+                    capture = _capture(
+                        report,
+                        probe_extracted,
+                        probe_path,
+                        0.0,
+                        incremental_tail=True,
+                    )
+                    report["incremental_short_circuit"] = True
+                    report["incremental_stop_round"] = round_index + 1
+                    report["conversation_id"] = probe_extracted["conversation"]["id"]
+                    report["verified_conversation"] = probe_extracted["conversation"]
+                    report["inserted_message_ids"] = list(
+                        (capture.get("merge") or {}).get("inserted_message_ids") or []
+                    )
+                    report["final_message_count"] = capture["message_count"]
+                    report["stable_rounds"] = stable
+                    report["status"] = "complete"
+                    return report
             if stable >= int(settings["fast_top_stable_rounds"]):
                 break
         path, payload = inspect(
@@ -159,6 +202,10 @@ def load_current_to_top(config: dict, expected_conversation: dict = None) -> dic
             extracted = _bind_expected_conversation(extracted, expected_conversation)
         capture = _capture(report, extracted, path, 0.0)
         report["conversation_id"] = extracted["conversation"]["id"]
+        report["verified_conversation"] = extracted["conversation"]
+        report["inserted_message_ids"] = list(
+            (capture.get("merge") or {}).get("inserted_message_ids") or []
+        )
         report["final_message_count"] = capture["message_count"]
         report["stable_rounds"] = stable
         report["status"] = (
@@ -194,13 +241,25 @@ def _has_gapless_tail_overlap(existing_rows: list, snapshot_messages: list) -> b
     blocks = [block for block in matcher.get_matching_blocks() if block.size > 0]
     if not blocks:
         return False
-    if blocks[0].b != 0:
-        return False
     if blocks[-1].a + blocks[-1].size != len(existing_rows):
         return False
-    if sum(block.size for block in blocks) < 4:
+    # Collect contiguous tail-aligned blocks ending at existing_rows[-1].
+    # Allowing snapshot_messages to begin with earlier history (blocks[0].b >= 0)
+    # lets incremental scrolling stop as soon as the loaded window overlaps the
+    # archived tail without requiring the top of the window to align at index 0.
+    tail_blocks = [blocks[-1]]
+    for prev in reversed(blocks[:-1]):
+        nxt = tail_blocks[-1]
+        if prev.a + prev.size == nxt.a and prev.b + prev.size == nxt.b:
+            tail_blocks.append(prev)
+        elif prev.b == 0 and prev.a + prev.size <= nxt.a:
+            tail_blocks.append(prev)
+        else:
+            break
+    tail_blocks.reverse()
+    if sum(block.size for block in tail_blocks) < 4:
         return False
-    for block in blocks:
+    for block in tail_blocks:
         for offset in range(block.size):
             if not _baseline_timestamps_compatible(
                 existing_rows[block.a + offset],
