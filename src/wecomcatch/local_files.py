@@ -99,7 +99,11 @@ def _scan_roots(root: Path) -> tuple[list[Path], Optional[str]]:
             continue
         for sub in ("Files", "Images"):
             candidate = entry / "Caches" / sub
-            if candidate.is_dir():
+            if (
+                not entry.is_symlink()
+                and candidate.is_dir()
+                and candidate.resolve().is_relative_to(root.resolve())
+            ):
                 profile_dirs.append(candidate)
     return (profile_dirs if profile_dirs else [root]), None
 
@@ -111,8 +115,13 @@ def scan_local_wecom_files(root: Path) -> dict:
         return {"accessible": False, "reason": access_error, "root": str(root), "files": []}
     records = []
     permission_warnings = 0
+
+    def on_error(_error):
+        nonlocal permission_warnings
+        permission_warnings += 1
+
     for target in targets:
-        for dirpath, dirnames, filenames in os.walk(target):
+        for dirpath, dirnames, filenames in os.walk(target, onerror=on_error):
             dirnames[:] = [name for name in dirnames if not name.startswith(".")]
             for filename in filenames:
                 if filename.startswith("."):
@@ -128,7 +137,7 @@ def scan_local_wecom_files(root: Path) -> dict:
                     continue
                 except OSError:
                     continue
-                if not path.is_file():
+                if path.is_symlink() or not path.is_file():
                     continue
                 relative = path.relative_to(root).as_posix()
                 records.append(
@@ -168,7 +177,7 @@ def _load_archive_messages(connection, conversation_id: str = "") -> list[dict]:
         f"""SELECT m.id, m.conversation_id, c.title AS conversation_title,
                    c.subtitle AS conversation_subtitle, m.sent_at, m.time_context,
                    m.sender, COALESCE(m.direction, 'unknown') AS direction,
-                   m.content, m.sequence_order, m.rowid AS message_rowid
+                   m.content, m.message_type, m.sequence_order, m.rowid AS message_rowid
             FROM messages m
             JOIN conversation_current_state c ON c.id=m.conversation_id
             WHERE {clause}
@@ -195,6 +204,8 @@ def _load_archive_messages(connection, conversation_id: str = "") -> list[dict]:
                 "direction": row["direction"],
                 "content": content,
                 "_contentCf": content.casefold(),
+                "_isImage": row["message_type"] in ("image", "photo", "picture")
+                or "[attachment:image]" in content.casefold(),
             }
         )
     return result
@@ -218,10 +229,7 @@ def _match_record_against_messages(record: dict, messages: list[dict]) -> tuple[
     if not matches and record.get("category") == "image":
         # 画像素/缓存图片往往不在正文里写文件名，按 ±5 分钟附件时间窗补充弱关联提示。
         for msg in messages:
-            is_att = msg.get("messageType") != "text" or "[attachment:" in (
-                msg.get("content") or ""
-            )
-            if not is_att:
+            if not msg.get("_isImage"):
                 continue
             sent_dt = _parse_iso(msg["sentAt"])
             if not sent_dt:
@@ -280,6 +288,16 @@ def _chat_matches_for_file(
             ORDER BY m.sent_at DESC, m.rowid DESC LIMIT 20""",
         params,
     ).fetchall()
+    if not rows and record["category"] == "image":
+        status, matches = _match_record_against_messages(
+            record, _load_archive_messages(connection, conversation_id)
+        )
+        if include_context:
+            for match in matches:
+                match["contextBefore"], match["contextAfter"] = _message_context(
+                    connection, match["conversationId"], match["sequencePosition"]
+                )
+        return status, matches
     if not rows:
         return "unmatched_local_only", []
     file_time = datetime.fromtimestamp(record["_mtime"], tz=SHANGHAI_TZ)

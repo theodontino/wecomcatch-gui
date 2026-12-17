@@ -27,7 +27,7 @@ struct HarnessCockpitBar: View {
 
                 HStack(spacing: 10) {
                     Pill(text: idleSync.phase.label, tone: phaseTone(idleSync.phase))
-                    Toggle("空闲自动接管", isOn: $idleSync.enabled)
+                    Toggle("企微空闲接管", isOn: $idleSync.enabled)
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .font(.callout)

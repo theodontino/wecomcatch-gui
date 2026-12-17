@@ -36,9 +36,8 @@ from .paths import (
     ensure_layout,
 )
 from .scan_policy import (
-    QUICK_SCAN_LIMITS,
-    QUICK_STABLE_TAIL_ROWS,
     filter_fingerprint,
+    scan_prefix,
     scan_recommendation,
 )
 from .windowing import normalize_wecom_window, restore_wecom_window
@@ -327,14 +326,14 @@ def _run_quick_sidebar_scan(config: dict) -> dict:
     final_candidates = []
     final_classification = {"reason_codes": [], "items": []}
     stop_reason = "limit_reached"
-    expected_total_row_count = None
     try:
         try:
             initialize()
             window_state = normalize_wecom_window(config)
             scan_settings = config.get("sidebar_scan", {})
-            for row_limit in QUICK_SCAN_LIMITS:
-                attempted_limits.append(row_limit)
+
+            def read_prefix(row_limit):
+                nonlocal final_payload, total_rounds, final_classification
                 _diagnostic_path, payload = inspect_conversation_scan(
                     config["application_names"],
                     settle_seconds=float(scan_settings.get("settle_seconds", 0.08)),
@@ -342,13 +341,6 @@ def _run_quick_sidebar_scan(config: dict) -> dict:
                     max_rows=row_limit,
                 )
                 _validate_quick_payload(payload, row_limit)
-                payload_total_row_count = int(payload.get("total_row_count") or 0)
-                if (
-                    expected_total_row_count is not None
-                    and payload_total_row_count != expected_total_row_count
-                ):
-                    raise RuntimeError("quick sidebar scan total row count changed between passes")
-                expected_total_row_count = payload_total_row_count
                 final_payload = payload
                 total_rounds += int(payload.get("rounds") or 0)
                 rows = sorted(payload.get("rows") or [], key=lambda row: int(row["row_index"]))
@@ -358,7 +350,6 @@ def _run_quick_sidebar_scan(config: dict) -> dict:
                 )
                 _validate_quick_candidate_coverage(final_candidates, expected_rows)
                 final_classification = classify_sidebar_candidates(final_candidates)
-                tail = final_candidates[-min(QUICK_STABLE_TAIL_ROWS, expected_rows) :]
                 by_id = {item["id"]: item for item in final_classification["items"]}
                 stability_blocking_reasons = {
                     "new_identity_detected",
@@ -369,19 +360,16 @@ def _run_quick_sidebar_scan(config: dict) -> dict:
                     "preview_changed",
                     "unread_messages",
                 }
-                stable_tail = bool(tail) and all(
-                    not (
+
+                def unchanged(item):
+                    return not (
                         set(by_id.get(item["id"], {}).get("reasons") or [])
                         & stability_blocking_reasons
                     )
-                    for item in tail
-                )
-                if int(payload.get("total_row_count") or 0) <= row_limit:
-                    stop_reason = "end_of_list"
-                    break
-                if stable_tail:
-                    stop_reason = "stable_tail"
-                    break
+
+                return int(payload.get("total_row_count") or 0), final_candidates, unchanged
+
+            final_candidates, attempted_limits, stop_reason = scan_prefix(read_prefix)
             if final_payload is None:
                 raise RuntimeError("quick sidebar scan returned no rows")
         finally:

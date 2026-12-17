@@ -8,12 +8,15 @@ import UniformTypeIdentifiers
 enum EvidenceTab: String, CaseIterable, Identifiable {
     case chats = "chats"
     case files = "files"
+    case library, reminders
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .chats: "聊天记录"
         case .files: "本地文件"
+        case .library: "资料库"
+        case .reminders: "提醒事项"
         }
     }
 }
@@ -62,7 +65,7 @@ struct ConversationsView: View {
                 PageHeader(
                     eyebrow: "证据库",
                     title: "聊天与本地文件",
-                    description: "搜索全部本机归档聊天，或按文件名/类型浏览企微本地收发文件并双向定位上下文。",
+                    description: "查找聊天与文件，在资料库检索图片文字、核对来源或保留副本。",
                     action: AnyView(
                         Picker("视图切换", selection: $activeTab) {
                             ForEach(EvidenceTab.allCases) { tab in
@@ -71,13 +74,22 @@ struct ConversationsView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 200)
+                        .frame(width: 348)
                     )
                 )
             }
             .padding(24)
 
-            if activeTab == .files {
+            if activeTab == .reminders {
+                WorkRemindersView(source: nil)
+            } else if activeTab == .library {
+                LibraryView { conversationID, messageID in
+                    appModel.pendingConversationID = conversationID
+                    appModel.pendingMessageID = messageID
+                    activeTab = .chats
+                    openPendingConversation()
+                }
+            } else if activeTab == .files {
                 LocalFilesView { conversationID, messageID in
                     appModel.pendingConversationID = conversationID
                     appModel.pendingMessageID = messageID
@@ -1114,6 +1126,7 @@ private struct MessagePane: View {
 
 /// 单条消息卡片
 private struct MessageRow: View {
+    @State private var showingReminder = false
     let message: Message
     var isMatch = false
 
@@ -1138,6 +1151,16 @@ private struct MessageRow: View {
                 if isMatch { Pill(text: "命中", tone: .blue) }
                 Text(senderLabel).font(.caption.bold())
                 Spacer()
+                Button { showingReminder = true } label: {
+                    Label("添加提醒", systemImage: "bell.badge")
+                }
+                .controlSize(.small)
+                .sheet(isPresented: $showingReminder) {
+                    VStack {
+                        WorkRemindersView(source: "message:" + message.id)
+                        Button("关闭") { showingReminder = false }.padding()
+                    }.frame(width: 490, height: 370)
+                }
                 Text(timeLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)

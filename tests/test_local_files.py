@@ -521,6 +521,35 @@ class LocalFileExportTest(unittest.TestCase):
         item = listed["items"][0]
         self.assertEqual(item["matchStatus"], "ambiguous")
         self.assertEqual(item["chatMatches"][0]["matchConfidence"], "time_window_inferred")
+        detail = self.client.get(f"/api/v1/evidence/files/{item['file']['id']}").json()
+        self.assertEqual([m["messageId"] for m in detail["chatMatches"]], ["m-img-att"])
+        from wecomcatch.library import Library, LibraryAction, LibraryQuery
+
+        library = Library(lambda: self.archive_path, lambda: self.wecom_root)
+        with (
+            patch("wecomcatch.library.extract", return_value=("", None, "metadata")),
+            patch.dict(os.environ, WCG_DINGTALK_EXPORT_DIR=""),
+            library.db() as catalog,
+        ):
+            library._scan(catalog)
+            key = library.search(LibraryQuery(view="images"))["items"][0]["id"]
+            for action in ("confirm", "exclude", "reset", "confirm"):
+                library.action(
+                    LibraryAction(
+                        action=action, id=key, conversation="conv-alpha", message="m-img-att"
+                    )
+                )
+                reviewed = library.action(LibraryAction(action="sources", id=key))
+                self.assertEqual(reviewed["matches"][0]["decision"], action)
+            img_file.write_bytes(b"another-image")
+            os.utime(img_file, (exact_ts, exact_ts))
+            library._scan(catalog)
+            key2 = library.search(LibraryQuery(view="images"))["items"][0]["id"]
+            self.assertNotEqual(key, key2)
+            self.assertEqual(
+                library.action(LibraryAction(action="sources", id=key2))["matches"][0]["decision"],
+                "reset",
+            )
 
         # 2. POST stage + CLI file-stage --compact 把受保护文件零空间克隆至 exports/agent-staged
         file_id = item["file"]["id"]

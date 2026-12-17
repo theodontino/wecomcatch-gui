@@ -17,7 +17,7 @@ struct IdleSyncControlCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("空闲自动接管").font(.caption).foregroundStyle(.secondary)
+                        Text("企微空闲自动接管").font(.caption).foregroundStyle(.secondary)
                         Text("离开电脑时自动快速更新，一动键鼠立刻让权")
                             .font(.headline)
                     }
@@ -55,7 +55,7 @@ struct IdleSyncControlCard: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
-                    Text("只在屏幕未锁且企业微信运行时触发快速增量更新；不会发送任何消息。")
+                    Text("钉钉在刘海中独立开启。仅在客户端运行且屏幕未锁时快速同步。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

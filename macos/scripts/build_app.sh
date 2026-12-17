@@ -135,6 +135,9 @@ mkdir -p \
 cp "$EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/WCGApp"
 chmod +x "$OUTPUT_APP/Contents/MacOS/WCGApp"
 cp "$AGENT_EXECUTABLE" "$OUTPUT_APP/Contents/MacOS/wcg-agent"
+cp "$(dirname "$EXECUTABLE")/WCGMedia" "$OUTPUT_APP/Contents/Library/Helpers/WCGMedia"
+cp "$(dirname "$EXECUTABLE")/WCGDingTalk" "$OUTPUT_APP/Contents/Library/Helpers/WCGDingTalk"
+cp "$(dirname "$EXECUTABLE")/WCGTransfer" "$OUTPUT_APP/Contents/Library/Helpers/WCGTransfer"
 chmod +x "$OUTPUT_APP/Contents/MacOS/wcg-agent"
 cp -R "$BUILD_ROOT/backend-dist/WCGBackend" "$OUTPUT_APP/Contents/Resources/Backend"
 cp "$REPO_ROOT/config.example.json" "$OUTPUT_APP/Contents/Resources/config.example.json"
@@ -170,6 +173,8 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <string>$BUILD_TIME</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>为你创建工作提醒、核对到期时间和完成状态。仅管理 WCG 创建的提醒。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
@@ -207,7 +212,7 @@ codesign \
     "$OUTPUT_APP"
 codesign --verify --deep --strict "$OUTPUT_APP"
 
-for helper_name in axdump axnavigate axscrollmessages axvisiblemessages axdraft; do
+for helper_name in axdump axnavigate axscrollmessages axvisiblemessages axdraft WCGMedia WCGDingTalk WCGTransfer; do
     helper_path="$OUTPUT_APP/Contents/Library/Helpers/$helper_name"
     if [[ ! -x "$helper_path" ]]; then
         echo "packaged native helper is missing or not executable: $helper_name" >&2

@@ -329,8 +329,8 @@ private func shortTime(_ raw: String) -> String {
 
 private func matchStatusLabel(_ status: String) -> String {
     switch status {
-    case "matched": "已精确定位"
-    case "ambiguous": "多处聊天提及"
+    case "matched": "文件名匹配"
+    case "ambiguous": "候选来源 · 待核对"
     case "unmatched_local_only": "仅本地缓存"
     case "archive_unavailable": "尚未归档"
     default: status

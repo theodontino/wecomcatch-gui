@@ -59,22 +59,9 @@ def scan_recommendation(config: dict | None = None, current_scan: dict | None = 
             if full_finished is None or current_time is None or current_time > full_finished:
                 if not any(item.get("scan_id") == current.get("scan_id") for item in quick_scans):
                     quick_scans = [current, *quick_scans]
-    reasons = []
     full_required = full is None
-
-    if full_required:
-        reasons.append("no_full_baseline")
-    else:
-        full_finished = _parse_time(full.get("finished_at") or full.get("started_at"))
-        if (
-            full_finished is None
-            or (datetime.now(timezone.utc) - full_finished).total_seconds()
-            > FULL_SCAN_AFTER_HOURS * 3600
-        ):
-            reasons.append("full_scan_expired")
-        if len(quick_scans) >= FULL_SCAN_AFTER_QUICK_COUNT:
-            reasons.append("quick_scan_count_limit")
-
+    reasons = baseline_reasons(full, len(quick_scans))
+    if not full_required:
         # Only scans after the current complete baseline can influence the
         # recommendation.  Looking at the last quick scan in the whole table
         # lets an old limit_reached result survive a later full scan forever.
@@ -195,3 +182,43 @@ def _parse_time(value):
     except ValueError:
         return None
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def baseline_reasons(full, quick_count):
+    if not full:
+        return ["no_full_baseline"]
+    reasons = []
+    last = _parse_time(full.get("finished_at") or full.get("started_at"))
+    if (
+        last is None
+        or (datetime.now(timezone.utc) - last).total_seconds() > FULL_SCAN_AFTER_HOURS * 3600
+    ):
+        reasons.append("full_scan_expired")
+    if quick_count >= FULL_SCAN_AFTER_QUICK_COUNT:
+        reasons.append("quick_scan_count_limit")
+    return reasons
+
+
+def prefix_stop(total, limit, stable):
+    if total <= limit:
+        return "end_of_list"
+    if stable:
+        return "stable_tail"
+    return None
+
+
+def scan_prefix(read_prefix):
+    """The platform returns (sidebar count, rows in display order, stability predicate)."""
+    expected = None
+    limits = []
+    for limit in QUICK_SCAN_LIMITS:
+        limits.append(limit)
+        total, rows, unchanged = read_prefix(limit)
+        if expected is not None and total != expected:
+            raise RuntimeError("quick sidebar scan total row count changed between passes")
+        expected = total
+        tail = rows[-QUICK_STABLE_TAIL_ROWS:]
+        stop = prefix_stop(total, limit, bool(tail) and all(unchanged(r) for r in tail))
+        if stop:
+            return rows, limits, stop
+    return rows, limits, "limit_reached"

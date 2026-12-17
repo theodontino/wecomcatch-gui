@@ -14,6 +14,9 @@ final class AppModel {
     var backendConflict: BackendConflict?
     var lastOverview: OverviewData?
     var coreLoadError: String?
+    var agentActivity: AgentActivity?
+    var agentNote = ""
+    @ObservationIgnored nonisolated(unsafe) var agentMonitor: Task<Void, Never>?
 
     // 导航
     var currentPage: Page = .overview
@@ -88,6 +91,7 @@ final class AppModel {
     private let activeTaskWatchdogDelayNanoseconds: UInt64
 
     deinit {
+        agentMonitor?.cancel()
         listenerTask?.cancel()
         toastTask?.cancel()
         activeTaskWatchdog?.cancel()

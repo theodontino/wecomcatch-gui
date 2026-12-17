@@ -36,6 +36,8 @@ struct LocalFileChatContextMessage: Codable, Identifiable, Equatable {
 }
 
 struct LocalFileChatMatch: Codable, Identifiable, Equatable {
+    var decision: String? = nil
+    var matchConfidence: String? = nil
     let conversationId: String
     let conversationTitle: String?
     let conversationSubtitle: String?

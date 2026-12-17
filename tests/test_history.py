@@ -56,6 +56,11 @@ def _baseline_rows(contents, time_context="10:00"):
 
 
 class HistoryCaptureTest(unittest.TestCase):
+    def test_tail_must_not_skip_missing_history(self):
+        old = _baseline_rows(["a", "b", "missing", "c", "d"])["rows"]
+        new = _extracted(["a", "b", "c", "d", "new"])["messages"]
+        self.assertFalse(history._has_gapless_tail_overlap(old, new))
+
     def test_module_imports(self):
         self.assertTrue(callable(_capture))
 

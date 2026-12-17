@@ -178,6 +178,9 @@ extension BackendIssue: Error {}
 
 final class BackendProcessController: BackendProcessControlling, @unchecked Sendable {
     static let shared = BackendProcessController()
+    static let reminderSession = UUID().uuidString
+    static let dingSession = UUID().uuidString
+    static let fetchSession = UUID().uuidString
 
     private let lock = NSLock()
     private let inspector: BackendProcessInspecting
@@ -302,6 +305,9 @@ final class BackendProcessController: BackendProcessControlling, @unchecked Send
             .appendingPathComponent("Helpers", isDirectory: true)
             .path
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["WCG_REMINDER_BRIDGE"] = settings.preview ? "" : Self.reminderSession
+        environment["WCG_DING_GRANT_SESSION"] = settings.preview ? "" : Self.dingSession
+        environment["WCG_FETCH_SESSION"] = settings.preview ? "" : Self.fetchSession
 
         let child = Process()
         child.executableURL = executable

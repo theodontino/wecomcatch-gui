@@ -1,14 +1,18 @@
-# WeComCatch GUI（WCG）
+# WCG · WeComCatch GUI
 
-WeComCatch 是一个本地优先的 macOS 企业微信文本归档与受控操作工具。它通过 Accessibility
-读取企业微信客户端已经加载的会话和聊天文本，整理为 SQLite、JSONL 和 Markdown；经一次
-能力授权后，也可以把草稿填入已有会话，并由教师在发送前人工核对收件会话。
+**0.9.0 Beta 演示版** · macOS 14 及以上 · Apple 芯片
 
-当前已发布稳定版本仍为 **0.6.0**；`0.7.0-beta.1` 没有完成真实使用签收，已明确停止向稳定版
-晋升。仓库正在准备 **0.8 Core Recovery**，优先恢复可日常使用、可恢复、可验证的核心主链，
-而不是继续扩大实验功能。WCG 是 WeComCatch 的唯一开发主线。兼容性与发布文档见
-[docs/RELEASES.md](docs/RELEASES.md)，当前能力、边界与下一阶段见
-[docs/PROJECT_STATE.md](docs/PROJECT_STATE.md)。
+WCG 让 Agent 在 Mac 上检索企业微信和钉钉的本地归档，梳理待跟进事项，按出处收集文件与图片。两端分别授权、分库存储。刘海浮层负责同步、进度和急停，主窗口用于复核与管理。
+
+- **查证据**　通过只读 MCP 或 `wcg-agent` 查找消息，区分关键词命中、上下文、时间范围和历史断点。
+- **备资料**　搜索文件与图片，核对版本和原件，通过 Finder 或剪贴板交接。索引和归档可分别选择。
+- **做跟进**　使用研究、跟进、收集三个固定工作流。另行授权后可以管理 WCG 创建的 Apple 提醒事项，或将草稿填入已核验的空白输入框。WCG 不发送消息。
+
+[安装与上手](docs/QUICKSTART.md) · [演示流程与后续工作](docs/DEMO_0.9.0.md) · [Agent 和 MCP](docs/AGENT_FIRST.md) · [资料库与提醒事项](docs/LOCAL_WORKSPACE.md)
+
+当前演示构建为 `0.9.0-beta.1`，未作为正式版发布。[GitHub 最新正式版](https://github.com/theodontino/wecomcatch-gui/releases/latest) 为 v0.8.3。参阅 [项目状态](docs/PROJECT_STATE.md) 和 [发布记录](docs/RELEASES.md)。
+
+## 兼容性与教学工作流
 
 0.8 的核心是归档、双档同步、人工复核、中转、恢复和 no-send 草稿。0.7 引入的摘要、候选待办、
 本地混合检索和证据问答保留为实验代码，但默认隐藏，不参与核心流程、发布判定或稳定能力声明。
@@ -20,11 +24,11 @@ WCG 0.8 不依赖 Student Track 1.4 或尚未建立的 Communication Policy API�
 本地复核仍应工作。handoff v1 保持不变，并继续支持证据谱系和 `.r2` / `.r3` 不可变修订；只有
 新鲜 Student Track 目录声明修订能力后，教师才能在中转仓库显式发布。
 
-当前 **0.8.3** 提供“处理流水线 → 逐项证据复核与中转”与独立 `bin/wcg-agent` 入口：候选列表/详情只读，confirm/publish/recover 默认预演，明确执行后才保存本机审批、发布不可变本地包或修复未完成的本地包写入。`draft-package` 可预览 ST 已批准草稿包，明确授权后只把唯一匹配的条目填入企微空白输入框；缺失或冲突映射逐条返回，且始终不发送。重复确认保留首次时间，重复发布不增加包；恢复不重试 ST 消费。`accepted + pending_review` 仍须 ST 教师复核。此处不声明 release、GUI 验收完成、消息送达或真实 ST 消费已验证；操作方法见 [Agent 证据流程](docs/AGENT_EVIDENCE_WORKFLOW.md)。
+当前 **0.9.0-beta.1** 提供“处理流水线 → 逐项证据复核与中转”与独立 `bin/wcg-agent` 入口：候选列表/详情只读，confirm/publish/recover 默认预演，明确执行后才保存本机审批、发布不可变本地包或修复未完成的本地包写入。`draft-package` 可预览 ST 已批准草稿包，明确授权后只把唯一匹配的条目填入企微空白输入框；缺失或冲突映射逐条返回，且始终不发送。重复确认保留首次时间，重复发布不增加包；恢复不重试 ST 消费。`accepted + pending_review` 仍须 ST 教师复核。此处不声明 release、GUI 验收完成、消息送达或真实 ST 消费已验证；操作方法见 [Agent 证据流程](docs/AGENT_EVIDENCE_WORKFLOW.md)。
 
 WCL（WeComCatch Legacy）是独立保留的历史版本，只维护其既有 OpenClaw 相关能力；WCG 不再记录或扩展该能力。
 
-它不会破解企业微信数据库、下载附件、注入进程或自动发送消息。
+它不读取企微内部数据库、不注入进程、不自动发送。归档默认不下载附件，用户可独立允许指定会话的按需补抓。
 
 ## 安全边界
 
@@ -87,8 +91,7 @@ Accessibility 暂时失效，长任务运行期间应保持电脑解锁。扫描
 6. 上一轮因锁屏等原因未完成的目标会续入本轮，但无关的历史 `pending` 不会混入。
 7. 后台只归档这组目标 ID，成功后更新下一次比较基线。
 
-归档会重新读取该会话当前可加载的历史，再通过消息序列合并去重。附件不下载，
-只保留文本占位符。
+归档会重新读取该会话当前可加载的历史，再通过消息序列合并去重。归档扫描只记录附件提示和合并转发卡片，主动获取走独立的 `collect --fetch` 流程。
 
 GUI 额外提供两档侧栏扫描：
 

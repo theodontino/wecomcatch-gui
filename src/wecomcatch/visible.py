@@ -90,6 +90,27 @@ def extract_avatar_boxes_from_nodes(nodes: list) -> list:
     return boxes
 
 
+def attachment_hint(labels):
+    """A merged transcript is one parent. Its preview is not the actual child list."""
+    import re
+
+    titles = [s for s in labels if s.endswith("的聊天记录") and 5 < len(s) <= 140]
+    if len(titles) == 1:
+        return "[forward] " + titles[0]
+    files = [
+        s
+        for s in labels
+        if re.fullmatch(
+            r"[^/\\]{1,160}\.(?:pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|heic|webp|zip|txt|csv|mp[34]|mov)",
+            s,
+            re.I,
+        )
+    ]
+    if len(files) == 1:
+        return "[文件] " + files[0]
+    return None
+
+
 def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
     table_width = payload.get("table_width")
     table_x = payload.get("table_x")
@@ -141,8 +162,9 @@ def normalize_visible_messages(payload: dict, conversation_id: str) -> list:
                     "extracted_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
-        if not content_nodes and any(node.get("role") == "AXImage" for node in nodes):
-            content = "[attachment:image]"
+        hint = attachment_hint(raw_separators)
+        if not content_nodes and (hint or any(node.get("role") == "AXImage" for node in nodes)):
+            content = hint or "[attachment:image]"
             identity = json.dumps([conversation_id, source_row, content], ensure_ascii=False)
             messages.append(
                 {

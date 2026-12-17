@@ -109,6 +109,15 @@ struct SettingsView: View {
                     )
                 )
 
+                WCGCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("允许按需展开企微记录、下载附件", isOn: appModel.fetchGrant)
+                            .disabled(appModel.agentActivity == nil)
+                        Text(appModel.agentActivity == nil ? "尚未连接支持附件补抓的本机服务。" : "仅对指定会话生效。切换后立即保存，无需点击「保存模型与隐私」。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if !appModel.agentNote.isEmpty { Text(appModel.agentNote).font(.caption) }
+                    }
+                }
                 if let loadError {
                     CoreLoadFailureCard(
                         title: data == nil ? "设置读取失败" : "设置刷新失败，继续显示上次确认内容",

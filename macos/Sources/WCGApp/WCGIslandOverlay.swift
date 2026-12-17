@@ -86,6 +86,22 @@ final class WCGIslandOverlay: ObservableObject {
         didSet { UserDefaults.standard.set(usesIsland, forKey: "wcg.island.usesNotch"); refresh() }
     }
     @Published var expanded = false
+    @Published var persistent = UserDefaults.standard.object(forKey: "wcg.island.persistent") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(persistent, forKey: "wcg.island.persistent"); refresh() }
+    }
+    var openMain: (() -> Void)?
+    private var hoverTask: Task<Void, Never>?
+
+    func hover(_ inside: Bool) {
+        hoverTask?.cancel()
+        hoverTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(inside ? 170 : 340))
+            guard let self, !Task.isCancelled, let panel, panel.isVisible,
+                  panel.frame.contains(NSEvent.mouseLocation) == inside, expanded != inside else { return }
+            expanded = inside
+            refresh()
+        }
+    }
     @Published private(set) var notchWidth: CGFloat?
     @Published private(set) var barHeight: CGFloat = 34
     @Published private(set) var completionBanner: WCGIslandCompletionBanner?
@@ -133,6 +149,7 @@ final class WCGIslandOverlay: ObservableObject {
     }
 
     func toggleExpanded() {
+        hoverTask?.cancel()
         expanded.toggle()
         refresh()
     }
@@ -141,6 +158,8 @@ final class WCGIslandOverlay: ObservableObject {
         guard let appModel else { return }
         withObservationTracking {
             _ = appModel.backgroundTasks
+            _ = appModel.backendStatus
+            _ = appModel.agentActivity
             _ = appModel.idleSync.phase
             _ = appModel.draftWorkspace.batchBusy
             _ = appModel.draftWorkspace.progressText
@@ -153,44 +172,34 @@ final class WCGIslandOverlay: ObservableObject {
         refresh()
     }
 
+    @Published private(set) var escapeReady = false
+
     func refresh() {
+        if let appModel {
+            let ready = ArchiveEscape.shared.update(appModel)
+            if escapeReady != ready { escapeReady = ready }
+        }
         let activeTask = appModel?.backgroundTasks.first(where: \.isActive)
         let draftBusy = appModel?.draftWorkspace.batchBusy ?? false
+        let idle = activeTask == nil && !draftBusy && completionBanner == nil && appModel?.agentActivity?.running != true
+        let builtIn = NSScreen.screens.first { $0.safeAreaInsets.top > 0 }
         guard enabled,
               let appModel,
-              (activeTask != nil || draftBusy || completionBanner != nil),
-              let screen = NSScreen.main ?? NSScreen.screens.first else {
+              persistent || !idle,
+              let screen = (usesIsland ? builtIn : nil) ?? NSScreen.main ?? NSScreen.screens.first else {
+            hoverTask?.cancel()
             panel?.orderOut(nil)
             expanded = false
             return
         }
         let inset = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
-        let placement = WCGIslandPresentation.placement(
-            usesIsland: usesIsland,
-            safeTop: screen.safeAreaInsets.top,
-            frameWidth: screen.frame.width,
-            leftAuxWidth: screen.auxiliaryTopLeftArea?.width,
-            rightAuxWidth: screen.auxiliaryTopRightArea?.width
-        )
-        let contentHeight: CGFloat = (activeTask?.controlsWeComWindow ?? false) ? 245 : 210
-        let allowExpand = activeTask != nil && expanded
-        let width: CGFloat
-        let height: CGFloat
-        let top: CGFloat
-        switch placement {
-        case .notch(let notch):
-            notchWidth = notch
-            barHeight = inset
-            width = notch + 2 * WCGIslandPresentation.earWidth
-            height = allowExpand ? inset + contentHeight : inset
-            top = screen.frame.maxY
-        case .belowMenuBar:
-            notchWidth = nil
-            barHeight = 34
-            width = allowExpand ? 360 : 320
-            height = allowExpand ? contentHeight : 34
-            top = screen.frame.maxY - inset
-        }
+        let allowExpand = expanded && (idle || activeTask != nil || appModel.agentActivity?.running == true)
+        // Keep the whole hit area below the menu bar, including when expanded.
+        notchWidth = nil
+        barHeight = idle ? 26 : 34
+        let width: CGFloat = allowExpand ? 394 : (idle ? 158 : 320)
+        let height = barHeight + (allowExpand ? (idle ? 532 : 245) : 0)
+        let top = screen.frame.maxY - inset
         if panel == nil {
             let created = IslandFloatingPanel(
                 contentRect: .zero,
@@ -204,7 +213,10 @@ final class WCGIslandOverlay: ObservableObject {
             created.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
             created.hidesOnDeactivate = false
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-            created.contentView = NSHostingView(rootView: WCGIslandBarView(appModel: appModel, overlay: self))
+            let host = NSHostingView(rootView: WCGIslandBarView(appModel: appModel, overlay: self))
+            host.sizingOptions = []
+            created.acceptsMouseMovedEvents = true
+            created.contentView = host
             panel = created
         }
         panel?.setFrame(NSRect(x: screen.frame.midX - width / 2, y: top - height, width: width, height: height), display: true)

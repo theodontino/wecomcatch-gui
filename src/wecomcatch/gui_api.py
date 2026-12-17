@@ -22,10 +22,12 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from .agent_workflows import register_workflows
 from .config import load_config, save_conversation_filter
 from .database import direction_coverage, direction_repair_targets
 from .database import status as archive_status
 from .diagnostics import run_doctor
+from .dingtalk import register_ding
 from .directory import StudentTrackApiDirectoryProvider, validate_student_track_base_url
 from .draft_packages import (
     DraftPackageError,
@@ -113,6 +115,7 @@ from .handoff import (
 )
 from .jobs import archive_job_status
 from .keychain import ModelKeychain
+from .library import register_library
 from .local_files import register_local_file_routes
 from .message_packages import (
     MessagePackageError,
@@ -129,6 +132,7 @@ from .paths import (
     GUI_DATABASE_PATH,  # noqa: F401 - isolated tests and compatibility patches use this seam
     WECOM_LOCAL_DATA_ROOT,
 )
+from .reminders import register_reminders
 from .review_workflow import preview_workflow_request_allowed, register_review_workflow_routes
 from .scan_policy import scan_recommendation
 from .semantic_search import answer_search_query, check_embedding_model, clear_index, index_status
@@ -140,6 +144,7 @@ from .summary_service import (
     incremental_summary_plan,
     list_summary_targets,
 )
+from .tray import register_tray
 from .triage import (
     ROSTER_GATE_VERSION,
     TriageSystemError,
@@ -745,6 +750,21 @@ def create_app(static_directory: Path = None, allow_test_client: bool = False) -
     initialize_gui_database()
     app = FastAPI(title="WeComCatch", version=__version__, docs_url=None, redoc_url=None)
     register_evidence_routes(app, lambda: DATABASE_PATH)
+    library = register_library(app, lambda: DATABASE_PATH, lambda: WECOM_LOCAL_DATA_ROOT)
+    ding = register_ding(app, lambda: DATABASE_PATH)
+    tray = register_tray(app, library)
+    workflows = register_workflows(app, library, ding)
+
+    @app.get("/api/v1/agent/activity")
+    def agent_activity():
+        return {
+            "ding": ding.progress(),
+            "library": library.progress(),
+            "fetch": workflows.status(),
+            "trayID": tray.current["id"] if tray.current else None,
+        }
+
+    register_reminders(app)
     register_local_file_routes(
         app,
         lambda: DATABASE_PATH,

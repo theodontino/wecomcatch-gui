@@ -54,6 +54,13 @@ final class APIClient {
 
     // MARK: - 基础设施
 
+    func agentActivity() async throws -> AgentActivity {
+        try await get("api/v1/agent/activity")
+    }
+    func postIslandAction<T: Decodable>(_ path: String, _ fields: [String: Any]) async throws -> T {
+        try await postRawJSON("api/v1/" + path, bodyData: JSONSerialization.data(withJSONObject: fields))
+    }
+
     /// 拉取并缓存 CSRF 令牌；后端同时通过 Set-Cookie 写入 `wcc_csrf`（URLSession 自动存储）
     private func ensureCSRF() async throws {
         if csrfToken != nil { return }
@@ -181,7 +188,7 @@ final class APIClient {
         return try decode(data)
     }
 
-    private func post<T: Decodable>(
+    func post<T: Decodable>(
         _ path: String, body: Encodable? = nil, query: [URLQueryItem] = []
     ) async throws -> T {
         let bodyData = try encodeBody(body)

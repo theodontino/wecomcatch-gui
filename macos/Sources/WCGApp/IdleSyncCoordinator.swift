@@ -7,6 +7,7 @@ protocol SystemActivityProbing: Sendable {
     func idleSeconds() -> TimeInterval
     func isScreenLocked() -> Bool
     func isWeComRunning() -> Bool
+    func isDingRunning() -> Bool
 }
 
 struct MacSystemActivityProbe: SystemActivityProbing {
@@ -31,6 +32,10 @@ struct MacSystemActivityProbe: SystemActivityProbing {
         return false
     }
 
+    func isDingRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "5ZSL2CJU2T.com.dingtalk.mac" }
+    }
+
     func isWeComRunning() -> Bool {
         NSWorkspace.shared.runningApplications.contains { app in
             let bundle = app.bundleIdentifier ?? ""
@@ -39,12 +44,31 @@ struct MacSystemActivityProbe: SystemActivityProbing {
     }
 }
 
+enum IdleSource { case wecom, ding }
+
+struct IdleTask {
+    let id: String
+    let isActive: Bool
+    init(id: String, isActive: Bool) {
+        self.id = id
+        self.isActive = isActive
+    }
+    init(_ task: TaskInfo) {
+        self.init(id: task.id, isActive: task.isActive)
+    }
+}
+
 @MainActor
 protocol IdleSyncTaskDriver {
-    func startQuickSync() async throws -> TaskInfo
-    func stopTask(taskId: String) async throws -> TaskInfo
+    func startQuickSync(_ source: IdleSource) async throws -> IdleTask
+    func stopTask(taskId: String) async throws -> IdleTask
     func hasActiveBlockingTask() -> Bool
     func activeTaskID() -> String?
+    func stopAgentWork() async
+}
+
+extension IdleSyncTaskDriver {
+    func stopAgentWork() async {}
 }
 
 enum IdleSyncPhase: String, Equatable {
@@ -63,10 +87,10 @@ enum IdleSyncPhase: String, Equatable {
         case .disabled: return "未开启"
         case .userActive: return "你正在使用电脑，待命中"
         case .screenLocked: return "屏幕已锁定，暂停接管"
-        case .wecomNotRunning: return "未检测到企业微信运行"
+        case .wecomNotRunning: return "已开启空闲同步的客户端均未运行"
         case .coolingDown: return "刚完成同步，冷却待命中"
         case .syncing: return "电脑空闲，正在快速更新消息…"
-        case .yielding: return "正在请求停止，等待企微释放控制权…"
+        case .yielding: return "正在请求停止，等待客户端释放控制权…"
         case .yieldedToUser: return "检测到你回到电脑，已让出控制权"
         case .pausedByEmergencyStop: return "已急停并关闭自动接管"
         }
@@ -83,19 +107,37 @@ final class IdleSyncCoordinator {
     var enabled: Bool {
         didSet {
             defaults.set(enabled, forKey: Self.enabledKey)
-            if enabled {
-                if phase == .disabled || phase == .pausedByEmergencyStop {
-                    phase = .userActive
-                }
-                startMonitoring()
-            } else {
-                generation &+= 1
-                yieldingTaskID = nil
-                stopMonitoring()
-                if phase != .pausedByEmergencyStop {
-                    phase = .disabled
-                }
-            }
+            updateMonitoring()
+        }
+    }
+    private(set) var dingEnabled = false
+    private var monitoringEnabled: Bool { enabled || dingEnabled }
+    @ObservationIgnored private var lastSource: IdleSource?
+    @ObservationIgnored private var pauseDingUntilRevoked = false
+
+    // A manual DingTalk task can replace a just-completed automatic one. Never
+    // use a late completion/stop from the old task to operate on the new one.
+    func observeDing(_ work: NativeWork, now: Date = Date()) {
+        if work.idleEnabled != true { pauseDingUntilRevoked = false }
+        let allowed = !isPreviewMode && !pauseDingUntilRevoked && work.enabled == true && work.idleEnabled == true
+        if allowed != dingEnabled {
+            dingEnabled = allowed
+            updateMonitoring()
+        }
+        if let id = activeAutoTaskID ?? yieldingTaskID, id.hasPrefix("ding-idle-"),
+           !work.running || work.idleRun != id {
+            notifyTaskFinished(taskId: id, isSyncTask: true, now: now)
+        }
+    }
+
+    private func updateMonitoring() {
+        generation &+= 1
+        if monitoringEnabled {
+            if phase == .disabled || phase == .pausedByEmergencyStop { phase = .userActive }
+            startMonitoring()
+        } else if activeAutoTaskID == nil && yieldingTaskID == nil {
+            stopMonitoring()
+            if phase != .pausedByEmergencyStop { phase = .disabled }
         }
     }
 
@@ -155,7 +197,7 @@ final class IdleSyncCoordinator {
     }
 
     func startMonitoring() {
-        guard !isPreviewMode, enabled, monitorTask == nil else { return }
+        guard !isPreviewMode, monitoringEnabled, monitorTask == nil else { return }
         monitorTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -176,7 +218,7 @@ final class IdleSyncCoordinator {
             yieldingTaskID = nil
             activeAutoTaskID = nil
             lastTriggeredAt = now
-            if enabled {
+            if monitoringEnabled {
                 phase = yieldTargetPhase
             }
             return
@@ -184,14 +226,14 @@ final class IdleSyncCoordinator {
         if activeAutoTaskID == taskId {
             activeAutoTaskID = nil
             lastTriggeredAt = now
-            if enabled {
+            if monitoringEnabled {
                 phase = .coolingDown
             }
             return
         }
         if isSyncTask {
             lastTriggeredAt = now
-            if enabled && phase == .userActive {
+            if monitoringEnabled && phase == .userActive {
                 phase = .coolingDown
             }
         }
@@ -200,10 +242,14 @@ final class IdleSyncCoordinator {
     /// 一键急停：立即请求停止当前活跃任务并关闭空闲自动接管。
     func emergencyStop() async {
         generation &+= 1
+        pauseDingUntilRevoked = dingEnabled
+        dingEnabled = false
         enabled = false
+        stopMonitoring()
         phase = .pausedByEmergencyStop
         lastError = nil
         let targetID = activeAutoTaskID ?? yieldingTaskID ?? driver.activeTaskID()
+        if !isPreviewMode { await driver.stopAgentWork() }
         activeAutoTaskID = nil
         yieldingTaskID = nil
         if let targetID {
@@ -220,7 +266,8 @@ final class IdleSyncCoordinator {
             phase = .disabled
             return
         }
-        guard enabled else {
+        guard monitoringEnabled || activeAutoTaskID != nil || yieldingTaskID != nil else {
+            stopMonitoring()
             if phase != .pausedByEmergencyStop { phase = .disabled }
             return
         }
@@ -243,7 +290,8 @@ final class IdleSyncCoordinator {
 
         // 正在自动同步时：用户一动键鼠或锁屏，先进入 yielding 并保留任务追踪，直到停止成功及后端终止确认。
         if let autoTaskID = activeAutoTaskID {
-            if locked || idle < yieldIdleCutoff {
+            let stillEnabled = autoTaskID.hasPrefix("ding-idle-") ? dingEnabled : enabled
+            if !stillEnabled || locked || idle < yieldIdleCutoff {
                 let targetPhase: IdleSyncPhase = locked ? .screenLocked : .yieldedToUser
                 yieldingTaskID = autoTaskID
                 yieldTargetPhase = targetPhase
@@ -272,10 +320,13 @@ final class IdleSyncCoordinator {
             phase = .screenLocked
             return
         }
-        if !probe.isWeComRunning() {
+        let wecom = enabled && probe.isWeComRunning()
+        let ding = dingEnabled && probe.isDingRunning()
+        guard wecom || ding else {
             phase = .wecomNotRunning
             return
         }
+        let source: IdleSource = ding && (!wecom || lastSource == .wecom) ? .ding : .wecom
         if driver.hasActiveBlockingTask() {
             lastTriggeredAt = now
             phase = .userActive
@@ -298,9 +349,10 @@ final class IdleSyncCoordinator {
         defer { isStartingSync = false }
         lastError = nil
         do {
-            let task = try await driver.startQuickSync()
+            lastSource = source
+            let task = try await driver.startQuickSync(source)
             // 异步等待期间若用户已急停、关闭开关或代数变化，立即补停而不进入 syncing。
-            if !enabled || phase == .pausedByEmergencyStop || startGen != generation {
+            if !monitoringEnabled || phase == .pausedByEmergencyStop || startGen != generation {
                 activeAutoTaskID = nil
                 lastTriggeredAt = now
                 _ = try? await driver.stopTask(taskId: task.id)
@@ -312,7 +364,7 @@ final class IdleSyncCoordinator {
         } catch {
             lastError = error.localizedDescription
             lastTriggeredAt = now
-            if enabled && phase != .pausedByEmergencyStop {
+            if monitoringEnabled && phase != .pausedByEmergencyStop {
                 phase = .coolingDown
             }
         }
@@ -322,29 +374,50 @@ final class IdleSyncCoordinator {
 
 @MainActor
 final class AppIdleSyncDriver: IdleSyncTaskDriver {
+    func stopAgentWork() async {
+        await appModel?.stopAgentWork()
+        if appModel?.agentActivity?.ding.idleEnabled == true {
+            await appModel?.setDingGrant("idle", false)
+        }
+    }
     private weak var appModel: AppModel?
 
     init(appModel: AppModel) {
         self.appModel = appModel
     }
 
-    func startQuickSync() async throws -> TaskInfo {
+    func startQuickSync(_ source: IdleSource) async throws -> IdleTask {
         guard let appModel else { throw URLError(.cancelled) }
+        if source == .ding {
+            guard appModel.agentActivity?.ding.idleEnabled == true else { throw URLError(.cancelled) }
+            struct Started: Decodable { let idleRun: String }
+            let reply: Started = try await appModel.apiClient.postIslandAction("dingtalk", [
+                "action":"sync", "mode":"quick","pages":10, "confirmation":"DING:sync:quick:10",
+                "apply":true, "idle":true, "appSession":BackendProcessController.dingSession])
+            guard reply.idleRun.hasPrefix("ding-idle-") else { throw URLError(.badServerResponse) }
+            return IdleTask(id: reply.idleRun, isActive: true)
+        }
         let task = try await appModel.apiClient.startTask(command: "sync-start", scanMode: "quick")
         appModel.trackBackgroundTask(task)
-        return task
+        return IdleTask(task)
     }
 
-    func stopTask(taskId: String) async throws -> TaskInfo {
+    func stopTask(taskId: String) async throws -> IdleTask {
         guard let appModel else { throw URLError(.cancelled) }
+        if taskId.hasPrefix("ding-idle-") {
+            struct Ack: Decodable { let state: String }
+            let ack: Ack = try await appModel.apiClient.post("api/v1/dingtalk", body:["action":"stop","idleRun":taskId])
+            return IdleTask(id:taskId, isActive:ack.state != "already_finished")
+        }
         let task = try await appModel.apiClient.stopTask(taskId: taskId)
         appModel.trackBackgroundTask(task)
-        return task
+        return IdleTask(task)
     }
 
     func hasActiveBlockingTask() -> Bool {
         guard let appModel else { return true }
-        return appModel.backgroundTasks.contains(where: \.isActive) || appModel.draftWorkspace.batchBusy
+        return !appModel.backendStatus.isOnline || appModel.backgroundTasks.contains(where: \.isActive) || appModel.draftWorkspace.batchBusy
+            || appModel.agentActivity?.ding.running == true || appModel.agentActivity?.fetch.running == true
     }
 
     func activeTaskID() -> String? {

@@ -8,6 +8,10 @@ let package = Package(
     name: "WCGApp",
     platforms: [.macOS(.v14)],
     targets: [
+        .executableTarget(name: "WCGMedia"),
+        .target(name: "WCGAX"),
+        .executableTarget(name: "WCGDingTalk", dependencies: ["WCGAX"]),
+        .executableTarget(name: "WCGTransfer", dependencies: ["WCGAX"]),
         .executableTarget(
             name: "WCGAgentCLI",
             path: "Sources/WCGAgentCLI"
@@ -18,7 +22,7 @@ let package = Package(
         ),
         .testTarget(
             name: "WCGAppTests",
-            dependencies: ["WCGApp"],
+            dependencies: ["WCGApp", "WCGAX"],
             path: "Tests/WCGAppTests"
         )
     ]

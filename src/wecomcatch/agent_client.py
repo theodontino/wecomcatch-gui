@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from http.cookiejar import CookieJar
@@ -34,7 +35,7 @@ _ALLOWED = re.compile(
 
 _POST_ALLOWED = re.compile(
     r"^/api/v1/(?:review-workflow/candidates/[^/]+/(?:confirm|publish|recover)|"
-    r"doctor/run|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|"
+    r"doctor/run|attachments/(?:prepare|current)|workflows/(?:run|status|stop)|dingtalk|library/(?:search|action)|reminders|evidence/files/[^/]+/stage|tasks/sync-start|tasks/[^/]+/stop|"
     r"draft-packages/(?:preview|live-match)|conversations/[^/]+/draft|"
     r"privacy/redaction/present-report|student-photo-handoffs)$"
 )
@@ -126,6 +127,21 @@ class AgentClient:
                 code = ""
             # Never echo untrusted HTTP content, URLs, request strings, or stack traces.
             messages = {
+                "workflow_invalid": "Invalid workflow scope. Fetch requires a single WeCom target.",
+                "workflow_changed": "Review the selected conversation or archive first.",
+                "workflow_undated": "The current backend does not support date filtering for this source.",
+                "fetch_busy": "Desktop or attachment task is busy.",
+                "fetch_disabled": "Enable attachment fetching in the WCG menu first.",
+                "tray_invalid": "Select 1–20 indexed documents, images, media or ZIP files up to 256 MiB.",
+                "reminder_disabled": "Enable Agent reminders in WCG and use its bundled backend.",
+                "reminder_invalid": "Check key, title, revision and ISO timestamp with timezone.",
+                "reminder_busy": "A reminder operation is in progress.",
+                "reminder_conflict": "Check permission and list again before retrying.",
+                "reminder_unknown": "Unknown outcome. List before retrying.",
+                "library_busy": "Index is running.",
+                "library_changed": "File changed or unavailable. Refresh the index.",
+                "library_missing": "File not indexed.",
+                "library_feature_missing": "Visual features unavailable.",
                 "evidence_invalid_date": "Dates must use valid YYYY-MM-DD values.",
                 "evidence_invalid_date_range": "Start date must not follow end date.",
                 "evidence_conversation_not_found": "Conversation was not found or is filtered.",
@@ -170,6 +186,33 @@ class AgentClient:
                 "student_mapping_changed": "Student conversation mapping changed; preview again.",
                 "student_mapping_conflict": "Student conversation mapping conflicts with another reviewed item.",
             }
+            for issue in (
+                "permission",
+                "notRunning",
+                "ambiguousWindow",
+                "unsupportedLayout",
+                "missingProfile",
+                "selectionChanged",
+                "missingTarget",
+                "notScrollable",
+                "ambiguousComposer",
+                "existingDraft",
+                "draftRejected",
+                "draftUncertain",
+                "unreadTarget",
+                "helperMissing",
+                "helperFailed",
+                "timeout",
+                "controlBusy",
+                "disabled",
+                "stopped",
+                "profileChanged",
+                "noSelection",
+                "noMessages",
+            ):
+                messages["ding_" + issue] = (
+                    "Check DingTalk and WCG notch permissions. Do not automatically retry a draft."
+                )
             workflow_codes = {
                 "segment_not_found",
                 "source_mismatch",
@@ -295,6 +338,10 @@ class AgentClient:
             "/api/v1/privacy/redaction/present-report",
             {"title": title, "markdown": markdown},
         )
+
+    def ding(self, operation, **params):
+        self.verify_identity()
+        return self._post("/api/v1/dingtalk", dict(action=operation, **params), timeout=40)
 
     def action(
         self,
@@ -581,6 +628,15 @@ def capabilities() -> dict:
         "apiVersion": API_VERSION,
         "appVersion": __version__,
         "commands": [
+            "collect",
+            "research",
+            "follow-up",
+            "attachments",
+            "tray",
+            "ding",
+            "mcp",
+            "library",
+            "reminders",
             "capabilities",
             "status",
             "sync-status",
@@ -607,6 +663,12 @@ def capabilities() -> dict:
         ],
         "defaultReadOnly": True,
         "dryRunCommands": [
+            "collect",
+            "attachments",
+            "tray",
+            "ding",
+            "library",
+            "reminders",
             "confirm",
             "publish",
             "recover",
@@ -617,6 +679,12 @@ def capabilities() -> dict:
             "photo-handoff",
         ],
         "explicitApplyCommands": [
+            "collect",
+            "attachments",
+            "tray",
+            "ding",
+            "library",
+            "reminders",
             "confirm",
             "publish",
             "recover",
@@ -626,6 +694,7 @@ def capabilities() -> dict:
             "draft-package",
         ],
         "reversibility": {
+            "ding": "Separate DingTalk archive, skips unread rows; draft requires current verified empty composer, no send.",
             "confirm": "local approval; evidence changes invalidate approval",
             "publish": "immutable local package; no remote delivery",
             "recover": "reconcile existing package and receipt; no resend",
@@ -637,6 +706,8 @@ def capabilities() -> dict:
         },
         "readOnly": False,
         "readOnlyCommands": [
+            "research",
+            "follow-up",
             "capabilities",
             "status",
             "sync-status",
@@ -683,6 +754,84 @@ def _parser():
         help="Mask personal names/IDs on output and restore on draft-fill",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("research", "follow-up", "collect"):
+        flow = commands.add_parser(name, help="Scoped deterministic evidence workflow")
+        flow.add_argument("--source", choices=["wecom", "dingtalk"], default="wecom")
+        flow.add_argument("--target", action="append", default=[])
+        flow.add_argument("--query", default="")
+        flow.add_argument("--days", type=int, default=0)
+        flow.add_argument("--start-date", default="")
+        flow.add_argument("--end-date", default="")
+        flow.add_argument("--offset", type=int, default=0)
+        flow.add_argument("--tail", type=int, default=12)
+        if name == "collect":
+            flow.add_argument("--fetch", action="store_true")
+            flow.add_argument("--live", action="store_true")
+            flow.add_argument("--apply", action="store_true")
+            actions = flow.add_mutually_exclusive_group()
+            actions.add_argument("--status", action="store_true")
+            actions.add_argument("--stop", action="store_true")
+    tray = commands.add_parser(
+        "tray",
+        aliases=["attachments"],
+        help="Prepare indexed files, copy to the clipboard or reveal in Finder",
+    )
+    tray.add_argument("ids", nargs="*")
+    tray.add_argument(
+        "--paths-stdin",
+        action="store_true",
+        help="Read a JSON array of explicit local file paths instead of library IDs",
+    )
+    tray.add_argument(
+        "--output", choices=["prepare", "copy", "copy-image", "reveal"], default="prepare"
+    )
+    tray.add_argument("--apply", action="store_true")
+    commands.add_parser("mcp", help="Serve local read-only MCP tools over stdio")
+    ding = commands.add_parser(
+        "ding", help="DingTalk archive and explicitly authorized current-chat drafts"
+    )
+    ding.add_argument(
+        "operation",
+        choices=[
+            "status",
+            "probe",
+            "catalog",
+            "sync",
+            "stop",
+            "search",
+            "messages",
+            "packet",
+            "files",
+            "draft",
+        ],
+    )
+    ding.add_argument("--mode", choices=["current", "quick", "full", "resume"], default="current")
+    ding.add_argument("--target", default="")
+    ding.add_argument("--query", default="")
+    ding.add_argument(
+        "--pages",
+        type=int,
+        help="Page limit per chat (1–500). Defaults: current 1, quick 10, full/resume 500.",
+    )
+    ding.add_argument("--limit", type=int, default=50)
+    ding.add_argument("--offset", type=int, default=0)
+    ding.add_argument("--apply", action="store_true")
+    library = commands.add_parser("library", help="Local content index; changes require --apply")
+    library.add_argument("operation", choices=["search", "start", "stop", "archive"])
+    library.add_argument(
+        "--view", choices=["all", "images", "duplicates", "archive", "versions"], default="all"
+    )
+    library.add_argument("--query", default="")
+    library.add_argument("--offset", type=int, default=0)
+    library.add_argument("--id", default="", help="Reference for similar images or archive target")
+    library.add_argument("--apply", action="store_true")
+    reminders = commands.add_parser(
+        "reminders", help="WCG reminders. Provide JSON on stdin for changes."
+    )
+    reminders.add_argument(
+        "operation", choices=["list", "create", "complete", "reopen", "reschedule"]
+    )
+    reminders.add_argument("--apply", action="store_true")
     commands.add_parser("capabilities", help="Offline capability description")
     for read_name, read_help in (
         ("status", "Actual unfiltered archive counts and freshness"),
@@ -941,6 +1090,119 @@ def _present_report_stdin(default_title: str) -> tuple[str, str]:
     return default_title, raw
 
 
+def _handoff(client, args):
+    import subprocess
+    from pathlib import Path
+
+    from .attachment_output import materialize
+    from .paths import RUNTIME_DIR
+
+    try:
+        if args.paths_stdin:
+            if args.ids or sys.stdin.isatty() or args.output == "prepare":
+                raise ValueError
+            paths = json.load(sys.stdin)
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise ValueError
+            items = [{"path": p} for p in paths]
+        else:
+            identity = client.verify_identity()
+            if identity.get("preview"):
+                raise AgentError("preview_read_only", "Attachments unavailable in preview.")
+            summary = client._post(
+                "/api/v1/attachments/prepare", {"ids": args.ids, "apply": args.apply}, timeout=60
+            )
+            if not args.apply or args.output == "prepare":
+                return summary
+            batch = client._post("/api/v1/attachments/current", {})["tray"]
+            if not batch or batch["id"] != summary["trayId"]:
+                raise ValueError
+            items = batch["items"]
+        folder = Path.home() / "Library" / "Caches" / "WCG" / "materialized"
+        if not args.apply or os.environ.get("WECOMCATCH_TEST_ISOLATION") == "1":
+            folder = RUNTIME_DIR / "materialized"
+        result = materialize(items, args.output, args.apply, folder)
+        if not args.paths_stdin:
+            result["duplicates"] += summary["duplicates"]
+        return result
+    except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as error:
+        raise AgentError(
+            "attachment_failed", "Check file version, selection, format, size and native helper."
+        ) from error
+
+
+def _ding(client, args):
+    operation = args.operation
+    params = dict(
+        mode=args.mode,
+        target=args.target,
+        query=args.query,
+        limit=args.limit,
+        offset=args.offset,
+        apply=args.apply,
+    )
+    if args.pages is not None:
+        params["pages"] = args.pages
+    if args.apply:
+        if operation not in {"draft", "sync", "catalog"}:
+            raise AgentError("agent_invalid_arguments", "This operation does not accept --apply.")
+        try:
+            fields = json.load(sys.stdin) if not sys.stdin.isatty() else None
+        except (ValueError, OSError):
+            fields = None
+        expected = {"confirmation", "text"} if operation == "draft" else {"confirmation"}
+        if not isinstance(fields, dict) or set(fields) != expected:
+            raise AgentError("agent_confirmation_required", "Supply exact confirmation on stdin.")
+        params.update(fields)
+    return client.ding(operation, **params)
+
+
+def _workspace(client, args, redact):
+    op = args.operation
+    if args.apply and op in ("list", "search"):
+        raise AgentError("agent_invalid_arguments", "Read operations do not accept --apply.")
+    body = {"action": op}
+    if args.command == "reminders" and op != "list":
+        try:
+            fields = json.load(sys.stdin) if not sys.stdin.isatty() else None
+        except (OSError, ValueError):
+            fields = None
+        if not isinstance(fields, dict) or set(fields) - {
+            "key",
+            "title",
+            "due",
+            "revision",
+            "confirmation",
+        }:
+            raise AgentError("agent_invalid_arguments", "Provide a reminder JSON object on stdin.")
+        body.update(fields, apply=args.apply)
+    elif args.command == "library" and op != "search":
+        if op == "archive" and not re.fullmatch("[0-9a-f]{64}", args.id):
+            raise AgentError("agent_invalid_arguments", "Select an indexed item with --id.")
+        body["id"] = args.id
+        if not args.apply:
+            return {**body, "dryRun": True}
+    client.verify_identity()
+    if args.command == "reminders":
+        data = client._post("/api/v1/reminders", body, timeout=16)
+    elif op == "search":
+        data = client._post(
+            "/api/v1/library/search",
+            dict(query=args.query, view=args.view, similar=args.id, offset=args.offset),
+        )
+    else:
+        data = client._post("/api/v1/library/action", body, timeout=60)
+        data.pop("path", None)
+    if redact or client.redaction_enforced:
+        from .agent_redact_vault import redact_text_global
+
+        for item in data.get("items", []):
+            if item.get("title"):
+                item["title"] = redact_text_global(item["title"])
+            item.pop("snippet", None)
+    return data
+
+
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -968,9 +1230,47 @@ def main(argv=None) -> int:
                 "agent_invalid_arguments", "--compact is only supported on read commands."
             )
         client = AgentClient(args.port)
-        if args.command == "capabilities":
+        if args.command == "mcp":
+            from .mcp_server import serve
+
+            return serve(client)
+        if args.command in {"research", "follow-up", "collect"}:
+            client.verify_identity()
+            if getattr(args, "stop", False) or getattr(args, "status", False):
+                data = client._post("/api/v1/workflows/" + ("stop" if args.stop else "status"), {})
+            else:
+                apply = getattr(args, "apply", False)
+                data = client._post(
+                    "/api/v1/workflows/run",
+                    dict(
+                        workflow=args.command,
+                        source=args.source,
+                        targets=[
+                            resolve_conversation_alias(t) if args.source == "wecom" else t
+                            for t in args.target
+                        ],
+                        query=args.query,
+                        days=args.days,
+                        startDate=args.start_date,
+                        endDate=args.end_date,
+                        offset=args.offset,
+                        tail=args.tail,
+                        apply=apply,
+                        confirmation="COLLECT" if apply else "",
+                        fetch=getattr(args, "fetch", False),
+                        live=getattr(args, "live", False),
+                    ),
+                    timeout=90,
+                )
+        elif args.command in {"tray", "attachments"}:
+            data = _handoff(client, args)
+        elif args.command == "ding":
+            data = _ding(client, args)
+        elif args.command == "capabilities":
             data = capabilities()
             data["port"] = args.port
+        elif args.command in ("reminders", "library"):
+            data = _workspace(client, args, use_redact)
         elif args.command in _ACTION_COMMANDS:
             if args.command == "present-report":
                 title, markdown = _present_report_stdin(args.title)

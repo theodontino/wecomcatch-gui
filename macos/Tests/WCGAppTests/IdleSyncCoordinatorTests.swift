@@ -6,6 +6,8 @@ private final class FakeActivityProbe: SystemActivityProbing, @unchecked Sendabl
     var idle: TimeInterval = 0
     var locked: Bool = false
     var wecomRunning: Bool = true
+    var dingRunning = false
+    func isDingRunning() -> Bool { dingRunning }
 
     func idleSeconds() -> TimeInterval { idle }
     func isScreenLocked() -> Bool { locked }
@@ -15,28 +17,25 @@ private final class FakeActivityProbe: SystemActivityProbing, @unchecked Sendabl
 @MainActor
 private final class FakeIdleSyncDriver: IdleSyncTaskDriver {
     var startCount = 0
+    var sources: [IdleSource]=[]
     var stoppedTaskIDs: [String] = []
     var busy = false
     var runningTaskID: String?
 
-    private func makeTask(id: String, status: String) throws -> TaskInfo {
-        let json = #"{"id":"\#(id)","command":"sync-start","status":"\#(status)"}"#
-        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
-    }
-
-    func startQuickSync() async throws -> TaskInfo {
+    func startQuickSync(_ source: IdleSource) async throws -> IdleTask {
         startCount += 1
-        let id = "auto-sync-\(startCount)"
+        sources.append(source)
+        let id = source == .ding ? "ding-idle-\(startCount)" : "auto-sync-\(startCount)"
         runningTaskID = id
         busy = true
-        return try makeTask(id: id, status: "running")
+        return IdleTask(id:id,isActive:true)
     }
 
-    func stopTask(taskId: String) async throws -> TaskInfo {
+    func stopTask(taskId: String) async throws -> IdleTask {
         stoppedTaskIDs.append(taskId)
         busy = false
         runningTaskID = nil
-        return try makeTask(id: taskId, status: "stopped")
+        return IdleTask(id:taskId,isActive:false)
     }
 
     func hasActiveBlockingTask() -> Bool { busy }
@@ -57,6 +56,67 @@ final class IdleSyncCoordinatorTests: XCTestCase {
     override func tearDown() {
         defaults.removePersistentDomain(forName: suiteName)
         super.tearDown()
+    }
+
+    func testDingOnlyNeedsExplicitGrantAndStopsWhenUserReturns() async {
+        let probe = FakeActivityProbe()
+        probe.wecomRunning = false
+        probe.dingRunning = true
+        probe.idle = 150
+        let driver = FakeIdleSyncDriver()
+        let idle = IdleSyncCoordinator(probe:probe, driver:driver, defaults:defaults)
+        var work = NativeWork(state:"idle",done:0,total:0)
+        work.enabled = true
+        idle.observeDing(work)
+        await idle.evaluateOnce()
+        XCTAssertTrue(driver.sources.isEmpty)
+        work.idleEnabled = true
+        idle.observeDing(work)
+        idle.stopMonitoring()
+        XCTAssertFalse(idle.enabled)
+        probe.locked = true
+        await idle.evaluateOnce()
+        XCTAssertTrue(driver.sources.isEmpty)
+        probe.locked = false
+        await idle.evaluateOnce()
+        XCTAssertEqual(driver.sources,[.ding])
+        probe.idle = 0.1
+        await idle.evaluateOnce()
+        XCTAssertEqual(driver.stoppedTaskIDs,["ding-idle-1"])
+        XCTAssertEqual(idle.phase,.yieldedToUser)
+        await idle.emergencyStop()
+        idle.observeDing(work)
+        XCTAssertFalse(idle.dingEnabled)
+        XCTAssertEqual(idle.phase,.pausedByEmergencyStop)
+    }
+
+    func testSharedScheduleAlternatesAndDoesNotStopNewManualTask() async {
+        let probe = FakeActivityProbe()
+        probe.dingRunning = true
+        probe.idle = 150
+        let driver = FakeIdleSyncDriver()
+        let idle = IdleSyncCoordinator(probe:probe,driver:driver,defaults:defaults,cooldownSeconds:60)
+        var work = NativeWork(state:"idle",done:0,total:0)
+        work.enabled = true
+        work.idleEnabled = true
+        idle.enabled = true
+        idle.observeDing(work)
+        idle.stopMonitoring()
+        let t = Date()
+        await idle.evaluateOnce(now:t)
+        XCTAssertEqual(driver.sources,[.wecom])
+        driver.busy = false
+        idle.notifyTaskFinished(taskId:"auto-sync-1",now:t)
+        await idle.evaluateOnce(now:t.addingTimeInterval(30))
+        XCTAssertEqual(driver.sources,[.wecom])
+        await idle.evaluateOnce(now:t.addingTimeInterval(65))
+        XCTAssertEqual(driver.sources,[.wecom,.ding])
+        work = NativeWork(state:"running",done:1,total:8,enabled:true,idleEnabled:true,idleRun:"")
+        idle.observeDing(work,now:t.addingTimeInterval(66))
+        XCTAssertNil(idle.activeAutoTaskID)
+        probe.idle = 0
+        await idle.evaluateOnce(now:t.addingTimeInterval(67))
+        XCTAssertTrue(driver.stoppedTaskIDs.isEmpty)
     }
 
     func testStartsQuickSyncWhenIdleAndYieldsImmediatelyWhenUserReturns() async {
@@ -248,14 +308,14 @@ private final class DelayedStartDriver: IdleSyncTaskDriver {
     private var startWaiter: CheckedContinuation<Void, Never>?
     private var startGate: CheckedContinuation<Void, Never>?
 
-    func startQuickSync() async throws -> TaskInfo {
+    func startQuickSync(_ source: IdleSource) async throws -> IdleTask {
         startWaiter?.resume()
         startWaiter = nil
         await withCheckedContinuation { continuation in
             startGate = continuation
         }
         let json = #"{"id":"delayed-sync","command":"sync-start","status":"running"}"#
-        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+        return IdleTask(try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8)))
     }
 
     func waitUntilStarted() async {
@@ -270,10 +330,10 @@ private final class DelayedStartDriver: IdleSyncTaskDriver {
         startGate = nil
     }
 
-    func stopTask(taskId: String) async throws -> TaskInfo {
+    func stopTask(taskId: String) async throws -> IdleTask {
         stoppedTaskIDs.append(taskId)
         let json = #"{"id":"\#(taskId)","command":"sync-start","status":"stopped"}"#
-        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+        return IdleTask(try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8)))
     }
 
     func hasActiveBlockingTask() -> Bool { false }
@@ -285,16 +345,16 @@ private final class SlowStopDriver: IdleSyncTaskDriver {
     var startCount = 0
     var busy = false
 
-    func startQuickSync() async throws -> TaskInfo {
+    func startQuickSync(_ source: IdleSource) async throws -> IdleTask {
         startCount += 1
         busy = true
         let json = #"{"id":"slow-stop-\#(startCount)","command":"sync-start","status":"running"}"#
-        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+        return IdleTask(try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8)))
     }
 
-    func stopTask(taskId: String) async throws -> TaskInfo {
+    func stopTask(taskId: String) async throws -> IdleTask {
         let json = #"{"id":"\#(taskId)","command":"sync-start","status":"running","phase":"stopping","stopRequested":true}"#
-        return try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8))
+        return IdleTask(try JSONDecoder().decode(TaskInfo.self, from: Data(json.utf8)))
     }
 
     func hasActiveBlockingTask() -> Bool { busy }

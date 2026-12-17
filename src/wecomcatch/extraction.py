@@ -10,7 +10,7 @@ from .accessibility import (
 )
 from .layout import _find_message_table
 from .time_resolver import WECOM_TIMEZONE, is_time_label, resolve_time_context
-from .visible import classify_bubble_direction, extract_avatar_boxes_from_nodes
+from .visible import attachment_hint, classify_bubble_direction, extract_avatar_boxes_from_nodes
 
 
 def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
@@ -91,8 +91,8 @@ def extract_current_conversation(payload: dict, source_snapshot: str) -> dict:
                         confidence=confidence,
                     )
                 )
-        elif image_count:
-            content = "[attachment:image]"
+        elif image_count or attachment_hint(separators):
+            content = attachment_hint(separators) or "[attachment:image]"
             key = (content, time_context, "unknown")
             occurrence[key] = occurrence.get(key, 0) + 1
             messages.append(

@@ -25,6 +25,26 @@ MESSAGE_ORDER = "sequence_order, created_at, rowid"
 UNKNOWN_TEXT = "message_type='text' AND COALESCE(direction, '') NOT IN ('incoming', 'outgoing')"
 
 
+def context_positions(hits, radius, *, first=1, end=None, adjacent=None):
+    """Rank hits ahead of context, and never walk across an archive boundary."""
+    distance = {}
+    for hit in hits:
+        distance[hit] = 0
+        for step in (-1, 1):
+            previous = hit
+            for offset in range(1, radius + 1):
+                index = hit + step * offset
+                if index < first or (end is not None and index >= end):
+                    break
+                if adjacent is not None and not adjacent(
+                    min(previous, index), max(previous, index)
+                ):
+                    break
+                distance[index] = min(offset, distance.get(index, offset))
+                previous = index
+    return distance
+
+
 def _error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(
         status,
@@ -279,15 +299,7 @@ class EvidenceService:
                 cte + f"SELECT id, position FROM ordered WHERE {match} ORDER BY position LIMIT ?",
                 [conversation_id, *parameters, max_hits],
             ).fetchall()
-            positions = sorted(
-                {
-                    position
-                    for hit in hits
-                    for position in range(
-                        max(1, hit["position"] - radius), hit["position"] + radius + 1
-                    )
-                }
-            )
+            positions = sorted(context_positions((hit["position"] for hit in hits), radius))
             selected = []
             if positions:
                 rows = connection.execute(

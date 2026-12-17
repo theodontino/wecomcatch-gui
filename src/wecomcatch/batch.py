@@ -8,6 +8,7 @@ from .accessibility import (
 )
 from .config import load_config
 from .database import pending_conversations, set_conversation_status, update_conversation_row_index
+from .desktop_batch import Fault, run_batch
 from .filtering import annotate_candidates, conversation_filter
 from .navigation import select_existing_conversation
 from .paths import RUNS_DIR
@@ -60,7 +61,7 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
     original_conversation = None
     window_state = None
 
-    consecutive_navigation_failures = 0
+    adapter = None
     max_consecutive_navigation_failures = int(
         config.get("batch", {}).get("max_consecutive_navigation_failures", 5)
     )
@@ -83,126 +84,141 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                 (candidate for candidate in candidates if candidate.get("selected")), None
             )
             _persist(report)
-        for task in tasks:
-            item = {
-                "conversation_id": task["id"],
-                "row_index": task["row_index"],
-                "status": "running",
-            }
-            report["tasks"].append(item)
-            _persist(report)
-            unread_restore_target = None
-            try:
-                child = None
-                for attempt in range(2):
-                    try:
-                        resolved = resolve_conversation_candidate(candidates, task)
-                    except RuntimeError as resolve_error:
-                        if "not found in current conversation list" not in str(resolve_error):
-                            raise
-                        resolved = task
-                        item["resolve_fallback"] = str(resolve_error)
-                    resolved_row = resolved["row_index"]
-                    if resolved_row != task["row_index"]:
-                        update_conversation_row_index(task["id"], resolved_row)
-                        item["resolved_row"] = resolved_row
-                    target = {
-                        **resolved,
-                        "id": task["id"],
-                        "identity_hint": task["identity_hint"],
-                        "title": task["title"],
-                        "subtitle": task.get("subtitle"),
-                        "visible_time": task.get("visible_time"),
-                        "identity_ambiguous": task.get("identity_ambiguous", False),
-                    }
-                    unread_restore_target = {
-                        "row_index": resolved_row,
-                        "expected_title": task["title"],
-                        "expected_subtitle": (
-                            resolved.get("subtitle") if resolved.get("identity_ambiguous") else None
-                        ),
-                    }
-                    try:
-                        child = archive_conversation_row(
-                            resolved_row,
-                            config,
-                            expected_conversation=target,
-                            candidate_snapshot=candidates,
-                            restore_original=False,
-                        )
-                        break
-                    except RuntimeError as error:
-                        stale_row = "changed before selection" in str(
-                            error
-                        ) or "preview changed before selection" in str(error)
-                        if attempt == 0 and stale_row:
-                            refreshed_path, candidates = _scan_candidates(config)
-                            item["refreshed_conversation_index"] = str(refreshed_path)
-                            continue
-                        raise
-                if child is None or child.get("conversation_id") != task["id"]:
-                    raise RuntimeError("selected conversation identity did not match planned task")
-                item["status"] = child["status"]
-                item["report"] = child["report_path"]
-                consecutive_navigation_failures = 0
-            except KeyboardInterrupt:
-                item["status"] = "partial"
-                report["status"] = "partial"
-                _persist(report)
-                raise
-            except Exception as error:
-                item["status"] = "failed"
-                item["error"] = str(error)
-                try:
-                    set_conversation_status(task["id"], "failed")
-                    item["failure_checkpoint"] = "saved"
-                except Exception:
-                    item["failure_checkpoint"] = "failed"
-                    report["status"] = "partial"
-                    report["stopped_reason"] = "failure_checkpoint_unavailable"
-                    _persist(report)
-                    break
-                if _is_structural_navigation_failure(error):
-                    consecutive_navigation_failures += 1
-                    if consecutive_navigation_failures >= max_consecutive_navigation_failures:
-                        report["status"] = "partial"
-                        report["stopped_reason"] = "consecutive_navigation_failures"
-                        report["stopped_after_consecutive_failures"] = (
-                            consecutive_navigation_failures
-                        )
-                        _persist(report)
-                        break
-                else:
-                    consecutive_navigation_failures = 0
-            finally:
-                if (
-                    restore_unread_enabled
-                    and int(task.get("unread_count_hint") or 0) > 0
-                    and unread_restore_target is not None
-                ):
-                    report["restore_unread"]["attempted"] += 1
-                    try:
-                        restored = restore_conversation_unread(
-                            unread_restore_target["row_index"],
-                            config["application_names"],
-                            expected_title=unread_restore_target["expected_title"],
-                            expected_subtitle=unread_restore_target["expected_subtitle"],
-                        )
-                        result_key = (
-                            "already_unread" if restored.get("already_unread") else "restored"
-                        )
-                        report["restore_unread"][result_key] += 1
-                        item["unread_restore"] = result_key
-                    except RestoreUnreadError as restore_error:
-                        report["restore_unread"]["failed"] += 1
-                        item["unread_restore"] = "failed"
-                        item["unread_restore_error_code"] = restore_error.code
-                        if item.get("status") not in {"failed", "partial"}:
-                            item["status"] = "partial"
-            _persist(report)
-        failures = sum(item["status"] in {"failed", "partial"} for item in report["tasks"])
-        report["status"] = "complete" if failures == 0 else "partial"
+        adapter = WeComBatch(
+            config, report, candidates, original_conversation, window_state, restore_unread_enabled
+        )
+        reason = run_batch(tasks, adapter, failure_limit=max_consecutive_navigation_failures)
+        if reason:
+            report["stopped_reason"] = reason
+            if reason == "consecutive_navigation_failures":
+                report["stopped_after_consecutive_failures"] = max_consecutive_navigation_failures
+        failures = any(
+            item["status"] in {"failed", "partial", "client_limit"} for item in report["tasks"]
+        )
+        report["status"] = (
+            "partial"
+            if reason or failures or "restore_error" in report or "window_restore_error" in report
+            else "complete"
+        )
     finally:
+        if window_state and adapter is None:
+            restore_wecom_window(window_state, config)
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        _persist(report)
+    return report
+
+
+class WeComBatch:
+    def __init__(self, config, report, candidates, original, window, restore_unread):
+        self.config, self.report, self.candidates = config, report, candidates
+        self.original, self.window, self.restore_unread_enabled = original, window, restore_unread
+
+    def begin(self, task):
+        self.item = {
+            "conversation_id": task["id"],
+            "row_index": task["row_index"],
+            "status": "running",
+        }
+        self.report["tasks"].append(self.item)
+        self.unread_restore_target = None
+        _persist(self.report)
+        return True
+
+    def capture(self, task, refresh):
+        config, item = self.config, self.item
+        if refresh:
+            path, self.candidates = _scan_candidates(config)
+            item["refreshed_conversation_index"] = str(path)
+        candidates = self.candidates
+        try:
+            resolved = resolve_conversation_candidate(candidates, task)
+        except RuntimeError as resolve_error:
+            if "not found in current conversation list" not in str(resolve_error):
+                raise
+            resolved = task
+            item["resolve_fallback"] = "row_missing"
+        resolved_row = resolved["row_index"]
+        if resolved_row != task["row_index"]:
+            update_conversation_row_index(task["id"], resolved_row)
+            item["resolved_row"] = resolved_row
+        target = {
+            **resolved,
+            "id": task["id"],
+            "identity_hint": task["identity_hint"],
+            "title": task["title"],
+            "subtitle": task.get("subtitle"),
+            "visible_time": task.get("visible_time"),
+            "identity_ambiguous": task.get("identity_ambiguous", False),
+        }
+        self.unread_restore_target = {
+            "row_index": resolved_row,
+            "expected_title": task["title"],
+            "expected_subtitle": (
+                resolved.get("subtitle") if resolved.get("identity_ambiguous") else None
+            ),
+        }
+        child = archive_conversation_row(
+            resolved_row,
+            config,
+            expected_conversation=target,
+            candidate_snapshot=candidates,
+            restore_original=False,
+        )
+        if not child or child.get("conversation_id") != task["id"]:
+            raise RuntimeError("selected conversation identity did not match planned task")
+        item.update(status=child["status"], report=child["report_path"])
+
+    def classify(self, error):
+        if "changed before selection" in str(error):
+            return Fault.STALE
+        return Fault.NAVIGATION if _is_structural_navigation_failure(error) else Fault.ITEM
+
+    def failed(self, task, error):
+        self.item.update(status="failed", error="archive_failed")
+        try:
+            set_conversation_status(task["id"], "failed")
+        except Exception:
+            self.item["failure_checkpoint"] = "failed"
+            return False
+        self.item["failure_checkpoint"] = "saved"
+        return True
+
+    def interrupted(self):
+        self.report["stopped_reason"] = "interrupted"
+        self.item["status"] = "partial"
+        self.report["status"] = "partial"
+
+    def finish(self, task):
+        config, report, item = self.config, self.report, self.item
+        if (
+            self.restore_unread_enabled
+            and int(task.get("unread_count_hint") or 0) > 0
+            and self.unread_restore_target is not None
+        ):
+            report["restore_unread"]["attempted"] += 1
+            try:
+                restored = restore_conversation_unread(
+                    self.unread_restore_target["row_index"],
+                    config["application_names"],
+                    expected_title=self.unread_restore_target["expected_title"],
+                    expected_subtitle=self.unread_restore_target["expected_subtitle"],
+                )
+                result_key = "already_unread" if restored.get("already_unread") else "restored"
+                report["restore_unread"][result_key] += 1
+                item["unread_restore"] = result_key
+            except RestoreUnreadError as restore_error:
+                report["restore_unread"]["failed"] += 1
+                item["unread_restore"] = "failed"
+                item["unread_restore_error_code"] = restore_error.code
+                if item.get("status") not in {"failed", "partial"}:
+                    item["status"] = "partial"
+        _persist(report)
+
+    def restore(self):
+        if self.report.get("stopped_reason") == "interrupted":
+            return
+        original_conversation, window_state = self.original, self.window
+        config, report = self.config, self.report
         if original_conversation is not None:
             try:
                 restore_path, restore_candidates = _scan_candidates(config)
@@ -221,15 +237,12 @@ def archive_pending(limit: int = 1, config: dict = None, conversation_ids=None) 
                 )
                 report["restore_conversation_index"] = str(restore_path)
                 report["restored_row"] = restore_candidate["row_index"]
-            except Exception as restore_error:
-                report["restore_error"] = str(restore_error)
+            except Exception:
+                report["restore_error"] = "conversation_restore_failed"
         try:
             restore_wecom_window(window_state, config)
-        except Exception as window_restore_error:
-            report["window_restore_error"] = str(window_restore_error)
-        report["finished_at"] = datetime.now(timezone.utc).isoformat()
-        _persist(report)
-    return report
+        except Exception:
+            report["window_restore_error"] = "window_restore_failed"
 
 
 def _is_structural_navigation_failure(error: Exception) -> bool:

@@ -6,9 +6,9 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from difflib import SequenceMatcher
 from typing import Optional
 
+from .desktop_history import snapshot_mapping
 from .paths import DATABASE_PATH, ensure_layout
 
 _INITIALIZATION_LOCK = threading.RLock()
@@ -1033,10 +1033,7 @@ def merge_messages(
         snapshot_keys = [(message["message_type"], message["content"]) for message in messages]
         snapshot_to_existing = {}
         if canonical_order:
-            matcher = SequenceMatcher(a=existing_keys, b=snapshot_keys, autojunk=False)
-            for block in matcher.get_matching_blocks():
-                for offset in range(block.size):
-                    snapshot_to_existing[block.b + offset] = block.a + offset
+            snapshot_to_existing = snapshot_mapping(existing_keys, snapshot_keys)
         else:
             existing_by_row = {}
             existing_by_content = {}

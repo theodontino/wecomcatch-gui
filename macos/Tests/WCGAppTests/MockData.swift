@@ -9,7 +9,7 @@ let sampleBackendIdentityJSON = """
 {
   "service": "wecomcatch-gui",
   "apiVersion": "v1",
-  "appVersion": "0.8.3",
+  "appVersion": "0.9.0-beta.1",
   "pid": 4242
 }
 """

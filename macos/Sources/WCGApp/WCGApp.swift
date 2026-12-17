@@ -19,6 +19,7 @@ final class WCGApplicationDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct WCGApp: App {
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(WCGApplicationDelegate.self) private var appDelegate
     @State private var appModel = AppModel()
     @ObservedObject private var islandOverlay = WCGIslandOverlay.shared
@@ -26,16 +27,27 @@ struct WCGApp: App {
     @AppStorage("wcc-theme") private var theme: String = "system"
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "wcg-main") {
             MainView()
+                .background(AgentWindowAnchor())
                 .environment(appModel)
                 .environment(\.locale, Locale(identifier: "zh_CN"))
                 .frame(minWidth: WindowLayout.minimumWidth, minHeight: WindowLayout.minimumHeight)
                 .preferredColorScheme(colorScheme)
                 .task {
+                    let open = openWindow
+                    islandOverlay.openMain = {
+                        NSApp.activate(ignoringOtherApps: true)
+                        if let window = AgentWindowAnchor.mainWindow {
+                            if window.isMiniaturized { window.deminiaturize(nil) }
+                            window.makeKeyAndOrderFront(nil)
+                        } else { open(id: "wcg-main") }
+                    }
                     islandOverlay.install(appModel: appModel)
                     redactionPanel.install(appModel: appModel)
                     await appModel.probeBackend()
+                    ReminderCenter.shared.install(appModel.apiClient)
+                    appModel.observeAgentActivity()
                 }
         }
         .windowStyle(.titleBar)
@@ -59,6 +71,9 @@ struct WCGApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu("控制") {
+                Toggle("允许按需展开企微记录、下载附件", isOn: appModel.fetchGrant)
+                    .disabled(appModel.agentActivity == nil)
+                Divider()
                 Button("立即同步") {
                     Task { await appModel.startRecommendedSync() }
                 }
@@ -72,6 +87,7 @@ struct WCGApp: App {
                 Divider()
 
                 Toggle("顶部灵动岛提示", isOn: $islandOverlay.enabled)
+                Toggle("刘海空闲常驻", isOn: $islandOverlay.persistent)
 
                 Toggle(
                     "强制 Agent 出口脱敏",
@@ -106,42 +122,6 @@ struct WCGApp: App {
             }
         }
 
-        // 菜单栏常驻：显示后端状态、当前抓取对象与勿动提示
-        MenuBarExtra {
-            MenuBarView()
-                .environment(appModel)
-                .environment(\.locale, Locale(identifier: "zh_CN"))
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: menuBarSystemImage)
-                    .symbolRenderingMode(.hierarchical)
-                if let text = menuBarStatusText {
-                    Text(text)
-                        .font(.caption.monospacedDigit())
-                }
-            }
-        }
-        .menuBarExtraStyle(.window)
-    }
-
-    private var menuBarSystemImage: String {
-        if appModel.idleSync.phase == .syncing || appModel.globalActivity != nil {
-            return "arrow.triangle.2.circlepath.circle.fill"
-        }
-        return appModel.backendStatus == .running ? "tray.full.fill" : "tray"
-    }
-
-    private var menuBarStatusText: String? {
-        guard let activity = appModel.globalActivity else { return nil }
-        let pctSuffix = activity.progress.map { " \(Int(min(1, max(0, $0)) * 100))%" } ?? ""
-        if let target = activity.targetTitle, !target.isEmpty {
-            let shortTarget = target.count > 8 ? String(target.prefix(8)) + "…" : target
-            let head = "抓取 \(shortTarget)\(pctSuffix)"
-            return activity.controlsWeCom ? "\(head) · 勿动企微" : head
-        }
-        return activity.controlsWeCom
-            ? "\(activity.title)\(pctSuffix) · 勿动企微"
-            : "\(activity.title)\(pctSuffix)"
     }
 
     private var colorScheme: ColorScheme? {

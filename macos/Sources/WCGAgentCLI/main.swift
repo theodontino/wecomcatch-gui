@@ -14,6 +14,21 @@ do {
     let port = info?["WCGPreviewPort"] as? Int ?? 3_210
     let child = Process()
     child.executableURL = contents.appendingPathComponent("Resources/Backend/WCGBackend")
+    var environment = ProcessInfo.processInfo.environment
+    // Use the app's ledger even when a host launches the CLI from another working directory.
+    if info?["WCGPreviewMode"] as? Bool == true {
+        guard let root = info?["WCGPreviewDataRoot"] as? String, root.hasPrefix("/") else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        environment.removeValue(forKey: "WECOMCATCH_REDACTION_MAP_PATH")
+        environment["WECOMCATCH_RUNTIME_DIR"] = URL(fileURLWithPath: root).appendingPathComponent("runtime").path
+    } else if environment["WECOMCATCH_RUNTIME_DIR"] == nil {
+        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+        environment["WECOMCATCH_RUNTIME_DIR"] = support.appendingPathComponent("WCG/runtime").path
+    }
+    environment["WECOMCATCH_NATIVE_HELPER_DIR"] = contents.appendingPathComponent("Library/Helpers").path
+    environment["WCG_AGENT_PREVIEW"] = (info?["WCGPreviewMode"] as? Bool == true) ? "1" : "0"
+    child.environment = environment
     child.arguments = ["-m", "wecomcatch.agent_client", "--port", String(port)] + CommandLine.arguments.dropFirst()
     child.standardInput = FileHandle.standardInput
     child.standardOutput = FileHandle.standardOutput

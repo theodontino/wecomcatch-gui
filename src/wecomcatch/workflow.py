@@ -254,7 +254,8 @@ def _wait_for_selected_conversation_with_snapshot(
                     "extracted": extracted,
                 }
         except Exception:
-            return round(time.monotonic() - started, 3), None
+            # The header and message table may be replaced asynchronously.
+            pass
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return round(time.monotonic() - started, 3), None

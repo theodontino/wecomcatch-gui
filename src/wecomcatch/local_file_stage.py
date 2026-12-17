@@ -1,45 +1,63 @@
-"""Zero-space APFS clone staging for agent-requested local WeCom files."""
+"""Verified content-addressed copies of already cached files."""
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 _SAFE_NAME_RE = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
 
 
+def file_hash(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError("file unavailable")
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verified_copy(src: Path, dest: Path, digest: str) -> str:
+    """Never replace an existing user-edited copy. Publish only a complete snapshot."""
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if dest.exists():
+        if file_hash(dest) != digest:
+            raise OSError("invalid cached copy")
+        return "cached_stage"
+    with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+        tmp = Path(folder) / "copy"
+        result = subprocess.run(["/bin/cp", "-c", str(src), str(tmp)], capture_output=True)
+        if result.returncode:
+            shutil.copyfile(src, tmp)
+        if tmp.is_symlink() or file_hash(tmp) != digest:
+            raise OSError("source changed")
+        tmp.chmod(0o600)
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            if file_hash(dest) != digest:
+                raise OSError("invalid concurrent copy") from None
+    return "copy" if result.returncode else "apfs_cow"
+
+
 def stage_local_file(record: dict, exports_dir: Path) -> dict:
-    """Clone one already-cached local WeCom file into a readable directory without touching WeCom."""
     src = Path(record["path"])
-    if not src.exists() or not src.is_file():
-        raise FileNotFoundError(str(src))
-    staged_dir = exports_dir / "agent-staged"
-    staged_dir.mkdir(parents=True, exist_ok=True)
-    safe_stem = _SAFE_NAME_RE.sub("_", src.stem).strip("._") or "file"
+    digest = file_hash(src)
+    safe_stem = _SAFE_NAME_RE.sub("_", src.stem).strip("._")[:48] or "file"
     short_id = record["id"].split(":")[-1][:8]
-    ext = record.get("extension") or src.suffix or ""
-    dest = staged_dir / f"{safe_stem}-{short_id}{ext}"
-
-    clone_mode = "apfs_cow"
-    if not dest.exists():
-        result = subprocess.run(
-            ["/bin/cp", "-c", str(src), str(dest)],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            shutil.copy2(src, dest)
-            clone_mode = "copy"
-    else:
-        clone_mode = "cached_stage"
-
+    dest = exports_dir / "agent-staged" / digest / f"{safe_stem}-{short_id}{src.suffix}"
+    clone_mode = verified_copy(src, dest, digest)
     return {
         "fileId": record["id"],
         "title": record["title"],
         "stagedPath": str(dest),
         "cloneMode": clone_mode,
-        "sizeBytes": int(record.get("sizeBytes") or dest.stat().st_size),
+        "sizeBytes": dest.stat().st_size,
         "zeroExtraWeComDownload": True,
     }

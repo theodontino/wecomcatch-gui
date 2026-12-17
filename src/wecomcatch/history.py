@@ -2,10 +2,10 @@ import hashlib
 import json
 import time
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 
 from .accessibility import inspect
 from .database import conversation_incremental_baseline, initialize, merge_messages
+from .desktop_history import tail_anchor, walk_history
 from .extraction import extract_current_conversation
 from .layout import analyze_layout
 from .navigation import get_message_scroll, scroll_message_history
@@ -139,7 +139,8 @@ def load_current_to_top(
                 report["status"] = "complete"
                 return report
 
-        for round_index in range(int(settings["fast_top_max_rounds"])):
+        def advance(round_index, stable):
+            nonlocal did_scroll
             before = get_message_scroll(config["application_names"])
             did_scroll = True
             scroll_message_history(0.0, config["application_names"])
@@ -149,7 +150,6 @@ def load_current_to_top(
                 float(settings["fast_top_epsilon"]),
                 stable,
             )
-            stable = 0 if loaded else stable + 1
             report["rounds"].append(
                 {
                     "round": round_index + 1,
@@ -159,6 +159,11 @@ def load_current_to_top(
                 }
             )
             _persist_report(report)
+            return after, loaded
+
+        for round_index, _, loaded, stable, _ in walk_history(
+            int(settings["fast_top_max_rounds"]), int(settings["fast_top_stable_rounds"]), advance
+        ):
             if loaded and baseline["eligible"]:
                 probe_path, probe_payload = inspect(
                     config["application_names"],
@@ -189,8 +194,6 @@ def load_current_to_top(
                     report["stable_rounds"] = stable
                     report["status"] = "complete"
                     return report
-            if stable >= int(settings["fast_top_stable_rounds"]):
-                break
         path, payload = inspect(
             config["application_names"],
             config["accessibility_max_depth"],
@@ -220,7 +223,7 @@ def load_current_to_top(
         report["error"] = str(error)
         raise
     finally:
-        if did_scroll:
+        if did_scroll and report.get("error") != "interrupted":
             try:
                 scroll_message_history(original_scroll, config["application_names"])
                 report["restored_scroll"] = original_scroll
@@ -233,40 +236,15 @@ def load_current_to_top(
 
 def _has_gapless_tail_overlap(existing_rows: list, snapshot_messages: list) -> bool:
     """Require >= 4 contiguous tail matches with compatible timestamps before skipping scroll."""
-    if len(existing_rows) < 4 or len(snapshot_messages) < 4:
-        return False
-    existing_keys = [(row["message_type"], row["content"]) for row in existing_rows]
-    snapshot_keys = [(msg["message_type"], msg["content"]) for msg in snapshot_messages]
-    matcher = SequenceMatcher(a=existing_keys, b=snapshot_keys, autojunk=False)
-    blocks = [block for block in matcher.get_matching_blocks() if block.size > 0]
-    if not blocks:
-        return False
-    if blocks[-1].a + blocks[-1].size != len(existing_rows):
-        return False
-    # Collect contiguous tail-aligned blocks ending at existing_rows[-1].
-    # Allowing snapshot_messages to begin with earlier history (blocks[0].b >= 0)
-    # lets incremental scrolling stop as soon as the loaded window overlaps the
-    # archived tail without requiring the top of the window to align at index 0.
-    tail_blocks = [blocks[-1]]
-    for prev in reversed(blocks[:-1]):
-        nxt = tail_blocks[-1]
-        if prev.a + prev.size == nxt.a and prev.b + prev.size == nxt.b:
-            tail_blocks.append(prev)
-        elif prev.b == 0 and prev.a + prev.size <= nxt.a:
-            tail_blocks.append(prev)
-        else:
-            break
-    tail_blocks.reverse()
-    if sum(block.size for block in tail_blocks) < 4:
-        return False
-    for block in tail_blocks:
-        for offset in range(block.size):
-            if not _baseline_timestamps_compatible(
-                existing_rows[block.a + offset],
-                snapshot_messages[block.b + offset],
-            ):
-                return False
-    return True
+    return (
+        tail_anchor(
+            existing_rows,
+            snapshot_messages,
+            key=lambda m: (m["message_type"], m["content"]),
+            compatible=_baseline_timestamps_compatible,
+        )
+        is not None
+    )
 
 
 def _baseline_timestamps_compatible(existing: dict, incoming: dict) -> bool:
@@ -310,10 +288,12 @@ def _bind_expected_conversation(extracted: dict, expected: dict) -> dict:
     actual_title = " ".join(extracted["conversation"]["title"].split()).casefold()
     expected_title = " ".join(expected["title"].split()).casefold()
     if actual_title != expected_title:
-        raise RuntimeError(
-            f"selected conversation title {extracted['conversation']['title']!r} "
-            f"did not match {expected['title']!r}"
-        )
+        raise RuntimeError("selected conversation title mismatch")
+    if expected.get("identity_ambiguous") and (
+        not expected.get("subtitle")
+        or extracted["conversation"].get("subtitle") != expected["subtitle"]
+    ):
+        raise RuntimeError("ambiguous conversation identity")
     extracted["conversation"] = {**extracted["conversation"], "id": expected["id"]}
     occurrences = {}
     for message in extracted["messages"]:
